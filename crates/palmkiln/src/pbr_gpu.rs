@@ -1424,6 +1424,7 @@ impl PbrRenderer {
         self.quads.clear();
         self.batches.clear();
         if views.is_empty() {
+            self.targets.retain(|k, _| k.is_none());
             return;
         }
         let n = views.len() as u64;
@@ -1636,6 +1637,10 @@ impl PbrRenderer {
                 drawn,
             });
         }
+        // Offscreen views not drawn this frame give back their HDR, bloom and MSAA targets
+        // (a portrait rendered once keeps only its texture).
+        let keys = &self.view_keys;
+        self.targets.retain(|k, _| k.is_none() || keys.iter().any(|v| v.0 == *k));
         // Grow and upload the shared buffers.
         let grow = |device: &wgpu::Device, buf: &mut wgpu::Buffer, cap: &mut u64, need: u64, elem: u64, usage: wgpu::BufferUsages, label: &str| -> bool {
             if need > *cap {
