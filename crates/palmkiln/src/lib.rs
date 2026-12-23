@@ -45,6 +45,8 @@ pub mod ktx2;
 pub mod model;
 #[cfg(feature = "pbr")]
 pub mod pbr;
+#[cfg(feature = "pbr")]
+mod pbr_gpu;
 pub mod platform;
 pub mod synth;
 #[cfg(target_os = "ios")]
@@ -66,6 +68,14 @@ pub use platform::{configure, Config};
 pub use sprite::{Cam, Frame, Rgba, Sprite, TerrainDraw, TexId, Uv};
 #[cfg(feature = "3d")]
 pub use gfx3d::{Fx, Hdr, Instance, MeshId, Scene, Scene3DConfig};
+#[cfg(feature = "pbr")]
+pub use model::{Material, ModelData, ModelInfo, Primitive, TextureData};
+#[cfg(feature = "pbr")]
+pub use anim::Pose;
+#[cfg(feature = "pbr")]
+pub use pbr::{DrawOpts, EnvId, EnvSource, Model, PbrConfig, PbrScene};
+#[cfg(feature = "pbr")]
+pub use pbr_gpu::TextureCaps;
 /// The math crate the 3D API uses (feature `3d`).
 #[cfg(feature = "3d")]
 pub use glam;

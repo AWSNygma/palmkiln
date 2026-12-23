@@ -97,6 +97,15 @@ pub struct Renderer {
     /// The GPU can render, blend and resolve `Rg11b10Ufloat` with 4x MSAA.
     #[cfg(feature = "3d")]
     hdr_compact: bool,
+    #[cfg(feature = "pbr")]
+    pbr: Option<crate::pbr_gpu::PbrRenderer>,
+    #[cfg(feature = "pbr")]
+    pbr_cfg: crate::pbr::PbrConfig,
+    #[cfg(feature = "pbr")]
+    pbr_caps: crate::pbr_gpu::TextureCaps,
+    /// One sprite per PBR view for its backdrop, and the camera that maps 0..1 to the view.
+    #[cfg(feature = "pbr")]
+    backdrops: (wgpu::Buffer, u64, wgpu::BindGroup),
 }
 
 /// Measures the GPU time of the main pass with two timestamps per frame. Each frame writes
@@ -276,6 +285,20 @@ impl Renderer {
             }
             ok
         };
+        // Compressed model textures (feature `pbr`): ASTC on every Apple GPU since A8 and on
+        // Apple silicon Macs, BC on Macs. Without them textures are decoded on the CPU.
+        #[cfg(feature = "pbr")]
+        let pbr_caps = {
+            let f = adapter.features();
+            let caps = crate::pbr_gpu::TextureCaps { astc: f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC), bc: f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) };
+            if caps.astc {
+                features |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
+            }
+            if caps.bc {
+                features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+            }
+            caps
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("palmkiln"),
             required_features: features,
@@ -421,7 +444,31 @@ impl Renderer {
         if crate::platform::engine_env("GPU_TIMING").is_some() && timer.is_none() {
             eprintln!("[gpu] timing unavailable: the adapter has no timestamp queries");
         }
+        #[cfg(feature = "pbr")]
+        let backdrops = {
+            let unit = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unit cam"),
+                size: std::mem::size_of::<CamUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&unit, 0, bytemuck::bytes_of(&CamUniform { scale: [2.0, -2.0], offset: [-1.0, 1.0] }));
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unit cam"),
+                layout: &cam_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: unit.as_entire_binding() }],
+            });
+            (Self::make_instances(&device, 8), 8, bind)
+        };
         Renderer {
+            #[cfg(feature = "pbr")]
+            pbr: None,
+            #[cfg(feature = "pbr")]
+            pbr_cfg: Default::default(),
+            #[cfg(feature = "pbr")]
+            pbr_caps,
+            #[cfg(feature = "pbr")]
+            backdrops,
             timer,
             #[cfg(feature = "3d")]
             r3d: None,
@@ -1175,6 +1222,108 @@ impl Renderer {
         self.r3d.as_ref().map_or((0, 0), |r| r.drawn())
     }
 
+    /// The PBR renderer, made on first use with the current `PbrConfig`.
+    #[cfg(feature = "pbr")]
+    fn pbr_renderer(&mut self) -> &mut crate::pbr_gpu::PbrRenderer {
+        let (device, queue, cfg, caps, hdr, format, layout) = (&self.device, &self.queue, self.pbr_cfg, self.pbr_caps, self.hdr_compact, self.format, &self.tex_layout);
+        self.pbr.get_or_insert_with(|| crate::pbr_gpu::PbrRenderer::new(device, queue, cfg, caps, hdr, format, layout))
+    }
+
+    /// Shadow map size, MSAA and bloom size of the PBR renderer (feature `pbr`). Call it
+    /// before uploading models: changing it later drops the models and environments
+    /// uploaded before.
+    #[cfg(feature = "pbr")]
+    pub fn configure_pbr(&mut self, cfg: crate::pbr::PbrConfig) {
+        self.pbr_cfg = cfg;
+        if self.pbr.take().is_some() {
+            eprintln!("[pbr] configure_pbr after models were uploaded: they were dropped");
+        }
+    }
+
+    /// The PBR settings in use.
+    #[cfg(feature = "pbr")]
+    pub fn pbr_config(&self) -> crate::pbr::PbrConfig {
+        self.pbr.as_ref().map_or(self.pbr_cfg, |p| p.config())
+    }
+
+    /// Compressed texture formats this GPU samples directly (for
+    /// `ModelData::decode_unsupported` on a loading thread).
+    #[cfg(feature = "pbr")]
+    pub fn texture_caps(&self) -> crate::pbr_gpu::TextureCaps {
+        self.pbr_caps
+    }
+
+    /// Upload a model (meshes, materials, textures) for `PbrScene::draw_model`. Textures the
+    /// GPU can't sample are decoded here first; do that on a loading thread with
+    /// `ModelData::decode_unsupported` to keep this fast.
+    #[cfg(feature = "pbr")]
+    pub fn upload_model(&mut self, data: &crate::model::ModelData) -> crate::pbr::Model {
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        self.pbr_renderer().upload_model(&device, &queue, data)
+    }
+
+    /// Free a model's GPU memory (once in-flight frames finish). Its `ModelInfo` lives on in
+    /// any `Model` handles still held; drawing them does nothing.
+    #[cfg(feature = "pbr")]
+    pub fn destroy_model(&mut self, model: &crate::pbr::Model) {
+        if let Some(p) = self.pbr.as_mut() {
+            p.destroy_model(model.id());
+        }
+    }
+
+    /// GPU bytes a model takes (textures, vertices, indices, skin and morph data).
+    #[cfg(feature = "pbr")]
+    pub fn model_bytes(&self, model: &crate::pbr::Model) -> u64 {
+        self.pbr.as_ref().map_or(0, |p| p.model_bytes(model.id()))
+    }
+
+    /// Image-based light from a sky: a prefiltered specular cube map `size` texels across
+    /// (GGX, one roughness per mip) and spherical-harmonic irradiance. Takes a few
+    /// milliseconds of GPU time; make environments at load, not every frame.
+    #[cfg(feature = "pbr")]
+    pub fn create_environment(&mut self, source: &crate::pbr::EnvSource, size: u32) -> crate::pbr::EnvId {
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        self.pbr_renderer().create_environment(&device, &queue, source, size)
+    }
+
+    #[cfg(feature = "pbr")]
+    pub fn destroy_environment(&mut self, id: crate::pbr::EnvId) {
+        if let Some(p) = self.pbr.as_mut() {
+            p.destroy_environment(id);
+        }
+    }
+
+    /// A texture a `PbrScene` can render into (`Frame::pbr_offscreen`), drawn like any
+    /// sprite texture (premultiplied alpha, linear filtering).
+    #[cfg(feature = "pbr")]
+    pub fn create_render_target(&mut self, w: u32, h: u32) -> TexId {
+        let texture = Arc::new(self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("render target"),
+            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        }));
+        self.bind_texture(texture, w.max(1), h.max(1), Filter::Linear)
+    }
+
+    /// Render the main PBR view at this fraction (0.4 to 1) of the drawable; the terrain and
+    /// sprites stay at full resolution.
+    #[cfg(feature = "pbr")]
+    pub fn set_pbr_scale(&mut self, scale: f32) {
+        self.pbr_renderer().scale = scale;
+    }
+
+    /// Primitive instances the main PBR view drew last frame (view, shadow map), after
+    /// culling.
+    #[cfg(feature = "pbr")]
+    pub fn pbr_drawn(&self) -> (u32, u32) {
+        self.pbr.as_ref().map_or((0, 0), |p| p.drawn())
+    }
+
     /// Draw the frame. Returns false if the surface wasn't available (skip frame).
     pub fn render(&mut self, frame: &Frame) -> bool {
         // Record the uploads first and take the drawable as late as possible: iOS has only a
@@ -1297,8 +1446,68 @@ impl Renderer {
             let r = self.r3d.get_or_insert_with(|| crate::gfx3d::Renderer3D::new(device, hdr, format, cfg));
             r.prepare(device, &mut self.belt, &mut enc, &frame.scene, w, h);
         }
+        #[cfg(feature = "pbr")]
+        self.upload_pbr(frame, &mut enc);
         self.belt.finish_and_recall_on_submit(&enc);
         enc
+    }
+
+    /// Prepare this frame's PBR views: render targets first, then the main view.
+    #[cfg(feature = "pbr")]
+    fn upload_pbr(&mut self, frame: &Frame, enc: &mut wgpu::CommandEncoder) {
+        let offscreen = frame.pbr_views.active();
+        if !frame.pbr.enabled && offscreen.is_empty() && self.pbr.is_none() {
+            return;
+        }
+        let mut views: Vec<(Option<(TexId, Arc<wgpu::Texture>)>, &crate::pbr::PbrScene)> = Vec::with_capacity(offscreen.len() + 1);
+        for (target, scene) in offscreen {
+            if let Some(Some(t)) = self.textures.get(target.0 as usize) {
+                views.push((Some((*target, t.texture.clone())), scene));
+            }
+        }
+        if frame.pbr.enabled {
+            views.push((None, &frame.pbr));
+        }
+        let size = (self.config.width, self.config.height);
+        let device = self.device.clone();
+        if views.is_empty() {
+            if let Some(p) = self.pbr.as_mut() {
+                p.prepare(&device, &mut self.belt, enc, &[], size);
+            }
+            return;
+        }
+        // Backdrop sprites, one slot per view.
+        let n = views.len() as u64;
+        if n > self.backdrops.1 {
+            self.backdrops.1 = n.next_power_of_two();
+            self.backdrops.0 = Self::make_instances(&device, self.backdrops.1);
+        }
+        let sprites: Vec<Sprite> = views
+            .iter()
+            .map(|(_, s)| match s.backdrop {
+                Some(b) => Sprite { pos: [0.5, 0.5], size: [1.0, 1.0], uv: b.uv.0, color: b.tint.0, rot: 0.0 },
+                None => Sprite { pos: [0.0; 2], size: [0.0; 2], uv: [0; 4], color: [0; 4], rot: 0.0 },
+            })
+            .collect();
+        if let Some(sz) = wgpu::BufferSize::new((sprites.len() * std::mem::size_of::<Sprite>()) as u64) {
+            self.belt.write_buffer(enc, &self.backdrops.0, 0, sz).copy_from_slice(bytemuck::cast_slice(&sprites));
+        }
+        self.pbr_renderer();
+        let p = self.pbr.as_mut().expect("pbr renderer");
+        p.prepare(&device, &mut self.belt, enc, &views, size);
+    }
+
+    /// Draw view `i`'s backdrop (if any) with the sprite pipeline over the whole target.
+    #[cfg(feature = "pbr")]
+    fn draw_backdrop(&self, pass: &mut wgpu::RenderPass, i: usize, backdrop: Option<crate::pbr::Backdrop>) {
+        let Some(b) = backdrop else { return };
+        let Some(Some(t)) = self.textures.get(b.tex.0 as usize) else { return };
+        let sz = std::mem::size_of::<Sprite>() as u64;
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.backdrops.2, &[]);
+        pass.set_bind_group(1, &t.bind, &[]);
+        pass.set_vertex_buffer(0, self.backdrops.0.slice(i as u64 * sz..(i as u64 + 1) * sz));
+        pass.draw(0..4, 0..1);
     }
 
     /// Record the main pass (terrain, then the sprite layers) into `view`.
@@ -1311,10 +1520,19 @@ impl Renderer {
         let scene3d = self.r3d.as_ref().filter(|_| frame.scene.enabled);
         #[cfg(not(feature = "3d"))]
         let scene3d: Option<()> = None;
+        #[cfg(feature = "pbr")]
+        let pbr_views: Vec<(Option<u32>, bool)> = self.pbr.as_ref().map(|p| p.views().collect()).unwrap_or_default();
+        #[cfg(not(feature = "pbr"))]
+        let pbr_views: Vec<(Option<u32>, bool)> = Vec::new();
+        let pre_passes = scene3d.is_some() || !pbr_views.is_empty();
+        #[cfg(feature = "3d")]
+        let mut first = if pre_passes { timer.and_then(|t| t.writes(true, false)) } else { None };
         #[cfg(feature = "3d")]
         if let Some(r) = scene3d {
-            r.encode(enc, &frame.scene, timer.and_then(|t| t.writes(true, false)));
+            r.encode(enc, &frame.scene, first.take());
         }
+        #[cfg(feature = "pbr")]
+        let pbr_main = self.encode_pbr(frame, enc, &pbr_views, &mut first);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
@@ -1333,13 +1551,18 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: timer.and_then(|t| t.writes(scene3d.is_none(), true)),
+                timestamp_writes: timer.and_then(|t| t.writes(!pre_passes, true)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             #[cfg(feature = "3d")]
             if let Some(r) = scene3d {
                 r.draw_finish(&mut pass);
+            }
+            #[cfg(feature = "pbr")]
+            if let (Some(i), Some(p)) = (pbr_main, self.pbr.as_ref()) {
+                self.draw_backdrop(&mut pass, i, frame.pbr.backdrop);
+                p.draw_finish(&mut pass, i);
             }
             if let Some(td) = frame.terrain {
                 if let Some(Some(t)) = self.terrains.get(td.id as usize) {
@@ -1399,6 +1622,44 @@ impl Renderer {
                 pass.draw(0..4, b.start..end);
             }
         }
+    }
+}
+
+impl Renderer {
+    /// Encode every PBR view's passes; render targets get their finished image here. Returns
+    /// the main view's index, whose finish is drawn in the main pass.
+    #[cfg(feature = "pbr")]
+    fn encode_pbr(&self, frame: &Frame, enc: &mut wgpu::CommandEncoder, views: &[(Option<u32>, bool)], first: &mut Option<wgpu::RenderPassTimestampWrites<'_>>) -> Option<usize> {
+        let p = self.pbr.as_ref()?;
+        let textures = &self.textures;
+        let tex = |id: TexId| textures.get(id.0 as usize).and_then(|t| t.as_ref()).map(|t| &t.bind);
+        let mut main = None;
+        let offscreen = frame.pbr_views.active();
+        for (i, &(key, alpha)) in views.iter().enumerate() {
+            p.encode_view(enc, i, &tex, first);
+            let Some(target) = key else {
+                main = Some(i);
+                continue;
+            };
+            let Some(view) = p.target_view(TexId(target)) else { continue };
+            let scene = offscreen.iter().find(|(t, _)| t.0 == target).map(|(_, s)| s);
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pbr target"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(if alpha { wgpu::Color::TRANSPARENT } else { wgpu::Color::BLACK }), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.draw_backdrop(&mut pass, i, scene.and_then(|s| s.backdrop));
+            p.draw_finish(&mut pass, i);
+        }
+        main
     }
 }
 

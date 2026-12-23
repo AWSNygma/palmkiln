@@ -911,10 +911,31 @@ pub struct NodeInfo {
     pub skin: Option<usize>,
 }
 
+/// A primitive's default material and its variant mappings.
+#[derive(Clone, Debug, Default)]
+pub struct PrimMaterial {
+    pub default: Option<usize>,
+    pub variants: Vec<(usize, usize)>,
+}
+
+impl PrimMaterial {
+    pub fn resolve(&self, variant: Option<usize>) -> Option<usize> {
+        variant.and_then(|v| self.variants.iter().find(|m| m.0 == v).map(|m| m.1)).or(self.default)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MeshInfo {
     pub name: String,
     pub primitives: usize,
+    /// Index of the mesh's first primitive when all meshes' primitives are numbered in order.
+    pub first_prim: usize,
+    pub prim_materials: Vec<PrimMaterial>,
+    /// Some primitive has joints and weights.
+    pub skinned: bool,
+    /// The skin of the first node that draws this mesh with a skin (its joint indices are
+    /// remapped to that skin's palette on upload).
+    pub skin: Option<usize>,
     /// Offset of this mesh's morph weights in `Pose::weights`.
     pub weight_offset: usize,
     pub default_weights: Vec<f32>,
@@ -970,20 +991,26 @@ impl ModelInfo {
             }
         }
         let mut weight_offset = 0;
+        let mut first_prim = 0;
         let mut meshes = Vec::with_capacity(d.meshes.len());
-        for m in &d.meshes {
+        for (mi, m) in d.meshes.iter().enumerate() {
             let targets = m.primitives.iter().map(|p| p.targets.len()).max().unwrap_or(0);
             let mut w = m.weights.clone();
             w.resize(targets, 0.0);
             meshes.push(MeshInfo {
                 name: m.name.clone(),
                 primitives: m.primitives.len(),
+                first_prim,
+                prim_materials: m.primitives.iter().map(|p| PrimMaterial { default: p.material, variants: p.variants.clone() }).collect(),
+                skinned: m.primitives.iter().any(|p| !p.skin.is_empty()),
+                skin: d.nodes.iter().find(|n| n.mesh == Some(mi) && n.skin.is_some()).and_then(|n| n.skin),
                 weight_offset,
                 default_weights: w,
                 target_names: m.target_names.clone(),
                 bounds: (Vec3::ZERO, Vec3::ZERO),
             });
             weight_offset += targets;
+            first_prim += m.primitives.len();
         }
         // Merge skins into shared palettes.
         let mut palettes: Vec<Palette> = Vec::new();
