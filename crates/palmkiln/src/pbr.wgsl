@@ -50,6 +50,8 @@ struct Material {
     emissive: vec4<f32>,
     pbr: vec4<f32>,         // metallic, roughness, normal scale, occlusion strength
     alpha: vec4<f32>,       // cutoff, unlit, double sided, additive
+    sets: vec4<f32>,        // 1 = TEXCOORD_1 for base colour, metallic-roughness, normal, occlusion
+    sets2: vec4<f32>,       // x: emissive
 };
 
 @group(1) @binding(0) var<uniform> mat: Material;
@@ -73,6 +75,7 @@ struct VIn {
     @location(1) normal: vec4<f32>,
     @location(2) tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
+    @location(13) uv1: vec2<f32>,
     @location(4) color: vec4<f32>,
 };
 
@@ -95,6 +98,7 @@ struct VOut {
     @location(3) uv: vec2<f32>,
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) params: vec4<f32>,
+    @location(6) uv1: vec2<f32>,
 };
 
 struct Deformed {
@@ -161,7 +165,9 @@ fn vs_main(v: VIn, i: IIn) -> VOut {
     o.world = d.world;
     o.normal = d.normal;
     o.tangent = d.tangent;
-    o.uv = v.uv;
+    // Per-draw offset of TEXCOORD_0 (scrolling surfaces).
+    o.uv = v.uv + i.params.zw;
+    o.uv1 = v.uv1;
     o.color = v.color * i.tint;
     o.params = i.params;
     return o;
@@ -171,21 +177,27 @@ struct SOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
+    @location(2) uv1: vec2<f32>,
 };
+
+fn pick_uv(which: f32, uv0: vec2<f32>, uv1: vec2<f32>) -> vec2<f32> {
+    return select(uv0, uv1, which > 0.5);
+}
 
 @vertex
 fn vs_shadow(v: VIn, i: IIn) -> SOut {
     let d = deform(v, i);
     var o: SOut;
     o.clip = view.light_vp * vec4<f32>(d.world, 1.0);
-    o.uv = v.uv;
+    o.uv = v.uv + i.params.zw;
+    o.uv1 = v.uv1;
     o.alpha = v.color.a * i.tint.a;
     return o;
 }
 
 @fragment
 fn fs_shadow_mask(i: SOut) {
-    let a = mat.base.a * i.alpha * textureSample(base_tex, mat_samp, i.uv).a;
+    let a = mat.base.a * i.alpha * textureSample(base_tex, mat_samp, pick_uv(mat.sets.x, i.uv, i.uv1)).a;
     if (a < mat.alpha.x) {
         discard;
     }
@@ -336,10 +348,10 @@ fn specular_occlusion(NoV: f32, ao: f32, roughness: f32) -> f32 {
 
 fn shade(in: VOut, front: bool, base: vec4<f32>) -> vec3<f32> {
     // Sample everything first: implicit-derivative samples must stay in uniform control flow.
-    let tn = textureSample(normal_tex, mat_samp, in.uv).rgb * 2.0 - 1.0;
-    let mr = textureSample(mr_tex, mat_samp, in.uv);
-    let occlusion = textureSample(occlusion_tex, mat_samp, in.uv).r;
-    let emissive = mat.emissive.rgb * textureSample(emissive_tex, mat_samp, in.uv).rgb;
+    let tn = textureSample(normal_tex, mat_samp, pick_uv(mat.sets.z, in.uv, in.uv1)).rgb * 2.0 - 1.0;
+    let mr = textureSample(mr_tex, mat_samp, pick_uv(mat.sets.y, in.uv, in.uv1));
+    let occlusion = textureSample(occlusion_tex, mat_samp, pick_uv(mat.sets.w, in.uv, in.uv1)).r;
+    let emissive = mat.emissive.rgb * textureSample(emissive_tex, mat_samp, pick_uv(mat.sets2.x, in.uv, in.uv1)).rgb;
     let unlit = mat.alpha.y > 0.5 || in.params.y > 0.5;
     if (unlit) {
         return base.rgb;
@@ -438,7 +450,7 @@ fn finish(in: VOut, rgb: vec3<f32>, a: f32, additive: bool) -> vec4<f32> {
 }
 
 fn base_color(in: VOut) -> vec4<f32> {
-    return mat.base * in.color * textureSample(base_tex, mat_samp, in.uv);
+    return mat.base * in.color * textureSample(base_tex, mat_samp, pick_uv(mat.sets.x, in.uv, in.uv1));
 }
 
 @fragment

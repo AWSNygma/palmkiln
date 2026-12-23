@@ -249,13 +249,16 @@ pub struct Vertex {
     pub normal: [f32; 3],
     /// xyz tangent, w = bitangent sign (glTF `TANGENT`).
     pub tangent: [f32; 4],
+    /// `TEXCOORD_0`.
     pub uv: [f32; 2],
+    /// `TEXCOORD_1` (zero when the file has none).
+    pub uv1: [f32; 2],
     pub color: [f32; 4],
 }
 
 impl Default for Vertex {
     fn default() -> Self {
-        Vertex { pos: [0.0; 3], normal: [0.0, 1.0, 0.0], tangent: [1.0, 0.0, 0.0, 1.0], uv: [0.0; 2], color: [1.0; 4] }
+        Vertex { pos: [0.0; 3], normal: [0.0, 1.0, 0.0], tangent: [1.0, 0.0, 0.0, 1.0], uv: [0.0; 2], uv1: [0.0; 2], color: [1.0; 4] }
     }
 }
 
@@ -327,9 +330,14 @@ impl Primitive {
         }
     }
 
-    /// MikkTSpace tangents from positions, normals and UVs.
+    /// MikkTSpace tangents from positions, normals and `TEXCOORD_0`.
     pub fn generate_tangents(&mut self) {
-        struct Geo<'a>(&'a mut Primitive);
+        self.generate_tangents_for(0);
+    }
+
+    /// MikkTSpace tangents for the UV set (0 or 1) the normal map uses.
+    pub fn generate_tangents_for(&mut self, uv_set: u32) {
+        struct Geo<'a>(&'a mut Primitive, u32);
         impl bevy_mikktspace::Geometry for Geo<'_> {
             fn num_faces(&self) -> usize {
                 self.0.indices.len() / 3
@@ -344,7 +352,8 @@ impl Primitive {
                 self.0.vertices[self.0.indices[face * 3 + vert] as usize].normal
             }
             fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
-                self.0.vertices[self.0.indices[face * 3 + vert] as usize].uv
+                let v = &self.0.vertices[self.0.indices[face * 3 + vert] as usize];
+                if self.1 == 1 { v.uv1 } else { v.uv }
             }
             fn set_tangent(&mut self, t: Option<bevy_mikktspace::TangentSpace>, face: usize, vert: usize) {
                 let i = self.0.indices[face * 3 + vert] as usize;
@@ -358,7 +367,7 @@ impl Primitive {
         if self.indices.len() < 3 {
             return;
         }
-        let _ = bevy_mikktspace::generate_tangents(&mut Geo(self));
+        let _ = bevy_mikktspace::generate_tangents(&mut Geo(self, uv_set));
     }
 
     /// A flat quad in the XZ plane, `size` across, facing +Y, UVs 0..1 (decals, tiles).
@@ -423,11 +432,18 @@ pub struct TexRef {
     pub wrap: [Wrap; 2],
     /// Nearest-neighbour magnification (glTF sampler `magFilter` 9728).
     pub nearest: bool,
+    /// Texture coordinate set: 0 (`TEXCOORD_0`) or 1 (`TEXCOORD_1`), glTF `texCoord`.
+    pub uv_set: u32,
 }
 
 impl TexRef {
     pub fn new(image: usize) -> TexRef {
-        TexRef { image, wrap: [Wrap::Repeat; 2], nearest: false }
+        TexRef { image, wrap: [Wrap::Repeat; 2], nearest: false, uv_set: 0 }
+    }
+
+    /// The same image read with `TEXCOORD_1`.
+    pub fn uv1(self) -> TexRef {
+        TexRef { uv_set: 1, ..self }
     }
 }
 
@@ -656,8 +672,8 @@ impl ModelData {
         }
 
         // Materials.
-        let texref = |info: Option<gltf::texture::Texture>| -> Option<TexRef> {
-            let tex = info?;
+        let texref = |info: Option<(gltf::texture::Texture, u32)>| -> Option<TexRef> {
+            let (tex, uv_set) = info?;
             let s = tex.sampler();
             let wrap = |w: gltf::texture::WrappingMode| match w {
                 gltf::texture::WrappingMode::Repeat => Wrap::Repeat,
@@ -668,6 +684,7 @@ impl ModelData {
                 image: tex.source().index(),
                 wrap: [wrap(s.wrap_s()), wrap(s.wrap_t())],
                 nearest: s.mag_filter() == Some(gltf::texture::MagFilter::Nearest),
+                uv_set: uv_set.min(1),
             })
         };
         for m in doc.materials() {
@@ -680,16 +697,16 @@ impl ModelData {
             out.materials.push(Material {
                 name: m.name().unwrap_or("").to_string(),
                 base_color: pbr.base_color_factor(),
-                base_color_tex: texref(pbr.base_color_texture().map(|t| t.texture())),
+                base_color_tex: texref(pbr.base_color_texture().map(|t| (t.texture(), t.tex_coord()))),
                 metallic: pbr.metallic_factor(),
                 roughness: pbr.roughness_factor(),
-                metallic_roughness_tex: texref(pbr.metallic_roughness_texture().map(|t| t.texture())),
-                normal_tex: texref(m.normal_texture().map(|t| t.texture())),
+                metallic_roughness_tex: texref(pbr.metallic_roughness_texture().map(|t| (t.texture(), t.tex_coord()))),
+                normal_tex: texref(m.normal_texture().map(|t| (t.texture(), t.tex_coord()))),
                 normal_scale: m.normal_texture().map_or(1.0, |t| t.scale()),
-                occlusion_tex: texref(m.occlusion_texture().map(|t| t.texture())),
+                occlusion_tex: texref(m.occlusion_texture().map(|t| (t.texture(), t.tex_coord()))),
                 occlusion_strength: m.occlusion_texture().map_or(1.0, |t| t.strength()),
                 emissive: [e[0] * strength, e[1] * strength, e[2] * strength],
-                emissive_tex: texref(m.emissive_texture().map(|t| t.texture())),
+                emissive_tex: texref(m.emissive_texture().map(|t| (t.texture(), t.tex_coord()))),
                 alpha: match m.alpha_mode() {
                     gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
                     gltf::material::AlphaMode::Mask => AlphaMode::Mask(m.alpha_cutoff().unwrap_or(0.5)),
@@ -714,7 +731,7 @@ impl ModelData {
             }
         }
         // Which materials need tangents (normal-mapped).
-        let normal_mapped: Vec<bool> = out.materials.iter().map(|m| m.normal_tex.is_some()).collect();
+        let normal_mapped: Vec<Option<u32>> = out.materials.iter().map(|m| m.normal_tex.map(|t| t.uv_set)).collect();
 
         if let Some(vs) = doc.variants() {
             out.variants = vs.map(|v| v.name().to_string()).collect();
@@ -745,6 +762,7 @@ impl ModelData {
                 let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(|i| i.collect());
                 let tangents: Option<Vec<[f32; 4]>> = reader.read_tangents().map(|i| i.collect());
                 let uvs: Option<Vec<[f32; 2]>> = reader.read_tex_coords(0).map(|i| i.into_f32().collect());
+                let uvs1: Option<Vec<[f32; 2]>> = reader.read_tex_coords(1).map(|i| i.into_f32().collect());
                 let colors: Option<Vec<[f32; 4]>> = reader.read_colors(0).map(|i| i.into_rgba_f32().collect());
                 let mut vertices: Vec<Vertex> = (0..n)
                     .map(|i| Vertex {
@@ -752,6 +770,7 @@ impl ModelData {
                         normal: normals.as_ref().map_or([0.0, 1.0, 0.0], |v| v[i]),
                         tangent: tangents.as_ref().map_or([1.0, 0.0, 0.0, 1.0], |v| v[i]),
                         uv: uvs.as_ref().map_or([0.0; 2], |v| v[i]),
+                        uv1: uvs1.as_ref().map_or([0.0; 2], |v| v[i]),
                         color: colors.as_ref().map_or([1.0; 4], |v| v[i]),
                     })
                     .collect();
@@ -792,11 +811,11 @@ impl ModelData {
                 if normals.is_none() {
                     p.compute_normals();
                 }
-                let needs_tangents = tangents.is_none()
-                    && uvs.is_some()
-                    && (material.is_some_and(|i| normal_mapped[i]) || p.variants.iter().any(|v| normal_mapped.get(v.1) == Some(&true)));
-                if needs_tangents {
-                    p.generate_tangents();
+                let normal_set = material.and_then(|i| normal_mapped[i]).or_else(|| p.variants.iter().find_map(|v| normal_mapped.get(v.1).copied().flatten()));
+                if let (None, Some(set)) = (&tangents, normal_set) {
+                    if (set == 0 && uvs.is_some()) || (set == 1 && uvs1.is_some()) {
+                        p.generate_tangents_for(set);
+                    }
                 }
                 m.primitives.push(p);
             }

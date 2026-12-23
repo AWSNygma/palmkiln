@@ -66,6 +66,7 @@ struct GpuVertex {
     normal: [i16; 4],
     tangent: [i16; 4],
     uv: [f32; 2],
+    uv1: [f32; 2],
     color: [u16; 4],
 }
 
@@ -106,6 +107,10 @@ struct MaterialU {
     emissive: [f32; 4],
     pbr: [f32; 4],
     alpha: [f32; 4],
+    /// 1 where a texture reads TEXCOORD_1: base colour, metallic-roughness, normal,
+    /// occlusion; emissive in `sets2.x`.
+    sets: [f32; 4],
+    sets2: [f32; 4],
 }
 
 #[repr(C)]
@@ -649,7 +654,7 @@ impl PbrRenderer {
 
         let default_mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pbr default material"),
-            contents: bytemuck::bytes_of(&MaterialU { base: [1.0; 4], emissive: [0.0; 4], pbr: [0.0, 0.5, 1.0, 1.0], alpha: [0.5, 0.0, 0.0, 0.0] }),
+            contents: bytemuck::bytes_of(&MaterialU { base: [1.0; 4], emissive: [0.0; 4], pbr: [0.0, 0.5, 1.0, 1.0], alpha: [0.5, 0.0, 0.0, 0.0], sets: [0.0; 4], sets2: [0.0; 4] }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let mut samplers = HashMap::new();
@@ -907,6 +912,8 @@ impl PbrRenderer {
                 emissive: [m.emissive[0], m.emissive[1], m.emissive[2], 0.0],
                 pbr: [m.metallic, m.roughness, m.normal_scale, m.occlusion_strength],
                 alpha: [cutoff, m.unlit as u32 as f32, m.double_sided as u32 as f32, matches!(m.alpha, AlphaMode::Additive) as u32 as f32],
+                sets: [m.base_color_tex, m.metallic_roughness_tex, m.normal_tex, m.occlusion_tex].map(|t| t.map_or(0.0, |t| t.uv_set.min(1) as f32)),
+                sets2: [m.emissive_tex.map_or(0.0, |t| t.uv_set.min(1) as f32), 0.0, 0.0, 0.0],
             };
             let at = i * MATERIAL_STRIDE as usize;
             mat_bytes[at..at + std::mem::size_of::<MaterialU>()].copy_from_slice(bytemuck::bytes_of(&u));
@@ -961,6 +968,7 @@ impl PbrRenderer {
                     normal: [snorm16(v.normal[0]), snorm16(v.normal[1]), snorm16(v.normal[2]), 0],
                     tangent: [snorm16(v.tangent[0]), snorm16(v.tangent[1]), snorm16(v.tangent[2]), if v.tangent[3] < 0.0 { -32767 } else { 32767 }],
                     uv: v.uv,
+                    uv1: v.uv1,
                     color: v.color.map(unorm16),
                 });
             }
@@ -1223,7 +1231,7 @@ impl PbrRenderer {
         }
         let format = if key.alpha { ALPHA_HDR } else { self.hdr };
         let msaa = self.cfg.msaa;
-        let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Snorm16x4, 3 => Float32x2, 4 => Unorm16x4];
+        let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm16x4, 2 => Snorm16x4, 3 => Float32x2, 13 => Float32x2, 4 => Unorm16x4];
         let iattrs = wgpu::vertex_attr_array![5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Uint32x4, 12 => Uint32x4];
         let mesh_buffers = [
             Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<GpuVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vattrs }),
@@ -1823,8 +1831,8 @@ mod tests {
     fn uniform_layouts() {
         assert_eq!(std::mem::size_of::<ViewU>(), 752);
         assert!(std::mem::size_of::<ViewU>() as u64 <= VIEW_STRIDE);
-        assert_eq!(std::mem::size_of::<GpuVertex>(), 44);
-        assert_eq!(std::mem::size_of::<MaterialU>(), 64);
+        assert_eq!(std::mem::size_of::<GpuVertex>(), 52);
+        assert_eq!(std::mem::size_of::<MaterialU>(), 96);
     }
 
     #[test]
