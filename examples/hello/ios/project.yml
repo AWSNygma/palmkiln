@@ -1,0 +1,52 @@
+# Generate with: cd examples/hello/ios && xcodegen
+# Set DEVELOPMENT_TEAM to your Team ID to run on a device; don't commit it.
+name: Hello
+options:
+  bundleIdPrefix: com.palmkiln
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+targets:
+  Hello:
+    type: application
+    platform: iOS
+    sources:
+      - path: main.m
+      - path: Assets.xcassets
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.palmkiln.hello
+        PRODUCT_NAME: Hello
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        DEAD_CODE_STRIPPING: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ARCHS: arm64
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/build/rust
+        OTHER_LDFLAGS: -lhello
+        ENABLE_BITCODE: NO
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+    dependencies:
+      - sdk: UIKit.framework
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: Foundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AVFAudio.framework
+      - sdk: CoreAudio.framework
+      - sdk: GameKit.framework
+    preBuildScripts:
+      - name: Build Rust
+        script: zsh "$SRCROOT/build_rust.sh"
+        basedOnDependencyAnalysis: false
+        outputFiles:
+          - $(SRCROOT)/build/rust/libhello.a

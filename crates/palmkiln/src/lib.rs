@@ -1,0 +1,47 @@
+//! Palmkiln: an agent-first engine for mobile games in Rust.
+//!
+//! A small layer over wgpu (Metal) with a native UIKit host for iPhone and iPad and a
+//! winit host for developing on the Mac. A game implements [`Game`]; the host calls
+//! `init` once and `frame` every display refresh, and the game fills a [`Frame`] with
+//! sprites. Everything else is optional services.
+//!
+//! - `sprite`: the draw list (`Frame` of layers of 32-byte instanced quads).
+//! - `gfx`: the wgpu renderer, textures, offscreen capture to PNG.
+//! - `image`: CPU raster, SDF shape painter and atlas packer for procedural art.
+//! - `terrain`: height-blended splat terrain drawn under the sprite layers.
+//! - `font`: 5x7 bitmap font.
+//! - `input`: touch gesture recognizer (tap, double tap, long press, drag, pinch).
+//! - `camera`: 2D camera.
+//! - `audio`, `synth`: 40-voice mixer, procedural music, offline synthesis helpers.
+//! - `cloud`: iCloud key-value store and documents (a plain folder on the Mac).
+//! - `platform`: config, data directory, atomic writes, haptics, frame rate, power
+//!   state, environment flags, Game Center.
+//! - `core`: the platform-neutral frame loop; `app` (macOS) and `ios` (UIKit) host it.
+
+#[cfg(not(target_os = "ios"))]
+mod app;
+pub mod audio;
+pub mod camera;
+pub mod cloud;
+pub mod core;
+pub mod font;
+pub mod gfx;
+pub mod image;
+pub mod input;
+pub mod platform;
+pub mod synth;
+#[cfg(target_os = "ios")]
+mod ios;
+pub mod sprite;
+pub mod terrain;
+
+#[cfg(not(target_os = "ios"))]
+pub use app::run;
+pub use core::{Ctx, Game, Insets, Key};
+#[cfg(target_os = "ios")]
+pub use ios::run;
+pub use camera::Camera2D;
+pub use gfx::{Filter, Renderer};
+pub use input::{Gesture, V2};
+pub use platform::{configure, Config};
+pub use sprite::{Cam, Frame, Rgba, Sprite, TerrainDraw, TexId, Uv};

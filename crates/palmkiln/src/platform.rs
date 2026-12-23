@@ -1,0 +1,224 @@
+//! Small platform services: storage location, haptics, frame-rate hints,
+//! power state, opening URLs. Everything degrades to a no-op on desktop.
+
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Haptic {
+    Light,
+    Medium,
+    Heavy,
+    Success,
+    Warning,
+    Error,
+}
+
+/// App-wide settings. Call [`configure`] once, before anything reads the data
+/// directory or an engine flag (normally first thing in `main`).
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// Folder name under Application Support for saves and settings. Changing
+    /// it after release orphans existing saves.
+    pub data_dir_name: &'static str,
+    /// Prefix of the engine's own environment flags: `<prefix>_CAPTURE`,
+    /// `<prefix>_MUTE`, `<prefix>_DATA_DIR`, ...
+    pub env_prefix: &'static str,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config { data_dir_name: "Palmkiln", env_prefix: "PK" }
+    }
+}
+
+static CONFIG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+
+/// Set the app config. Only the first call counts; later calls are ignored.
+pub fn configure(config: Config) {
+    let _ = CONFIG.set(config);
+}
+
+/// The config passed to [`configure`], or the default.
+pub fn config() -> Config {
+    *CONFIG.get_or_init(Config::default)
+}
+
+/// An engine flag, `<env_prefix>_<name>` (for example `PK_CAPTURE`). Empty values
+/// count as unset, as with [`env`].
+pub fn engine_env(name: &str) -> Option<String> {
+    env(&format!("{}_{name}", config().env_prefix))
+}
+
+/// Per-app writable directory for saves and settings (created on demand).
+/// iOS: `<sandbox>/Library/Application Support/<data_dir_name>` (backed up by
+/// iCloud, never purged). macOS: `~/Library/Application Support/<data_dir_name>`.
+pub fn data_dir() -> PathBuf {
+    // Desktop only: `<prefix>_DATA_DIR` runs a second "device" with its own saves (cloud testing).
+    #[cfg(not(target_os = "ios"))]
+    if let Some(d) = engine_env("DATA_DIR") {
+        let dir = PathBuf::from(d);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let dir = home.join("Library").join("Application Support").join(config().data_dir_name);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Write a file atomically (temp + rename) so a kill mid-write can't corrupt a save.
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    // Flush to disk before the rename, so a crash or power loss can't leave the
+    // renamed file empty.
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+pub fn haptic(h: Haptic) {
+    #[cfg(target_os = "ios")]
+    crate::ios::haptic(h);
+    let _ = h;
+}
+
+/// The frame rate the game last asked for (the macOS host paces itself to it).
+#[cfg(not(target_os = "ios"))]
+static PREFERRED_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+
+/// Ask for a lower frame rate in menus/pause to save battery.
+pub fn set_preferred_fps(fps: u32) {
+    #[cfg(target_os = "ios")]
+    crate::ios::set_fps(fps);
+    #[cfg(not(target_os = "ios"))]
+    PREFERRED_FPS.store(fps.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame rate last passed to `set_preferred_fps` (60 until then).
+#[cfg(not(target_os = "ios"))]
+pub fn preferred_fps() -> u32 {
+    PREFERRED_FPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// iOS Low Power Mode is on (or the device is thermally stressed).
+pub fn power_constrained() -> bool {
+    #[cfg(target_os = "ios")]
+    return crate::ios::power_constrained();
+    #[cfg(not(target_os = "ios"))]
+    false
+}
+
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "ios")]
+    crate::ios::open_url(url);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    let _ = url;
+}
+
+/// Device-local timestamp for stats (seconds since UNIX epoch).
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Developer flag from the environment; empty values count as unset (the
+/// simulator launcher forwards every variable, set or not).
+pub fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// "IPHONE", "IPAD" or "MAC", for labels such as "FROM IPAD". Read on the main thread the
+/// first time (UIKit), then cached.
+pub fn device_kind() -> &'static str {
+    static KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(k) = KIND.get() {
+            return k;
+        }
+        match crate::ios::device_kind() {
+            Some(k) => KIND.get_or_init(|| k),
+            None => "DEVICE",
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    KIND.get_or_init(|| "MAC")
+}
+
+// ------------------------------------------------------------------ Game Center
+// No-ops off iOS. Every call is safe before sign-in (it does nothing).
+
+/// Sign in to Game Center (iOS shows its sheet if the player isn't signed in yet).
+pub fn game_center_start() {
+    #[cfg(target_os = "ios")]
+    crate::ios::gc_authenticate();
+}
+
+/// Signed in to Game Center.
+pub fn game_center_ready() -> bool {
+    #[cfg(target_os = "ios")]
+    return crate::ios::gc_authenticated();
+    #[cfg(not(target_os = "ios"))]
+    false
+}
+
+/// True once after the player signs in, so everything earned so far can be sent.
+pub fn game_center_signed_in() -> bool {
+    #[cfg(target_os = "ios")]
+    return crate::ios::gc_take_new_auth();
+    #[cfg(not(target_os = "ios"))]
+    false
+}
+
+/// Mark Game Center achievements as earned.
+pub fn game_center_achievements(ids: &[&str]) {
+    #[cfg(target_os = "ios")]
+    crate::ios::gc_report(ids);
+    let _ = ids;
+}
+
+/// Submit a leaderboard score.
+pub fn game_center_score(board: &str, score: i64) {
+    #[cfg(target_os = "ios")]
+    crate::ios::gc_submit(board, score);
+    let _ = (board, score);
+}
+
+/// Open the Game Center dashboard.
+pub fn game_center_show() {
+    #[cfg(target_os = "ios")]
+    crate::ios::gc_show();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_flags_use_the_prefix_and_ignore_empty_values() {
+        // Tests never call `configure`, so the default prefix applies.
+        assert_eq!(config().env_prefix, "PK");
+        std::env::set_var("PK_TEST_FLAG_SET", "1");
+        std::env::set_var("PK_TEST_FLAG_EMPTY", "");
+        assert_eq!(engine_env("TEST_FLAG_SET").as_deref(), Some("1"));
+        assert_eq!(engine_env("TEST_FLAG_EMPTY"), None);
+        assert_eq!(engine_env("TEST_FLAG_UNSET"), None);
+    }
+
+    #[test]
+    fn write_atomic_replaces_the_whole_file() {
+        let dir = std::env::temp_dir().join(format!("palmkiln-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("save.bin");
+        write_atomic(&path, b"first version").unwrap();
+        write_atomic(&path, b"2nd").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"2nd");
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

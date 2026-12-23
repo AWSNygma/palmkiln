@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = ["crates/palmkiln", "examples/hello"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Proprietary"
+repository = "https://github.com/AWSNygma/palmkiln"
+
+# CI runs `cargo clippy --all-targets -- -D warnings`. The allowed lints are style
+# choices in the hand-tuned painter and renderer code.
+[workspace.lints.clippy]
+excessive_precision = "allow"
+approx_constant = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+manual_range_contains = "allow"
+should_implement_trait = "allow"
+ptr_arg = "allow"
+single_match = "allow"
+manual_div_ceil = "allow"
+chunks_exact_to_as_chunks = "allow"
+redundant_static_lifetimes = "allow"
+
+[workspace.dependencies]
+palmkiln = { path = "crates/palmkiln" }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "metal", "wgsl"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "0.4"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"

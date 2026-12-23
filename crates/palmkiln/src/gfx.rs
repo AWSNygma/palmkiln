@@ -1,0 +1,1060 @@
+//! wgpu (Metal on Apple) renderer. One pipeline, one instance buffer, one draw
+//! call per batch. 20k sprites cost a single 640 KB upload per frame.
+
+use crate::sprite::{Cam, CamUniform, Frame, Sprite, TexId};
+use crate::terrain;
+use std::sync::Arc;
+
+const SHADER: &str = r#"
+struct Cam { scale: vec2<f32>, offset: vec2<f32> };
+@group(0) @binding(0) var<uniform> cam: Cam;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct VIn {
+    @builtin(vertex_index) vi: u32,
+    @location(0) pos: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) uv: vec4<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) rot: f32,
+};
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs(v: VIn) -> VOut {
+    let corner = vec2<f32>(f32(v.vi & 1u), f32(v.vi >> 1u));
+    let local = (corner - vec2<f32>(0.5, 0.5)) * v.size;
+    let c = cos(v.rot);
+    let s = sin(v.rot);
+    let p = v.pos + vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    var o: VOut;
+    o.clip = vec4<f32>(p * cam.scale + cam.offset, 0.0, 1.0);
+    o.uv = mix(v.uv.xy, v.uv.zw, corner);
+    o.color = v.color;
+    return o;
+}
+
+@fragment
+fn fs(i: VOut) -> @location(0) vec4<f32> {
+    return textureSample(tex, samp, i.uv) * i.color;
+}
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    Linear,
+    Nearest,
+}
+
+struct Tex {
+    texture: Arc<wgpu::Texture>,
+    bind: wgpu::BindGroup,
+    w: u32,
+    h: u32,
+}
+
+pub struct Renderer {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    tex_layout: wgpu::BindGroupLayout,
+    world_buf: wgpu::Buffer,
+    ui_buf: wgpu::Buffer,
+    world_bind: wgpu::BindGroup,
+    ui_bind: wgpu::BindGroup,
+    instances: wgpu::Buffer,
+    capacity: u64,
+    /// Reused, already-mapped staging memory for the per-frame uploads (sprites, cameras,
+    /// terrain uniform). `queue.write_buffer` created a new Metal buffer for them every
+    /// frame (about a fifth of the main thread on the Mac in a busy scene).
+    belt: wgpu::util::StagingBelt,
+    textures: Vec<Option<Tex>>,
+    linear: wgpu::Sampler,
+    linear_mip: wgpu::Sampler,
+    nearest: wgpu::Sampler,
+    pub adapter_name: String,
+    cam_layout: wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    terrain_pipeline: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    extended_terrain_pipeline:
+        Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    terrain_extension_source: Option<&'static str>,
+    terrains: Vec<Option<Terrain>>,
+}
+
+struct Terrain {
+    bind: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    size: [f32; 2],
+    repeat: f32,
+    extension: Option<wgpu::Texture>,
+}
+
+impl Renderer {
+    /// `make_surface` builds the platform surface (winit window on macOS,
+    /// CAMetalLayer on iOS) from the instance.
+    pub fn new(make_surface: impl FnOnce(&wgpu::Instance) -> wgpu::Surface<'static>, width: u32, height: u32) -> Renderer {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = make_surface(&instance);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .expect("no GPU adapter");
+        let adapter_name = adapter.get_info().name;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("palmkiln"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("request device");
+
+        let caps = surface.get_capabilities(&adapter);
+        // Non-sRGB target: colours are authored in gamma space, as is usual for 2D.
+        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        let mut config = surface.get_default_config(&adapter, width.max(1), height.max(1)).expect("surface config");
+        config.format = format;
+        config.present_mode = wgpu::PresentMode::Fifo;
+        config.desired_maximum_frame_latency = 2;
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sprite"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let cam_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cam"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tex"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sprite"),
+            bind_group_layouts: &[Some(&cam_layout), Some(&tex_layout)],
+            immediate_size: 0,
+        });
+        let attrs = wgpu::vertex_attr_array![
+            0 => Float32x2,
+            1 => Float32x2,
+            2 => Unorm16x4,
+            3 => Unorm8x4,
+            4 => Float32,
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sprite"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Sprite>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let mk_cam = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<CamUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let world_buf = mk_cam("world cam");
+        let ui_buf = mk_cam("ui cam");
+        let mk_bind = |buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &cam_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+            })
+        };
+        let world_bind = mk_bind(&world_buf);
+        let ui_bind = mk_bind(&ui_buf);
+        let capacity = 16 * 1024;
+        let instances = Self::make_instances(&device, capacity);
+        let mk_sampler = |f: wgpu::FilterMode| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: None,
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: f,
+                min_filter: f,
+                ..Default::default()
+            })
+        };
+        let linear = mk_sampler(wgpu::FilterMode::Linear);
+        let nearest = mk_sampler(wgpu::FilterMode::Nearest);
+        let linear_mip = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: None,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let belt = wgpu::util::StagingBelt::new(device.clone(), 1 << 20);
+        Renderer {
+            belt,
+            device,
+            queue,
+            surface,
+            config,
+            pipeline,
+            tex_layout,
+            world_buf,
+            ui_buf,
+            world_bind,
+            ui_bind,
+            instances,
+            capacity,
+            textures: Vec::new(),
+            linear,
+            linear_mip,
+            nearest,
+            adapter_name,
+            cam_layout,
+            format,
+            terrain_pipeline: None,
+            extended_terrain_pipeline: None,
+            terrain_extension_source: None,
+            terrains: Vec::new(),
+        }
+    }
+
+    fn make_instances(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instances"),
+            size: capacity * std::mem::size_of::<Sprite>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Upload premultiplied RGBA8 pixels as a new texture.
+    pub fn create_texture(&mut self, w: u32, h: u32, rgba: &[u8], filter: Filter) -> TexId {
+        let texture = Arc::new(self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }));
+        let id = self.bind_texture(texture, w, h, filter);
+        self.update_texture(id, rgba);
+        id
+    }
+
+    /// A linear-filtered texture with `levels` mip levels, box-filtered on the
+    /// CPU from `rgba` (premultiplied). For sprite atlases that are drawn both
+    /// close up and far away; keep atlas padding at least `2^(levels-1)` px.
+    pub fn create_texture_mipped(&mut self, w: u32, h: u32, rgba: &[u8], levels: u32) -> TexId {
+        let levels = levels.clamp(1, 32 - w.min(h).leading_zeros());
+        let texture = Arc::new(self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }));
+        let (mut lw, mut lh) = (w, h);
+        let mut level = std::borrow::Cow::Borrowed(rgba);
+        for mip in 0..levels {
+            if mip > 0 {
+                let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
+                level = std::borrow::Cow::Owned(crate::image::downsample(&level, lw, lh));
+                (lw, lh) = (nw, nh);
+            }
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &level,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lw * 4), rows_per_image: Some(lh) },
+                wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
+            );
+        }
+        let id = self.bind_texture(texture, w, h, Filter::Linear);
+        // Swap in the mip-aware sampler for this binding.
+        let t = self.textures[id.0 as usize].as_mut().expect("just bound");
+        let view = t.texture.create_view(&Default::default());
+        t.bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear_mip) },
+            ],
+        });
+        id
+    }
+
+    /// Second binding of an existing texture with a different filter
+    /// (e.g. nearest-sampled UI text from the same atlas).
+    pub fn alias_texture(&mut self, id: TexId, filter: Filter) -> TexId {
+        let t = self.textures[id.0 as usize].as_ref().expect("live texture");
+        let (tex, w, h) = (t.texture.clone(), t.w, t.h);
+        self.bind_texture(tex, w, h, filter)
+    }
+
+    fn bind_texture(&mut self, texture: Arc<wgpu::Texture>, w: u32, h: u32, filter: Filter) -> TexId {
+        let view = texture.create_view(&Default::default());
+        let sampler = match filter {
+            Filter::Linear => &self.linear,
+            Filter::Nearest => &self.nearest,
+        };
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        });
+        let t = Some(Tex { texture, bind, w, h });
+        if let Some(i) = self.textures.iter().position(|t| t.is_none()) {
+            self.textures[i] = t;
+            return TexId(i as u32);
+        }
+        self.textures.push(t);
+        TexId(self.textures.len() as u32 - 1)
+    }
+
+    /// Release a texture slot (GPU memory is freed once in-flight frames finish).
+    pub fn destroy_texture(&mut self, id: TexId) {
+        if let Some(t) = self.textures.get_mut(id.0 as usize) {
+            *t = None;
+        }
+    }
+
+    pub fn texture_size(&self, id: TexId) -> Option<(u32, u32)> {
+        self.textures.get(id.0 as usize).and_then(|t| t.as_ref()).map(|t| (t.w, t.h))
+    }
+
+    pub fn update_texture(&mut self, id: TexId, rgba: &[u8]) {
+        let Some(t) = self.textures.get(id.0 as usize).and_then(|t| t.as_ref()) else { return };
+        assert_eq!(rgba.len(), (t.w * t.h * 4) as usize);
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &t.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.w * 4), rows_per_image: Some(t.h) },
+            wgpu::Extent3d { width: t.w, height: t.h, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Create a height-blended terrain (see `terrain.rs`). `materials` holds
+    /// `terrain::MATERIALS` square straight-RGBA8 layers of `mat_size`;
+    /// `splat` holds two `w x h` RGBA8 layers, one texel per tile. `repeat` is
+    /// tiles per material repeat. Returns the id for `Frame::terrain`.
+    pub fn create_terrain(&mut self, mat_size: u32, materials: &[&[u8]], w: u32, h: u32, splat: &[u8], repeat: f32) -> u32 {
+        self.create_terrain_with_relief(
+            mat_size, materials, w, h, splat, repeat,
+            1, 1, &[128, 0, 0, 0],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_terrain_with_relief(
+        &mut self,
+        mat_size: u32,
+        materials: &[&[u8]],
+        w: u32,
+        h: u32,
+        splat: &[u8],
+        repeat: f32,
+        relief_w: u32,
+        relief_h: u32,
+        relief_rgba: &[u8],
+    ) -> u32 {
+        self.create_terrain_internal(
+            mat_size, materials, w, h, splat, repeat,
+            relief_w, relief_h, relief_rgba, None,
+        )
+    }
+
+    /// Add an optional RGBA8 material-control field. It is sampled in
+    /// the existing terrain pass, not composited over sprite layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_extended_terrain(
+        &mut self,
+        mat_size: u32,
+        materials: &[&[u8]],
+        w: u32,
+        h: u32,
+        splat: &[u8],
+        repeat: f32,
+        relief_w: u32,
+        relief_h: u32,
+        relief_rgba: &[u8],
+        rate: u32,
+        fragment: &'static str,
+    ) -> u32 {
+        assert!(rate > 0);
+
+        self.create_terrain_internal(
+            mat_size, materials, w, h, splat, repeat,
+            relief_w, relief_h, relief_rgba,
+            Some((rate, fragment)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_terrain_internal(
+        &mut self,
+        mat_size: u32,
+        materials: &[&[u8]],
+        w: u32,
+        h: u32,
+        splat: &[u8],
+        repeat: f32,
+        relief_w: u32,
+        relief_h: u32,
+        relief_rgba: &[u8],
+        extension_spec: Option<(u32, &'static str)>,
+    ) -> u32 {
+        assert!(relief_w > 0 && relief_h > 0);
+        assert_eq!(
+            relief_rgba.len(),
+            relief_w as usize * relief_h as usize * 4,
+        );
+
+        assert!(relief_w <= self.device.limits().max_texture_dimension_2d);
+        assert!(relief_h <= self.device.limits().max_texture_dimension_2d);
+
+        assert_eq!(materials.len() as u32, terrain::MATERIALS);
+        assert_eq!(splat.len(), (w * h * 4 * 2) as usize);
+        if let Some((_, fragment)) = extension_spec {
+            if let Some(previous) = self.terrain_extension_source {
+                assert_eq!(previous, fragment,
+                    "different terrain extension requested");
+            }
+
+            if self.extended_terrain_pipeline.is_none() {
+                self.extended_terrain_pipeline =
+                    Some(self.make_terrain_pipeline(Some(fragment)));
+
+                self.terrain_extension_source = Some(fragment);
+            }
+        } else if self.terrain_pipeline.is_none() {
+            self.terrain_pipeline =
+                Some(self.make_terrain_pipeline(None));
+        }
+        let levels = mat_size.ilog2() - 2;
+        let mats = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terrain materials"),
+            size: wgpu::Extent3d { width: mat_size, height: mat_size, depth_or_array_layers: terrain::MATERIALS },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (layer, data) in materials.iter().enumerate() {
+            assert_eq!(data.len(), (mat_size * mat_size * 4) as usize);
+            let mut cur = data.to_vec();
+            let mut size = mat_size;
+            for level in 0..levels {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &mats,
+                        mip_level: level,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &cur,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: Some(size) },
+                    wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                );
+                if level + 1 < levels {
+                    let half = size / 2;
+                    let mut next = vec![0u8; (half * half * 4) as usize];
+                    for y in 0..half as usize {
+                        for x in 0..half as usize {
+                            for c in 0..4 {
+                                let at = |xx: usize, yy: usize| cur[(yy * size as usize + xx) * 4 + c] as u32;
+                                let v = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
+                                next[(y * half as usize + x) * 4 + c] = ((v + 2) / 4) as u8;
+                            }
+                        }
+                    }
+                    cur = next;
+                    size = half;
+                }
+            }
+        }
+        let splat_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terrain splat"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 2 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &splat_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            splat,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 2 },
+        );
+        let relief = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terrain relief"),
+            size: wgpu::Extent3d {
+                width: relief_w,
+                height: relief_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &relief,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            relief_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(relief_w * 4),
+                rows_per_image: Some(relief_h),
+            },
+            wgpu::Extent3d {
+                width: relief_w,
+                height: relief_h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let relief_view = relief.create_view(&Default::default());
+
+        let extension = extension_spec.map(|(rate, _)| {
+            let width = w.checked_mul(rate).expect("extension width");
+            let height = h.checked_mul(rate).expect("extension height");
+
+            let limit = self.device.limits().max_texture_dimension_2d;
+
+            assert!(width <= limit && height <= limit);
+
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("terrain material extension"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        });
+
+        let extension_view = extension.as_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let wrap = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("terrain wrap"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 4,
+            ..Default::default()
+        });
+        let array = |t: &wgpu::Texture| {
+            t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+        };
+        let pipeline = if extension.is_some() {
+            &self.extended_terrain_pipeline
+        } else {
+            &self.terrain_pipeline
+        };
+
+        let layout = &pipeline.as_ref().unwrap().1;
+
+        let material_view = array(&mats);
+        let splat_view = array(&splat_tex);
+
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&material_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&splat_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(&wrap),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&self.linear),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&relief_view),
+            },
+        ];
+
+        if let Some(view) = &extension_view {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain"),
+            layout,
+            entries: &entries,
+        });
+
+        let t = Terrain {
+            bind,
+            uniform,
+            size: [w as f32, h as f32],
+            repeat,
+            extension,
+        };
+        if let Some(i) = self.terrains.iter().position(|t| t.is_none()) {
+            self.terrains[i] = Some(t);
+            i as u32
+        } else {
+            self.terrains.push(Some(t));
+            self.terrains.len() as u32 - 1
+        }
+    }
+
+    /// Upload a changed rectangle from a complete row-major field.
+    /// Queue::write_texture accepts a non-256-byte-aligned row pitch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_terrain_extension(
+        &mut self,
+        id: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        source_width: u32,
+        rgba: &[u8],
+    ) {
+        let terrain = self.terrains
+            .get(id as usize)
+            .and_then(|t| t.as_ref())
+            .expect("live terrain");
+
+        let texture = terrain.extension.as_ref()
+            .expect("terrain has no material extension");
+
+        assert!(width > 0 && height > 0);
+        assert_eq!(source_width, texture.width());
+
+        assert!(x.checked_add(width).is_some_and(|v| {
+            v <= texture.width()
+        }));
+
+        assert!(y.checked_add(height).is_some_and(|v| {
+            v <= texture.height()
+        }));
+
+        assert_eq!(
+            rgba.len(),
+            source_width as usize * texture.height() as usize * 4,
+        );
+
+        let offset = (y as usize * source_width as usize
+            + x as usize) * 4;
+
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba[offset..],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(source_width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    pub fn destroy_terrain(&mut self, id: u32) {
+        if let Some(slot) = self.terrains.get_mut(id as usize) {
+            *slot = None;
+        }
+    }
+
+    fn make_terrain_pipeline(
+        &self,
+        extension: Option<&'static str>,
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
+        let source = match extension {
+            Some(fragment) => {
+                std::borrow::Cow::Owned(terrain::extended_shader(fragment))
+            }
+            None => std::borrow::Cow::Borrowed(terrain::SHADER),
+        };
+
+        let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain"),
+            source: wgpu::ShaderSource::Wgsl(source),
+        });
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let samp = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let field = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float {
+                    filterable: true,
+                },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+
+        let mut entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            tex(1),
+            tex(2),
+            samp(3),
+            samp(4),
+            field(5),
+        ];
+
+        if extension.is_some() {
+            entries.push(field(6));
+        }
+
+        let layout = self.device.create_bind_group_layout(
+            &wgpu::BindGroupLayoutDescriptor {
+                label: Some("terrain"),
+                entries: &entries,
+            },
+        );
+        let pl = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain"),
+            bind_group_layouts: &[Some(&self.cam_layout), Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("terrain"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: self.format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        (pipe, layout)
+    }
+
+    /// Draw the frame. Returns false if the surface wasn't available (skip frame).
+    pub fn render(&mut self, frame: &Frame) -> bool {
+        let surface_tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return false;
+            }
+            _ => return false,
+        };
+        let view = surface_tex.texture.create_view(&Default::default());
+        let enc = self.encode(frame, &view);
+        self.queue.submit([enc.finish()]);
+        self.queue.present(surface_tex);
+        true
+    }
+
+    /// Development capture: draw `frame` into an offscreen target the size
+    /// of the surface (works with the display asleep or locked) and write it
+    /// as a PNG.
+    pub fn capture(&mut self, frame: &Frame, path: &std::path::Path) -> std::io::Result<()> {
+        let (w, h) = (self.config.width, self.config.height);
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut enc = self.encode(frame, &view);
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture read"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) } },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let data = slice.get_mapped_range().expect("capture map");
+        let bgra = matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut im = crate::image::Image::new(w, h);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let s = y * row as usize + x * 4;
+                let d = (y * w as usize + x) * 4;
+                let px = &data[s..s + 4];
+                let (r, b) = if bgra { (px[2], px[0]) } else { (px[0], px[2]) };
+                im.data[d..d + 4].copy_from_slice(&[r, px[1], b, 255]);
+            }
+        }
+        drop(data);
+        buf.unmap();
+        std::fs::write(path, im.to_png_rgb())
+    }
+
+    fn encode(&mut self, frame: &Frame, view: &wgpu::TextureView) -> wgpu::CommandEncoder {
+        let n = frame.sprites.len() as u64;
+        let render_world = frame.world;
+        if n > self.capacity {
+            self.capacity = n.next_power_of_two();
+            self.instances = Self::make_instances(&self.device, self.capacity);
+        }
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let upload = |belt: &mut wgpu::util::StagingBelt, enc: &mut wgpu::CommandEncoder, target: &wgpu::Buffer, bytes: &[u8]| {
+            if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+                belt.write_buffer(enc, target, 0, size).copy_from_slice(bytes);
+            }
+        };
+        if n > 0 {
+            upload(&mut self.belt, &mut enc, &self.instances, bytemuck::cast_slice(&frame.sprites[..n as usize]));
+        }
+        upload(&mut self.belt, &mut enc, &self.world_buf, bytemuck::bytes_of(&render_world));
+        upload(&mut self.belt, &mut enc, &self.ui_buf, bytemuck::bytes_of(&frame.ui));
+        if let Some(td) = frame.terrain {
+            if let Some(Some(t)) = self.terrains.get(td.id as usize) {
+                let u = [t.size[0], t.size[1], t.repeat, td.time];
+                upload(&mut self.belt, &mut enc, &t.uniform, bytemuck::cast_slice(&u));
+            }
+        }
+        self.belt.finish_and_recall_on_submit(&enc);
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("main"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: frame.clear[0],
+                            g: frame.clear[1],
+                            b: frame.clear[2],
+                            a: frame.clear[3],
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let Some(td) = frame.terrain {
+                if let Some(Some(t)) = self.terrains.get(td.id as usize) {
+                    let pipeline = if t.extension.is_some() {
+                        &self.extended_terrain_pipeline
+                    } else {
+                        &self.terrain_pipeline
+                    };
+
+                    let (pipe, _) = pipeline.as_ref()
+                        .expect("terrain pipeline registered");
+
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &self.world_bind, &[]);
+                    pass.set_bind_group(1, &t.bind, &[]);
+                    pass.draw(0..4, 0..1);
+                }
+            }
+            pass.set_pipeline(&self.pipeline);
+            if n > 0 {
+                pass.set_vertex_buffer(0, self.instances.slice(..n * std::mem::size_of::<Sprite>() as u64));
+            }
+            let mut cur_cam = None;
+            let mut cur_tex = None;
+            for b in &frame.batches {
+                let end = b.end.min(n as u32);
+                if end <= b.start {
+                    continue;
+                }
+                if cur_cam != Some(b.cam) {
+                    let bind = match b.cam {
+                        Cam::World => &self.world_bind,
+                        Cam::Ui => &self.ui_bind,
+                    };
+                    pass.set_bind_group(0, bind, &[]);
+                    cur_cam = Some(b.cam);
+                }
+                if cur_tex != Some(b.tex) {
+                    let Some(t) = self.textures.get(b.tex.0 as usize).and_then(|t| t.as_ref()) else { continue };
+                    pass.set_bind_group(1, &t.bind, &[]);
+                    cur_tex = Some(b.tex);
+                }
+                pass.draw(0..4, b.start..end);
+            }
+        }
+        enc
+    }
+}

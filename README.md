@@ -1,0 +1,155 @@
+# Palmkiln
+
+**An agent-first engine for mobile games, written in Rust.**
+
+Palmkiln is a small engine for iPhone and iPad games: a wgpu (Metal) sprite renderer, a native UIKit host, touch gestures, audio and procedural music, iCloud saves, Game Center and haptics. You develop on the Mac, where the same game runs in a window with the mouse acting as a finger.
+
+It is built to be worked on by coding agents as well as people:
+
+- **An agent can check its own work.** `PK_CAPTURE` renders a chosen frame offscreen to a PNG and exits, on a fixed 60 Hz clock so the same frame number always shows the same picture. Agents look at the image instead of guessing.
+- **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen).
+- **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
+- **One small codebase to read.** About 5,500 lines, one render pipeline, one instance buffer, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
+
+Games draw their art in code at launch (the SDF painter and atlas packer are part of the engine), so a game can ship with no asset files at all.
+
+## Games made with Palmkiln
+
+| Game | Platforms | |
+|---|---|---|
+| **Deadwall**: colony-survival RTS, thousands of infected on screen | iPhone, iPad | [App Store](https://apps.apple.com/us/app/deadwall/id6845838249) · [Website](https://skullchest.com/deadwall) |
+
+Palmkiln 0.1 is Deadwall's engine, taken out of the game so other games can share it. In the iPhone 18 Pro Max simulator Deadwall holds 60 fps with 15,000 awake infected attacking at once (23,000 to 28,000 sprites a frame).
+
+## Quick start
+
+```sh
+# Rust and the iOS targets
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+brew install xcodegen            # only needed for the Xcode project
+
+git clone https://github.com/AWSNygma/palmkiln.git && cd palmkiln
+
+cargo run --release -p hello                 # the example on the Mac
+scripts/ios_sim.sh "iPhone 17"               # the example in the iOS Simulator
+PK_CAPTURE=/tmp/hello.png PK_CAPTURE_FRAME=30 PK_MUTE=1 cargo run --release -p hello   # one frame to a PNG
+cargo test --release                         # tests
+```
+
+On the Mac: click to tap, drag to pan, scroll to zoom, shift+drag for a long-press drag.
+
+To run on a device or ship to the App Store, open the example's Xcode project:
+
+```sh
+cd examples/hello/ios && xcodegen && open Hello.xcodeproj
+```
+
+Set your Team ID in Xcode's Signing settings (or `DEVELOPMENT_TEAM` in `project.yml`, without committing it), pick the Release configuration, and run.
+
+## A game in 30 lines
+
+```rust
+use palmkiln::{camera, Cam, Config, Ctx, Filter, Frame, Game, Gesture, Rgba, TexId, Uv};
+
+struct MyGame { tex: Option<TexId>, white: Uv, taps: u32 }
+
+impl Game for MyGame {
+    fn init(&mut self, ctx: &mut Ctx) {
+        let rgba = vec![255u8; 4 * 4 * 4];                 // a 4x4 white texture
+        self.tex = Some(ctx.gfx.create_texture(4, 4, &rgba, Filter::Linear));
+    }
+
+    fn frame(&mut self, ctx: &mut Ctx, frame: &mut Frame) {
+        for g in ctx.gestures {
+            if let Gesture::Tap { .. } = g { self.taps += 1; }
+        }
+        frame.ui = camera::ui_uniform(ctx.screen);         // pixel space, y down
+        frame.layer(self.tex.unwrap(), Cam::Ui);
+        let s = 40.0 * ctx.ppp * (1 + self.taps % 5) as f32;
+        frame.quad(ctx.screen.x / 2.0, ctx.screen.y / 2.0, s, s, self.white, Rgba::rgb(255, 180, 60));
+    }
+
+    fn suspend(&mut self) { /* save here: iOS may end the app after this */ }
+}
+
+fn main() {
+    palmkiln::configure(Config { data_dir_name: "MyGame", env_prefix: "PK" });
+    palmkiln::run("My Game", MyGame { tex: None, white: Uv([0, 0, 65535, 65535]), taps: 0 });
+}
+```
+
+This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal.rs) (`cargo run --release -p palmkiln --example minimal`). [`examples/hello`](examples/hello/src/lib.rs) is a complete version with a painted atlas, a world camera, pinch zoom, text, sound and haptics, plus its iOS project.
+
+## What's in it
+
+| Module | What it does |
+|---|---|
+| `core` | `Game` trait (`init`, `frame`, `suspend`, `resume`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, keys |
+| `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture and camera (`Cam::World` or `Cam::Ui`) |
+| `gfx` | wgpu renderer (Metal only), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
+| `terrain` | Height-blended splat terrain drawn under the sprite layers |
+| `image` | CPU RGBA image, anti-aliased SDF shapes (circles, ellipses, rounded rects, polygons, lines), shelf atlas packer, mip downsampling, PNG encoder |
+| `font` | 5x7 bitmap font baked into your atlas: measure, draw, centre, shadow |
+| `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan) |
+| `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion |
+| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
+| `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
+| `platform` | `configure`, data directory, atomic writes, haptics, preferred frame rate, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
+| `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing, multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions |
+| `app` | macOS dev host (winit): mouse as touch, keyboard, 10 fps while the window is covered, timer pacing below 60 fps |
+
+### A frame
+
+1. The host (display link on iOS, winit redraw on the Mac) collects touches, runs them through the gesture recognizer and calls `Game::frame`.
+2. The game pushes sprites into the `Frame`, layer by layer.
+3. The renderer uploads every instance once and draws each layer with one instanced call.
+4. Audio runs on its own thread; the game sends it commands over a channel.
+
+Keep simulation and drawing apart in your game: a fixed-step simulation with interpolated drawing keeps it deterministic and testable without a GPU. Deadwall steps at 30 Hz and draws at 60.
+
+## Engine flags
+
+The engine reads these from the environment. The prefix is `PK` unless the game sets another with `configure` (Deadwall uses `SF`). Empty values count as unset, because the simulator launcher forwards every variable.
+
+| Flag | Effect |
+|---|---|
+| `PK_CAPTURE=path.png` | Render one frame offscreen to a PNG, then exit (status 0, or 1 if writing failed) |
+| `PK_CAPTURE_FRAME=n` | Capture frame n (from 1) on a fixed 1/60 s clock; Mac only |
+| `PK_CAPTURE_AT=secs` | Capture after this many seconds of real time (default 20) |
+| `PK_CAPTURE_ISOLATE=1` | During a capture, ignore mouse and keyboard input to the window (Mac) |
+| `PK_MUTE=1` | Don't open an audio device |
+| `PK_DATA_DIR=dir` | Use this folder for saves instead of Application Support (Mac) |
+| `PK_CLOUD_DIR=dir` | Use this folder as iCloud (Mac), so two hosts with different `PK_DATA_DIR`s sync through it |
+| `PK_FAKE_NOTCH=1` | Simulate an iPhone safe area on the Mac |
+| `PK_ART_LOG=1`, `PK_ATLAS_MANIFEST=file.csv` | Atlas packing diagnostics |
+
+`[capture] frame index=… instances=… batches=…` on stdout reports what the captured frame drew.
+
+## iOS project
+
+`examples/hello/ios/` is the template to copy for a new game:
+
+- `project.yml`: XcodeGen spec. The Rust library is built by a pre-build script and linked with `-l<crate>`; frameworks are UIKit, Metal, QuartzCore, Foundation, CoreGraphics, AudioToolbox, AVFAudio, CoreAudio and GameKit.
+- `build_rust.sh`: picks the device or simulator target and debug or release from Xcode's settings, and copies the static library where Xcode looks for it.
+- `Info.plist`: the scene manifest must name `PKSceneDelegate`, the engine's scene delegate. Landscape on iPhone, any orientation on iPad.
+- `main.m`: calls the game's exported `extern "C"` entry point.
+- `PrivacyInfo.xcprivacy`: no tracking and no data collected; declares the file-timestamp and boot-time APIs the Rust standard library uses.
+
+iCloud and Game Center need their capabilities on your App ID and an entitlements file; without them those calls do nothing.
+
+## Requirements
+
+- macOS with Xcode and the iOS SDK. Built and tested with Rust 1.98, Xcode 27.2 and XcodeGen 2.46.
+- iOS 16 or later. Only the Metal backend is compiled in, so the engine doesn't build for Android, Windows or Linux yet.
+
+## Status
+
+0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. Planned next:
+
+- A 3D renderer (meshes, glTF, lighting) and TrueType text, already working in forks of this engine in other games.
+- A fuller keyboard map for the Mac host (today a fixed set of keys).
+- Publishing the crate on crates.io.
+
+## License
+
+Copyright © 2026 Mark Baldwin. All rights reserved for now; an open-source license is being chosen.

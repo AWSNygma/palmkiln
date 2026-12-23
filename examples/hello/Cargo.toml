@@ -1,0 +1,21 @@
+[package]
+name = "hello"
+description = "Smallest complete Palmkiln game: tap to drop balls, drag to pan, pinch to zoom."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# staticlib for the Xcode project (ios/), rlib for the desktop binary.
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "hello"
+path = "src/main.rs"
+
+[dependencies]
+palmkiln.workspace = true
+
+[lints]
+workspace = true

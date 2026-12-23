@@ -1,0 +1,157 @@
+//! Offline synthesis helpers for building the sound bank at startup.
+//! All output is mono f32 at `BANK_RATE`.
+
+use crate::audio::BANK_RATE;
+use std::f32::consts::TAU;
+
+pub const SR: f32 = BANK_RATE as f32;
+
+pub struct Noise(u32);
+
+impl Noise {
+    pub fn new(seed: u32) -> Noise {
+        Noise(seed | 1)
+    }
+    #[inline]
+    pub fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+}
+
+pub fn buffer(secs: f32) -> Vec<f32> {
+    vec![0.0; (secs * SR) as usize]
+}
+
+/// Attack/decay envelope: linear attack, exponential decay (rate per second).
+#[inline]
+pub fn env(t: f32, attack: f32, decay: f32) -> f32 {
+    if t < attack {
+        t / attack.max(1e-5)
+    } else {
+        (-(t - attack) * decay).exp()
+    }
+}
+
+/// One-pole lowpass in place.
+pub fn lowpass(buf: &mut [f32], cutoff: impl Fn(f32) -> f32) {
+    let mut y = 0.0;
+    for (i, s) in buf.iter_mut().enumerate() {
+        let t = i as f32 / SR;
+        let a = 1.0 - (-TAU * cutoff(t) / SR).exp();
+        y += (*s - y) * a;
+        *s = y;
+    }
+}
+
+/// One-pole highpass in place.
+pub fn highpass(buf: &mut [f32], cutoff: f32) {
+    let a = (-TAU * cutoff / SR).exp();
+    let (mut px, mut py) = (0.0, 0.0);
+    for s in buf.iter_mut() {
+        let y = a * (py + *s - px);
+        px = *s;
+        py = y;
+        *s = y;
+    }
+}
+
+/// State-variable bandpass (resonant) in place; `q` ~ 1..20.
+pub fn bandpass(buf: &mut [f32], freq: impl Fn(f32) -> f32, q: f32) {
+    let (mut low, mut band) = (0.0f32, 0.0f32);
+    for (i, s) in buf.iter_mut().enumerate() {
+        let t = i as f32 / SR;
+        let f = 2.0 * (std::f32::consts::PI * freq(t).min(SR * 0.2) / SR).sin();
+        let high = *s - low - band / q;
+        band += f * high;
+        low += f * band;
+        *s = band;
+    }
+}
+
+/// Add a sine sweep.
+pub fn add_tone(buf: &mut [f32], freq: impl Fn(f32) -> f32, amp: impl Fn(f32) -> f32) {
+    let mut ph = 0.0;
+    for (i, s) in buf.iter_mut().enumerate() {
+        let t = i as f32 / SR;
+        ph += freq(t) / SR;
+        *s += (ph * TAU).sin() * amp(t);
+    }
+}
+
+/// Add a band-limited-ish saw (naive saw softened by a lowpass later).
+pub fn add_saw(buf: &mut [f32], freq: impl Fn(f32) -> f32, amp: impl Fn(f32) -> f32) {
+    let mut ph = 0.0f32;
+    for (i, s) in buf.iter_mut().enumerate() {
+        let t = i as f32 / SR;
+        ph = (ph + freq(t) / SR).fract();
+        *s += (ph * 2.0 - 1.0) * amp(t);
+    }
+}
+
+pub fn add_noise(buf: &mut [f32], seed: u32, amp: impl Fn(f32) -> f32) {
+    let mut n = Noise::new(seed);
+    for (i, s) in buf.iter_mut().enumerate() {
+        let t = i as f32 / SR;
+        *s += n.next() * amp(t);
+    }
+}
+
+/// Karplus-Strong plucked string.
+pub fn pluck(freq: f32, secs: f32, damping: f32, seed: u32) -> Vec<f32> {
+    let mut out = buffer(secs);
+    let n = (SR / freq) as usize;
+    let mut ring: Vec<f32> = {
+        let mut ns = Noise::new(seed);
+        (0..n.max(2)).map(|_| ns.next()).collect()
+    };
+    let mut idx = 0;
+    for s in out.iter_mut() {
+        let a = ring[idx];
+        let b = ring[(idx + 1) % ring.len()];
+        let v = (a + b) * 0.5 * damping;
+        *s = a;
+        ring[idx] = v;
+        idx = (idx + 1) % ring.len();
+    }
+    out
+}
+
+/// Simple feedback-delay echo/reverb tail in place.
+pub fn echo(buf: &mut Vec<f32>, delay_s: f32, feedback: f32, extra_s: f32) {
+    let extra = (extra_s * SR) as usize;
+    buf.extend(std::iter::repeat_n(0.0, extra));
+    let d = (delay_s * SR) as usize;
+    for i in d..buf.len() {
+        buf[i] += buf[i - d] * feedback;
+    }
+}
+
+/// Normalize peak to `peak`, then fade the last few ms to avoid clicks.
+pub fn finish(mut buf: Vec<f32>, peak: f32) -> Vec<f32> {
+    let m = buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    if m > 1e-6 {
+        let g = peak / m;
+        for s in buf.iter_mut() {
+            *s *= g;
+        }
+    }
+    let fade = ((0.005 * SR) as usize).min(buf.len());
+    let n = buf.len();
+    for i in 0..fade {
+        buf[n - 1 - i] *= i as f32 / fade as f32;
+    }
+    buf
+}
+
+pub fn mix(a: &mut Vec<f32>, b: &[f32], gain: f32, offset_s: f32) {
+    let off = (offset_s * SR) as usize;
+    if a.len() < off + b.len() {
+        a.resize(off + b.len(), 0.0);
+    }
+    for (i, s) in b.iter().enumerate() {
+        a[off + i] += s * gain;
+    }
+}
