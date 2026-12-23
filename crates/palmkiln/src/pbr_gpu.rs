@@ -131,6 +131,8 @@ enum Kind {
     Opaque,
     Mask,
     Blend,
+    /// Depth only, before a faded model's blended draws (hides its inner surfaces).
+    Depth,
     ShadowOpaque,
     ShadowMask,
     Quad,
@@ -291,6 +293,8 @@ pub(crate) struct PbrRenderer {
     order: Vec<u32>,
     vis: Vec<(bool, bool)>,
     view_bytes: Vec<u8>,
+    faded: Vec<(u32, bool)>,
+    scratch_draws: Vec<Draw>,
     /// (render target, has alpha) of each prepared view, for the passes.
     pub(crate) view_keys: Vec<(Option<u32>, bool)>,
     /// Fraction of the drawable the main view renders at (0.4..=1).
@@ -736,6 +740,8 @@ impl PbrRenderer {
             order: Vec::new(),
             vis: Vec::new(),
             view_bytes: Vec::new(),
+            faded: Vec::new(),
+            scratch_draws: Vec::new(),
             view_keys: Vec::new(),
             scale: 1.0,
         }
@@ -1265,13 +1271,15 @@ impl PbrRenderer {
         let cull = if key.double_sided { None } else { Some(wgpu::Face::Back) };
         let shader = &self.shader;
         let pipe = match key.kind {
-            Kind::Opaque | Kind::Mask | Kind::Blend => {
+            Kind::Opaque | Kind::Mask | Kind::Blend | Kind::Depth => {
                 let (fs, blend, write, a2c) = match key.kind {
                     Kind::Opaque => ("fs_opaque", None, true, false),
                     Kind::Mask if msaa > 1 => ("fs_mask", None, true, true),
                     Kind::Mask => ("fs_cutout", None, true, false),
+                    Kind::Depth => ("fs_depth", None, true, false),
                     _ => ("fs_blend", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), false, false),
                 };
+                let mask = if key.kind == Kind::Depth { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL };
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("pbr mesh"),
                     layout: Some(&self.mesh_pl),
@@ -1283,7 +1291,7 @@ impl PbrRenderer {
                         module: shader,
                         entry_point: Some(fs),
                         compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+                        targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: mask })],
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -1552,9 +1560,16 @@ impl PbrRenderer {
                     self.order = order;
                 }
                 let order = std::mem::take(&mut self.order);
+                let pass_start = self.draws.len();
+                self.faded.clear();
                 for &k in &order {
                     let it = &items[k as usize];
                     let pk = self.key_of(it, pass, alpha);
+                    if pass == 1 {
+                        let gm = self.model(it.model).expect("live model");
+                        let mat = gm.materials.get(it.material as usize).unwrap_or(&self.default_material);
+                        self.faded.push((it.group, !matches!(mat.alpha, AlphaMode::Blend | AlphaMode::Additive)));
+                    }
                     let gp = &self.model(it.model).expect("live model").prims[it.prim as usize];
                     let mut inst = it.inst;
                     inst.idx0[0] = if gp.skinned && inst.idx0[0] != NO_JOINTS { inst.idx0[0] + palette_base } else { NO_JOINTS };
@@ -1580,6 +1595,29 @@ impl PbrRenderer {
                     }
                 }
                 self.order = order;
+                if pass == 1 {
+                    // Faded models (opacity below 1, opaque materials): each model's depth
+                    // first, then its colour, so only its nearest surface shows.
+                    let mut out = std::mem::take(&mut self.scratch_draws);
+                    out.clear();
+                    let blended = &self.draws[pass_start..];
+                    let mut i = 0;
+                    while i < blended.len() {
+                        let (group, faded) = self.faded[i];
+                        let mut j = i + 1;
+                        while j < blended.len() && self.faded[j] == (group, faded) {
+                            j += 1;
+                        }
+                        if faded {
+                            out.extend(blended[i..j].iter().map(|d| Draw { key: PipeKey { kind: Kind::Depth, ..d.key }, ..*d }));
+                        }
+                        out.extend_from_slice(&blended[i..j]);
+                        i = j;
+                    }
+                    self.draws.truncate(pass_start);
+                    self.draws.extend_from_slice(&out);
+                    self.scratch_draws = out;
+                }
                 if pass < 2 {
                     marks[pass] = self.draws.len();
                 }

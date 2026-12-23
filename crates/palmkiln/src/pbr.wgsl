@@ -502,6 +502,12 @@ fn fs_blend(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     return c;
 }
 
+// Depth only (colour writes are masked off).
+@fragment
+fn fs_depth(in: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 // ------------------------------------------------------------------ quads
 
 @group(1) @binding(0) var quad_tex: texture_2d<f32>;
