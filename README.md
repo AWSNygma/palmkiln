@@ -2,14 +2,14 @@
 
 **An agent-first engine for mobile games, written in Rust.**
 
-Palmkiln is a small engine for iPhone and iPad games: a wgpu (Metal) sprite renderer, an optional 3D scene renderer (instanced meshes, sun shadows, effects, glTF), a native UIKit host, touch gestures, audio and procedural music, iCloud saves, Game Center and haptics. You develop on the Mac, where the same game runs in a window with the mouse acting as a finger.
+Palmkiln is a small engine for iPhone and iPad games: a wgpu (Metal) sprite renderer, optional 3D renderers (instanced low-poly meshes; or physically based glTF models with skinning, morph targets, animation, image-based light, bloom and tone mapping), a native UIKit host, touch gestures, audio and procedural music, iCloud saves, Game Center and haptics. You develop on the Mac, where the same game runs in a window with the mouse acting as a finger.
 
 It is built to be worked on by coding agents as well as people:
 
 - **An agent can check its own work.** `PK_CAPTURE` renders a chosen frame offscreen to a PNG and exits, on a fixed 60 Hz clock so the same frame number always shows the same picture. Agents look at the image instead of guessing.
 - **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen).
 - **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
-- **One small codebase to read.** About 8,300 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
+- **One small codebase to read.** About 13,600 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
 
 Games draw their art in code at launch (the SDF painter and atlas packer are part of the engine), so a game can ship with no asset files at all.
 
@@ -108,6 +108,10 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `terrain` | Height-blended splat terrain drawn under the sprite layers |
 | `gfx3d` (feature `3d`) | 3D scene under the terrain and sprites: instanced vertex-coloured meshes, one sun with a shadow map, sky/ground ambient light, haze, billboard effects (smoke, dust, tracers, ground strokes), 4x MSAA HDR, render scale, replaceable shaders |
 | `mesh` (feature `3d`) | `MeshBuilder` (boxes, cylinders, spikes, polygons, transforms), `MeshData`, GLB loading with textures baked into vertex colours (feature `gltf`) |
+| `model` (feature `pbr`) | `ModelData::from_glb`: the whole glTF 2.0 scene (nodes, meshes with two UV sets, generated MikkTSpace tangents, skins, morph targets, clips, metallic-roughness materials, `KHR_materials_variants`, PNG and KTX2 images); models built in code (`Primitive::grid`, `quad`); `ModelInfo` |
+| `anim` (feature `pbr`) | `Pose`; sampling clips (LINEAR, STEP, CUBICSPLINE) with crossfades or weighted blends; world matrices and `node_world` for attachments |
+| `pbr` (feature `pbr`) | `PbrScene` (`Frame::pbr`): perspective or orthographic camera, `draw_model` with GPU skinning and morphs, sun with soft shadows, fill light, 8 point lights, image-based light, fog, particles, ribbons, decals, backdrop, bloom, tone mapping, grading; scenes rendered into textures |
+| `ktx2` (feature `pbr`) | KTX2 textures: Zstandard supercompression, RGBA8, ASTC 4x4, BC7, RGB9E5, RGBA16F |
 | `image` | CPU RGBA image, anti-aliased SDF shapes (circles, ellipses, rounded rects, polygons, lines), shelf atlas packer, mip downsampling, PNG encoder, PNG decoder (feature `png`) |
 | `font` | 5x7 bitmap font baked into your atlas: measure, draw, centre, shadow |
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
@@ -195,6 +199,49 @@ Glyphs are rasterized on first use at the size they're drawn, into 1024-pixel at
 Clips are 16-bit in memory, mono or stereo, at any rate; the mixer resamples linearly per voice (for pitch), and `Clip::resampled` does a windowed-sinc conversion once for music. A minute of 48 kHz stereo is 11 MB. `play_music` crossfades with equal power; `MusicSource::Synth` is the procedural score, which plays at start, so a game that never calls `play_music` sounds as before. The audio callback still never allocates or frees: released clips go back to the game thread.
 
 [`crates/palmkiln/examples/text_audio.rs`](crates/palmkiln/examples/text_audio.rs) shows both (`cargo run --release -p palmkiln --features text,flac --example text_audio`; `EXAMPLE=text_audio FEATURES="text flac" scripts/ios_sim.sh`). It reads macOS's own fonts unless `PK_FONT_TITLE`/`PK_FONT_BODY` name others; Palmkiln ships no fonts.
+## Physically based models
+
+Turn on the `pbr` feature for glTF models drawn the way Bevy 0.20's `StandardMaterial` draws them (Hivebreakers' look comes from there): the Filament / glTF reference BRDF, physical light units with an exposure in EV100, image-based light and Tony McMapface tone mapping. It renders on its own under the terrain and sprites, next to (and over) the `3d` scene.
+
+```rust
+use palmkiln::pbr::{DrawOpts, EnvSource};
+
+// Loading thread: parse and decode (PNG, KTX2, mips, tangents).
+let mut data = ModelData::from_glb(&std::fs::read("hero.glb")?)?;
+data.decode_unsupported(caps);                 // caps = ctx.gfx.texture_caps(), read on the main thread
+// Main thread: upload. `Model` keeps the ModelInfo (nodes, clips, names, bounds).
+let hero = ctx.gfx.upload_model(&data);
+let sky = ctx.gfx.create_environment(&EnvSource::Sky(&|d| sky_colour(d)), 128);
+let idle = hero.info().clip("idle").unwrap();
+let mut pose = hero.info().rest_pose();
+
+// Every frame.
+hero.info().sample(idle, t, true, &mut pose, 1.0);
+let s = &mut frame.pbr;
+s.enabled = true;
+s.look(eye, target, 0.8, ctx.screen.x / ctx.screen.y);
+s.sun.direction = Vec3::new(-0.85, 0.68, 0.48).normalize();   // toward the sun
+s.sun.illuminance = 2450.0;                                    // lux
+s.environment = Some(sky);
+s.env_intensity = 360.0;
+s.shadow.center = Vec3::ZERO;
+s.shadow.radius = 8.0;
+s.draw_model(&hero, Mat4::IDENTITY, &DrawOpts { pose: Some(&pose), variant: Some(1), ..Default::default() });
+let hand = hero.info().node("Bip01 R Hand").unwrap();
+let sword_at = hero.info().node_world(&pose, hand);           // attach a weapon
+```
+
+[`crates/palmkiln/examples/model_viewer.rs`](crates/palmkiln/examples/model_viewer.rs) shows any GLB (`PK_MODEL=hero.glb cargo run --release -p palmkiln --features pbr --example model_viewer`, `EXAMPLE=model_viewer FEATURES=pbr scripts/ios_sim.sh` in the simulator); its doc comment lists its flags (clip, variant, copies, camera, tone map, fire, portrait, backdrop).
+
+- **Models.** Skinned meshes (several skins per model; skins over one skeleton share one joint palette), morph targets (only non-zero weights are evaluated), material variants, `DrawOpts` tint, white hit `flash`, `opacity` (blended when below 1), `cast_shadow`, `hidden_meshes`, `unlit` and a `uv_offset` for scrolling textures. Materials: base colour, metallic-roughness, normal (with scale), occlusion, emissive, either UV set per texture, alpha opaque, mask (alpha-to-coverage under MSAA), blend (sorted back to front) or additive, double-sided, unlit, `extras` kept as JSON text. Images can be repainted in `ModelData::images` before upload (`TextureData::rebuild_mips`).
+- **Light.** One sun with a 9-tap filtered shadow map fitted to a sphere the game gives (`Shadow`), an unshadowed fill light, up to 8 point lights (lumens, range, sphere radius), uniform ambient, an environment (`create_environment` from an equirectangular image or a sky function: prefiltered GGX cube map plus spherical-harmonic irradiance, rotatable), occlusion textures, linear fog with an optional height falloff.
+- **Effects.** `particle` (camera-facing, rotated), `ribbon` (camera-facing strip), `quad` and `decal` (world-space quads; decals draw after opaque models), textured from any sprite texture, premultiplied, additive when alpha is 0.
+- **Post.** Bloom (Bevy's settings and blend factors, soft-knee threshold, chain at most 512 pixels high), Tony McMapface, Khronos PBR Neutral or ACES, midtone contrast and saturation, post saturation, vignette, dither.
+- **Views.** `PbrScene::backdrop` draws a texture behind the 3D view, untouched by light, fog and bloom. `Renderer::create_render_target` makes a texture that `Frame::pbr_offscreen(tex)` renders a scene into before the main view (portraits), transparent where `clear` alpha is 0; it keeps its image when not redrawn. `set_pbr_scale` renders the main view below screen resolution.
+
+How a PBR frame is drawn, per view: draws are culled against the view and the shadow sphere, sorted by pipeline, model and material (blended ones back to front) and merged into instanced draws; a depth-only shadow pass; one scene pass into 4x MSAA colour and reversed-Z depth that stay in tile memory (resolved to `Rg11b10Ufloat`, or `Rgba16Float` when the view needs alpha); the bloom chain; then the finish draw (bloom composite, grading, tone map, dither) as the first draw of the main pass, under the terrain and sprites. Per-frame data goes through the staging belt into buffers that only grow. ASTC textures stay compressed on every Apple GPU since A8 and on Apple silicon Macs, and are decoded on the CPU elsewhere.
+
+Measured on an Apple silicon Mac (offscreen, `PK_GPU_TIMING=1` with a capture, 1704x786, 4x MSAA, 2048 shadow map): 20 animated Ryzom heroes (21 primitives each over a 103-node skeleton; 421 primitive draws merged into 22 instanced calls, and 21 more for the shadow map) take 0.05 ms of CPU for animation and draw recording, 0.2 ms to record the frame and 1.2 ms until the GPU has finished it. Phone numbers are still to be measured.
 
 ## Cargo features
 
@@ -205,6 +252,7 @@ Clips are 16-bit in memory, mono or stereo, at any rate; the mixer resamples lin
 | `gltf` | `mesh::load_glb` (implies `3d` and `png`) | gltf |
 | `text` | `text` module (TrueType text) | fontdue, ttf-parser |
 | `flac` | `audio::Clip::from_flac` (WAV needs no feature) | claxon |
+| `pbr` | `model`, `anim`, `pbr`, `ktx2`, `Frame::pbr` (implies `gltf`) | ruzstd, bevy_mikktspace, astc-decode |
 
 ## Engine flags
 
@@ -221,6 +269,7 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_BENCH_OFFSCREEN=1` | With `PK_BENCH`, draw into an offscreen texture instead of the window (works with the screen locked) |
 | `PK_WINDOW=WxH` | Mac window of this many physical pixels (default 852x393 points) |
 | `PK_GPU_TIMING=1` | Log the GPU time of the main pass every 2 s (`[gpu] frames=… pass avg=… p95=… max=…`); `Renderer::gpu_ms()` returns the latest |
+| `PK_GPU_TIMING=1` | Log the GPU time of the main pass every 2 s (`[gpu] frames=… pass avg=… p95=… max=…`); `Renderer::gpu_ms()` returns the latest. With `PK_CAPTURE`, also draws the captured frame 60 times offscreen and logs the time to record it and to finish it on the GPU (works with the display locked) |
 | `PK_RENDER_SCALE=0.25..1` | Starting value of `platform::set_render_scale` (iOS) |
 | `PK_DATA_DIR=dir` | Use this folder for saves instead of Application Support (Mac) |
 | `PK_CLOUD_DIR=dir` | Use this folder as iCloud (Mac), so two hosts with different `PK_DATA_DIR`s sync through it |

@@ -45,7 +45,9 @@ jobs:
           cargo clippy --release --locked --all-targets --all-features -- -D warnings
 
       - name: Clippy (iOS host)
-        run: IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release --locked -p palmkiln -p hello --target aarch64-apple-ios -- -D warnings
+        run: |
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release --locked -p palmkiln -p hello --target aarch64-apple-ios -- -D warnings
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release --locked -p palmkiln --features pbr --target aarch64-apple-ios -- -D warnings
 
       - name: iOS builds
         run: |
@@ -53,4 +55,5 @@ jobs:
           cargo build --release --locked -p hello --lib --target aarch64-apple-ios
           cargo build --release --locked -p hello --target aarch64-apple-ios-sim
           cargo build --release --locked -p palmkiln --example scene3d --features gltf --target aarch64-apple-ios-sim
+          cargo build --release --locked -p palmkiln --example model_viewer --features pbr --target aarch64-apple-ios-sim
 

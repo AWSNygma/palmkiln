@@ -131,6 +131,8 @@ enum Kind {
     Opaque,
     Mask,
     Blend,
+    /// Depth only, before a faded model's blended draws (hides its inner surfaces).
+    Depth,
     ShadowOpaque,
     ShadowMask,
     Quad,
@@ -290,6 +292,11 @@ pub(crate) struct PbrRenderer {
     batches: Vec<Batch>,
     order: Vec<u32>,
     vis: Vec<(bool, bool)>,
+    view_bytes: Vec<u8>,
+    faded: Vec<(u32, bool)>,
+    scratch_draws: Vec<Draw>,
+    /// (render target, has alpha) of each prepared view, for the passes.
+    pub(crate) view_keys: Vec<(Option<u32>, bool)>,
     /// Fraction of the drawable the main view renders at (0.4..=1).
     pub scale: f32,
 }
@@ -732,6 +739,10 @@ impl PbrRenderer {
             batches: Vec::new(),
             order: Vec::new(),
             vis: Vec::new(),
+            view_bytes: Vec::new(),
+            faded: Vec::new(),
+            scratch_draws: Vec::new(),
+            view_keys: Vec::new(),
             scale: 1.0,
         }
     }
@@ -911,7 +922,17 @@ impl PbrRenderer {
                 base: m.base_color,
                 emissive: [m.emissive[0], m.emissive[1], m.emissive[2], 0.0],
                 pbr: [m.metallic, m.roughness, m.normal_scale, m.occlusion_strength],
-                alpha: [cutoff, m.unlit as u32 as f32, m.double_sided as u32 as f32, matches!(m.alpha, AlphaMode::Additive) as u32 as f32],
+                alpha: [
+                    cutoff,
+                    m.unlit as u32 as f32,
+                    m.double_sided as u32 as f32,
+                    match m.alpha {
+                        AlphaMode::Opaque => 0.0,
+                        AlphaMode::Mask(_) => 1.0,
+                        AlphaMode::Blend => 2.0,
+                        AlphaMode::Additive => 3.0,
+                    },
+                ],
                 sets: [m.base_color_tex, m.metallic_roughness_tex, m.normal_tex, m.occlusion_tex].map(|t| t.map_or(0.0, |t| t.uv_set.min(1) as f32)),
                 sets2: [m.emissive_tex.map_or(0.0, |t| t.uv_set.min(1) as f32), 0.0, 0.0, 0.0],
             };
@@ -1250,13 +1271,15 @@ impl PbrRenderer {
         let cull = if key.double_sided { None } else { Some(wgpu::Face::Back) };
         let shader = &self.shader;
         let pipe = match key.kind {
-            Kind::Opaque | Kind::Mask | Kind::Blend => {
+            Kind::Opaque | Kind::Mask | Kind::Blend | Kind::Depth => {
                 let (fs, blend, write, a2c) = match key.kind {
                     Kind::Opaque => ("fs_opaque", None, true, false),
                     Kind::Mask if msaa > 1 => ("fs_mask", None, true, true),
                     Kind::Mask => ("fs_cutout", None, true, false),
+                    Kind::Depth => ("fs_depth", None, true, false),
                     _ => ("fs_blend", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), false, false),
                 };
+                let mask = if key.kind == Kind::Depth { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL };
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("pbr mesh"),
                     layout: Some(&self.mesh_pl),
@@ -1268,7 +1291,7 @@ impl PbrRenderer {
                         module: shader,
                         entry_point: Some(fs),
                         compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+                        targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: mask })],
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -1411,6 +1434,7 @@ impl PbrRenderer {
         surface: (u32, u32),
     ) {
         self.prepared.clear();
+        self.view_keys.clear();
         self.draws.clear();
         self.insts.clear();
         self.palette.clear();
@@ -1418,6 +1442,7 @@ impl PbrRenderer {
         self.quads.clear();
         self.batches.clear();
         if views.is_empty() {
+            self.targets.retain(|k, _| k.is_none());
             return;
         }
         let n = views.len() as u64;
@@ -1427,7 +1452,9 @@ impl PbrRenderer {
             self.view_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("pbr views"), size: VIEW_STRIDE * self.view_cap, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             rebind = true;
         }
-        let mut view_bytes = vec![0u8; (VIEW_STRIDE * n) as usize];
+        let mut view_bytes = std::mem::take(&mut self.view_bytes);
+        view_bytes.clear();
+        view_bytes.resize((VIEW_STRIDE * n) as usize, 0);
         for (vi, (target, scene)) in views.iter().enumerate() {
             let alpha = scene.needs_alpha();
             let (key, (w, h)) = match target {
@@ -1533,9 +1560,16 @@ impl PbrRenderer {
                     self.order = order;
                 }
                 let order = std::mem::take(&mut self.order);
+                let pass_start = self.draws.len();
+                self.faded.clear();
                 for &k in &order {
                     let it = &items[k as usize];
                     let pk = self.key_of(it, pass, alpha);
+                    if pass == 1 {
+                        let gm = self.model(it.model).expect("live model");
+                        let mat = gm.materials.get(it.material as usize).unwrap_or(&self.default_material);
+                        self.faded.push((it.group, !matches!(mat.alpha, AlphaMode::Blend | AlphaMode::Additive)));
+                    }
                     let gp = &self.model(it.model).expect("live model").prims[it.prim as usize];
                     let mut inst = it.inst;
                     inst.idx0[0] = if gp.skinned && inst.idx0[0] != NO_JOINTS { inst.idx0[0] + palette_base } else { NO_JOINTS };
@@ -1561,13 +1595,36 @@ impl PbrRenderer {
                     }
                 }
                 self.order = order;
+                if pass == 1 {
+                    // Faded models (opacity below 1, opaque materials): each model's depth
+                    // first, then its colour, so only its nearest surface shows.
+                    let mut out = std::mem::take(&mut self.scratch_draws);
+                    out.clear();
+                    let blended = &self.draws[pass_start..];
+                    let mut i = 0;
+                    while i < blended.len() {
+                        let (group, faded) = self.faded[i];
+                        let mut j = i + 1;
+                        while j < blended.len() && self.faded[j] == (group, faded) {
+                            j += 1;
+                        }
+                        if faded {
+                            out.extend(blended[i..j].iter().map(|d| Draw { key: PipeKey { kind: Kind::Depth, ..d.key }, ..*d }));
+                        }
+                        out.extend_from_slice(&blended[i..j]);
+                        i = j;
+                    }
+                    self.draws.truncate(pass_start);
+                    self.draws.extend_from_slice(&out);
+                    self.scratch_draws = out;
+                }
                 if pass < 2 {
                     marks[pass] = self.draws.len();
                 }
             }
             // Pipelines this view needs.
-            let keys: Vec<PipeKey> = self.draws[draws_start..].iter().map(|d| d.key).collect();
-            for k in keys {
+            for d in draws_start..self.draws.len() {
+                let k = self.draws[d].key;
                 self.pipeline(device, k);
             }
             // Quads: decals then effects, offset into the shared buffer.
@@ -1610,6 +1667,7 @@ impl PbrRenderer {
             write(&t.bloom_buf, bytemuck::cast_slice(&bu));
             write(&t.finish_buf, bytemuck::bytes_of(&fu));
             let c = scene.clear;
+            self.view_keys.push((key, alpha));
             self.prepared.push(Prepared {
                 key,
                 view_offset: (vi as u64 * VIEW_STRIDE) as u32,
@@ -1627,6 +1685,10 @@ impl PbrRenderer {
                 drawn,
             });
         }
+        // Offscreen views not drawn this frame give back their HDR, bloom and MSAA targets
+        // (a portrait rendered once keeps only its texture).
+        let keys = &self.view_keys;
+        self.targets.retain(|k, _| k.is_none() || keys.iter().any(|v| v.0 == *k));
         // Grow and upload the shared buffers.
         let grow = |device: &wgpu::Device, buf: &mut wgpu::Buffer, cap: &mut u64, need: u64, elem: u64, usage: wgpu::BufferUsages, label: &str| -> bool {
             if need > *cap {
@@ -1650,16 +1712,13 @@ impl PbrRenderer {
             }
         };
         write(&self.view_buf, &view_bytes);
+        self.view_bytes = view_bytes;
         write(&self.palette_buf, bytemuck::cast_slice(&self.palette));
         write(&self.weights_buf, bytemuck::cast_slice(&self.weights));
         write(&self.inst_buf, bytemuck::cast_slice(&self.insts));
         write(&self.quad_buf, bytemuck::cast_slice(&self.quads));
     }
 
-    /// The views prepared this frame: (render target or `None` for the main view, has alpha).
-    pub(crate) fn views(&self) -> impl Iterator<Item = (Option<u32>, bool)> + '_ {
-        self.prepared.iter().map(|p| (p.key, p.alpha))
-    }
 
     /// Primitive instances drawn into the main view and its shadow map last frame.
     pub(crate) fn drawn(&self) -> (u32, u32) {

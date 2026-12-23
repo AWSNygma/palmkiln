@@ -19,9 +19,12 @@
 //! | `PK_TONEMAP=tony\|neutral\|aces\|none`, `PK_EV=9.7` | Display transform, exposure |
 //! | `PK_SHADOW=4096`, `PK_MSAA=1` | Renderer settings |
 //! | `PK_FIRE=1` | A campfire point light with additive sparks |
-//! | `PK_PORTRAIT=1` | A portrait of the first model rendered into a texture, drawn in the HUD |
+//! | `PK_PORTRAIT=1` | A portrait of the first model rendered into a texture, drawn in the HUD (`PK_PORTRAIT=once`: rendered in the first 8 frames only; the texture keeps it) |
 //! | `PK_BACKDROP=1` | A painted backdrop behind the 3D view |
 //! | `PK_GROUND=0` | No ground |
+//! | `PK_MORPH=3:1.0` | Force morph target 3 of every morphing mesh to weight 1 |
+//! | `PK_PBR_SCALE=0.7` | Render the 3D view at this fraction of the screen |
+//! | `PK_OPACITY=0.5`, `PK_FLASH=0.6`, `PK_TINT=1,0.4,0.4`, `PK_UNLIT=1`, `PK_HIDE=3` | Draw options for every model (`PK_HIDE`: mesh mask) |
 
 use palmkiln::anim::Pose;
 use palmkiln::font::Font;
@@ -66,6 +69,7 @@ struct Viewer {
     count: usize,
     cpu: Vec<f32>,
     since: f32,
+    frames: u32,
 }
 
 fn flag(name: &str) -> Option<String> {
@@ -232,6 +236,9 @@ impl Game for Viewer {
         let shadow = flag_f("SHADOW", 2048.0) as u32;
         let msaa = flag_f("MSAA", 4.0) as u32;
         ctx.gfx.configure_pbr(PbrConfig { shadow_size: shadow, msaa, ..Default::default() });
+        if let Some(scale) = flag("PBR_SCALE").and_then(|v| v.parse().ok()) {
+            ctx.gfx.set_pbr_scale(scale);
+        }
 
         let mut img = Image::new(256, 256);
         let mut packer = ShelfPacker::new(256, 256);
@@ -375,8 +382,29 @@ impl Game for Viewer {
             if let Some(&c) = sh.clips.get(sh.clip) {
                 info.sample(c, t, true, &mut sh.pose, 1.0);
             }
+            if let Some((k, w)) = flag("MORPH").and_then(|v| v.split_once(':').and_then(|(k, w)| Some((k.parse::<usize>().ok()?, w.parse::<f32>().ok()?)))) {
+                for (mi, m) in info.meshes.iter().enumerate() {
+                    if k < m.default_weights.len() {
+                        sh.pose.mesh_weights_mut(&info, mi)[k] = w;
+                    }
+                }
+            }
             let m = Mat4::from_translation(spot(i)) * sh.place;
-            s.draw_model(&sh.model, m, &DrawOpts { pose: Some(&sh.pose), variant: sh.variant, ..Default::default() });
+            let tint = flag("TINT").map(|v| {
+                let c: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                [c.first().copied().unwrap_or(1.0), c.get(1).copied().unwrap_or(1.0), c.get(2).copied().unwrap_or(1.0), 1.0]
+            });
+            let opts = DrawOpts {
+                pose: Some(&sh.pose),
+                variant: sh.variant,
+                opacity: flag_f("OPACITY", 1.0),
+                flash: flag_f("FLASH", 0.0),
+                tint: tint.unwrap_or([1.0; 4]),
+                unlit: flag("UNLIT").is_some(),
+                hidden_meshes: flag_f("HIDE", 0.0) as u64,
+                ..Default::default()
+            };
+            s.draw_model(&sh.model, m, &opts);
         }
         if flag("FIRE").is_some() {
             let p = Vec3::new(extent * 0.9, 0.0, extent * 0.6);
@@ -393,7 +421,9 @@ impl Game for Viewer {
         }
 
         // A portrait bust of the first model in a render target.
-        if let (Some(target), Some(sh)) = (art.portrait, art.shown.first()) {
+        self.frames += 1;
+        let portrait_now = flag("PORTRAIT").as_deref() != Some("once") || self.frames <= 8;
+        if let (Some(target), Some(sh), true) = (art.portrait, art.shown.first(), portrait_now) {
             let main = &frame.pbr;
             let (sun, fill, ambient, environment, env_intensity, post) = (main.sun, main.fill, main.ambient, main.environment, main.env_intensity, main.post);
             let p = frame.pbr_offscreen(target);
@@ -459,6 +489,7 @@ fn main() {
         count,
         cpu: Vec::with_capacity(256),
         since: 0.0,
+        frames: 0,
     };
     palmkiln::run("Palmkiln model viewer", viewer);
 }

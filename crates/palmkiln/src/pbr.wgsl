@@ -49,7 +49,7 @@ struct Material {
     base: vec4<f32>,
     emissive: vec4<f32>,
     pbr: vec4<f32>,         // metallic, roughness, normal scale, occlusion strength
-    alpha: vec4<f32>,       // cutoff, unlit, double sided, additive
+    alpha: vec4<f32>,       // cutoff, unlit, double sided, mode (0 opaque, 1 mask, 2 blend, 3 additive)
     sets: vec4<f32>,        // 1 = TEXCOORD_1 for base colour, metallic-roughness, normal, occlusion
     sets2: vec4<f32>,       // x: emissive
 };
@@ -99,6 +99,8 @@ struct VOut {
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) params: vec4<f32>,
     @location(6) uv1: vec2<f32>,
+    // Per-draw opacity (DrawOpts::opacity).
+    @location(7) @interpolate(flat) opacity: f32,
 };
 
 struct Deformed {
@@ -170,6 +172,7 @@ fn vs_main(v: VIn, i: IIn) -> VOut {
     o.uv1 = v.uv1;
     o.color = v.color * i.tint;
     o.params = i.params;
+    o.opacity = i.tint.a;
     return o;
 }
 
@@ -481,11 +484,28 @@ fn fs_cutout(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
     return c;
 }
 
-// Alpha blend (premultiplied output); additive materials output alpha 0.
+// Alpha blend (premultiplied output); additive materials output alpha 0. Opaque and mask
+// materials come here when drawn with an opacity below 1: glTF says their colour alpha
+// means nothing (Ryzom armour keeps a specular mask there), so only the opacity counts.
 @fragment
 fn fs_blend(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let base = base_color(in);
-    return finish(in, shade(in, front, base), base.a, mat.alpha.w > 0.5);
+    let mode = u32(mat.alpha.w + 0.5);
+    var a = base.a;
+    if (mode < 2u) {
+        a = in.opacity;
+    }
+    let c = finish(in, shade(in, front, base), a, mode == 3u);
+    if (mode == 1u && base.a < mat.alpha.x * in.opacity) {
+        discard;
+    }
+    return c;
+}
+
+// Depth only (colour writes are masked off).
+@fragment
+fn fs_depth(in: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 
 // ------------------------------------------------------------------ quads

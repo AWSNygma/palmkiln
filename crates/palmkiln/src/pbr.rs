@@ -427,7 +427,7 @@ impl Default for PbrScene {
             time: 0.0,
             items: Vec::with_capacity(1024),
             groups: Vec::with_capacity(256),
-            palette: Vec::with_capacity(32 * 1024),
+            palette: Vec::with_capacity(4096),
             weights: Vec::with_capacity(1024),
             quads: Vec::with_capacity(1024),
             quad_batches: Vec::with_capacity(32),
