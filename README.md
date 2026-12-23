@@ -9,7 +9,7 @@ It is built to be worked on by coding agents as well as people:
 - **An agent can check its own work.** `PK_CAPTURE` renders a chosen frame offscreen to a PNG and exits, on a fixed 60 Hz clock so the same frame number always shows the same picture. Agents look at the image instead of guessing.
 - **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen).
 - **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
-- **One small codebase to read.** About 13,600 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
+- **One small codebase to read.** About 14,400 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
 
 Games draw their art in code at launch (the SDF painter and atlas packer are part of the engine), so a game can ship with no asset files at all.
 
@@ -159,11 +159,17 @@ s.plume(p + Vec3::Y * 2.0, 0.8, 1.0, [0.5, 0.5, 0.5, 0.6]);
 
 How a 3D frame is drawn:
 
-1. Instances are tested against the camera's view and the sun's shadow area (bounding spheres from `upload_mesh`), sorted by mesh, and uploaded with the sprites through one staging belt.
+1. Instances are tested against the camera's view and the sun's shadow area (bounding spheres from `upload_mesh`; on up to 4 threads above 16,384 instances), grouped by mesh, and uploaded with the sprites through one staging belt.
 2. A shadow pass (skipped when `shadow_strength` is 0) and the scene pass draw one instanced call per mesh. The scene pass renders into 4x MSAA colour and depth that live only in tile memory, resolved into a 32-bit HDR image (`Rg11b10Ufloat`).
 3. The main pass starts by tone-mapping that image to the screen, then draws the terrain and sprite layers, so the HUD costs no extra pass.
 
 `Renderer::configure_3d(Scene3DConfig { .. })` sets the shadow map size (default 2048), MSAA (1 or 4), HDR precision and the shaders. A game can replace `scene.wgsl` and `finish.wgsl` with its own, keeping the bindings; two texture arrays (`set_scene_layers`, `load_scene_layer`) feed them. `set_scene_scale(0.4..1)` renders the scene below the screen's resolution while the HUD stays sharp.
+
+### Large scenes
+
+- **Static instance groups.** `ctx.gfx.create_instance_group(mesh, &instances)` uploads many instances of one mesh once (forests, rocks, walls); `frame.scene.draw_group(id)` draws them each frame. They are kept on the GPU in spatial clusters of 64, and only clusters inside the view or the shadow area are drawn, so a frame costs nothing per instance on the CPU. 1.6 million cubes run at 436 fps on an M5 Max, against 65 fps drawn one by one ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)).
+- **Levels of detail.** `ctx.gfx.set_mesh_lods(mesh, &[(0.06, Some(simpler)), (0.02, None)])` swaps in a simpler mesh when an instance's bounding sphere is under 6% of the screen height and stops drawing it under 2%. It applies to `draw` and to groups (per cluster).
+- **Dynamic resolution.** `ctx.gfx.set_scene_gpu_budget(Some((ms, min_scale)))` keeps the GPU frame within `ms` by moving the scene's render scale between `min_scale` and 1, in steps of 0.05 at most twice a second; the HUD stays sharp. `scene_scale()` reads the current scale.
 
 The 3D code comes from Dustline's engine and keeps its vertex, instance and shader layouts, so Dustline's desert shaders run on it unchanged (see `CHANGELOG.md`).
 
@@ -231,6 +237,9 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_CAPTURE_AT=secs` | Capture after this many seconds of real time (default 20) |
 | `PK_CAPTURE_ISOLATE=1` | During a capture, ignore mouse and keyboard input to the window (Mac) |
 | `PK_MUTE=1` | Don't open an audio device |
+| `PK_BENCH=secs` | Run in real time for this long after `PK_BENCH_WARMUP` seconds (default 2), print one `[bench] frames=… fps=… \| frame ms … \| game ms … \| render-cpu ms … \| gpu ms …` line and exit. On the Mac, presents without vsync |
+| `PK_BENCH_OFFSCREEN=1` | With `PK_BENCH`, draw into an offscreen texture instead of the window (works with the screen locked) |
+| `PK_WINDOW=WxH` | Mac window of this many physical pixels (default 852x393 points) |
 | `PK_GPU_TIMING=1` | Log the GPU time of the main pass every 2 s (`[gpu] frames=… pass avg=… p95=… max=…`); `Renderer::gpu_ms()` returns the latest. With `PK_CAPTURE`, also draws the captured frame 60 times offscreen and logs the time to record it and to finish it on the GPU (works with the display locked) |
 | `PK_RENDER_SCALE=0.25..1` | Starting value of `platform::set_render_scale` (iOS) |
 | `PK_DATA_DIR=dir` | Use this folder for saves instead of Application Support (Mac) |
@@ -259,7 +268,7 @@ iCloud and Game Center need their capabilities on your App ID and an entitlement
 
 ## Status
 
-0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. Planned next:
+0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) runs the same 2D and 3D scenes in Palmkiln, Bevy and Godot (`scripts/compare_engines.sh`). Planned next:
 
 - TrueType text, already working in forks of this engine in other games.
 - A fuller keyboard map for the Mac host (today a fixed set of keys).

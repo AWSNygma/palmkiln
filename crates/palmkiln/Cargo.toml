@@ -41,6 +41,10 @@ required-features = ["3d"]
 name = "model_viewer"
 required-features = ["pbr"]
 
+[[example]]
+name = "bench3d"
+required-features = ["3d"]
+
 [dev-dependencies]
 # Same version wgpu uses; tests validate the WGSL shaders without a GPU.
 naga = { version = "30.0.2", features = ["wgsl-in"] }

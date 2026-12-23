@@ -30,6 +30,16 @@ const FINISH_SHADER: &str = include_str!("finish.wgsl");
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MeshId(pub u32);
 
+/// A static instance group: many instances of one mesh kept on the GPU
+/// (`Renderer::create_instance_group`) and drawn each frame with `Scene::draw_group`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GroupId(pub u32);
+
+/// Instances per culling cluster in an instance group.
+const CLUSTER: usize = 64;
+/// Scenes with at least this many `Scene::draw` instances are culled on several threads.
+const PARALLEL_CULL: usize = 16 * 1024;
+
 /// Tint for `Scene::draw` that leaves a mesh's colours alone (alpha is the flash).
 pub const PLAIN: [f32; 4] = [1.0, 1.0, 1.0, 0.0];
 
@@ -141,6 +151,7 @@ pub struct Scene {
     pub haze_far: f32,
     pub haze_amount: f32,
     items: Vec<(MeshId, Instance)>,
+    groups: Vec<GroupId>,
     pub fx: Vec<Fx>,
     /// Effects drawn after `fx` without depth testing (always on top).
     pub fx_top: Vec<Fx>,
@@ -171,6 +182,7 @@ impl Default for Scene {
             haze_far: 2.0e5,
             haze_amount: 0.0,
             items: Vec::with_capacity(4096),
+            groups: Vec::new(),
             fx: Vec::with_capacity(4096),
             fx_top: Vec::with_capacity(256),
         }
@@ -181,6 +193,7 @@ impl Scene {
     pub fn reset(&mut self) {
         self.enabled = false;
         self.items.clear();
+        self.groups.clear();
         self.fx.clear();
         self.fx_top.clear();
     }
@@ -208,7 +221,14 @@ impl Scene {
         self.items.push((mesh, Instance { model: model.to_cols_array_2d(), tint }));
     }
 
-    /// Mesh instances drawn this frame.
+    /// Draw a static instance group this frame. Its instances are already on the GPU;
+    /// only the clusters inside the view (and the shadow area) are drawn.
+    #[inline]
+    pub fn draw_group(&mut self, group: GroupId) {
+        self.groups.push(group);
+    }
+
+    /// Mesh instances drawn this frame with `draw` (not counting groups).
     pub fn instances(&self) -> usize {
         self.items.len()
     }
@@ -333,6 +353,46 @@ struct GpuMesh {
     casts_shadow: bool,
     /// Model-space bounding sphere; `None` never culls.
     bounds: Option<(Vec3, f32)>,
+    /// Simpler meshes by screen size, largest size first (`Renderer::set_mesh_lods`).
+    lods: Vec<(f32, Option<MeshId>)>,
+}
+
+impl GpuMesh {
+    /// The mesh to draw for a bounding sphere `size` (diameter over screen height):
+    /// this one, a LOD, or none.
+    #[inline]
+    fn pick(&self, me: MeshId, size: f32) -> Option<MeshId> {
+        pick_lod(&self.lods, me, size)
+    }
+}
+
+#[inline]
+fn pick_lod(lods: &[(f32, Option<MeshId>)], me: MeshId, size: f32) -> Option<MeshId> {
+    let mut out = Some(me);
+    for &(below, lod) in lods {
+        if size >= below {
+            break;
+        }
+        out = lod;
+    }
+    out
+}
+
+/// A run of instances in a group with one bounding sphere around them all.
+struct Cluster {
+    start: u32,
+    end: u32,
+    center: Vec3,
+    /// Negative: never culled (the mesh has no bounds).
+    radius: f32,
+    /// Largest instance bounding radius in the cluster, for LOD choice.
+    inst_radius: f32,
+}
+
+struct GpuGroup {
+    mesh: MeshId,
+    buf: wgpu::Buffer,
+    clusters: Vec<Cluster>,
 }
 
 struct Targets {
@@ -360,6 +420,9 @@ struct Pipes {
 struct Prepared {
     main: u32,
     shadow: u32,
+    /// Group instances in visible clusters.
+    group_main: u32,
+    group_shadow: u32,
     fx: u32,
     fx_top: u32,
     shadows: bool,
@@ -385,12 +448,18 @@ pub(crate) struct Renderer3D {
     fx_buf: wgpu::Buffer,
     fx_cap: u64,
     targets: Option<Targets>,
-    /// Scratch: instance order by mesh, visible lists and their draw ranges.
-    order: Vec<u32>,
+    /// Scratch: per-instance visibility (bit 0 view, bit 1 shadow), per-mesh counts and
+    /// offsets, the visible lists and their draw ranges.
+    vis: Vec<u32>,
+    counts: Vec<[u32; 2]>,
     main_list: Vec<Instance>,
     shadow_list: Vec<Instance>,
     main_ranges: Vec<(MeshId, u32, u32)>,
     shadow_ranges: Vec<(MeshId, u32, u32)>,
+    groups: Vec<Option<GpuGroup>>,
+    /// Visible instance ranges of groups this frame: (group, start, end).
+    main_group_ranges: Vec<(GroupId, MeshId, u32, u32)>,
+    shadow_group_ranges: Vec<(GroupId, MeshId, u32, u32)>,
     prepared: Prepared,
     /// Fraction of the drawable's resolution the scene renders at (0.4..=1). Below 1 the
     /// scene is scaled up by the finish draw while the HUD stays sharp.
@@ -520,11 +589,15 @@ impl Renderer3D {
             fx_buf: Self::buffer(device, fx_cap * std::mem::size_of::<Fx>() as u64, "scene fx"),
             fx_cap,
             targets: None,
-            order: Vec::new(),
+            vis: Vec::new(),
+            counts: Vec::new(),
             main_list: Vec::new(),
             shadow_list: Vec::new(),
             main_ranges: Vec::new(),
             shadow_ranges: Vec::new(),
+            groups: Vec::new(),
+            main_group_ranges: Vec::new(),
+            shadow_group_ranges: Vec::new(),
             prepared: Prepared::default(),
             scale: 1.0,
         }
@@ -730,6 +803,7 @@ impl Renderer3D {
             count: mesh.indices.len() as u32,
             casts_shadow: true,
             bounds: Some(mesh.bounding_sphere()),
+            lods: Vec::new(),
         };
         if let Some(i) = self.meshes.iter().position(|m| m.is_none()) {
             self.meshes[i] = Some(gm);
@@ -751,9 +825,77 @@ impl Renderer3D {
         }
     }
 
+    pub(crate) fn set_lods(&mut self, id: MeshId, lods: &[(f32, Option<MeshId>)]) {
+        let mut lods = lods.to_vec();
+        lods.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if let Some(Some(m)) = self.meshes.get_mut(id.0 as usize) {
+            m.lods = lods;
+        }
+    }
+
     pub(crate) fn destroy(&mut self, id: MeshId) {
         if let Some(m) = self.meshes.get_mut(id.0 as usize) {
             *m = None;
+        }
+    }
+
+    /// Sort `instances` into spatial clusters (Morton order of their bounding-sphere
+    /// centres) and upload them once.
+    pub(crate) fn create_group(&mut self, device: &wgpu::Device, mesh: MeshId, instances: &[Instance]) -> GroupId {
+        let bounds = self.meshes.get(mesh.0 as usize).and_then(|m| m.as_ref()).and_then(|m| m.bounds);
+        let spheres: Vec<(Vec3, f32)> = instances
+            .iter()
+            .map(|inst| {
+                let m = Mat4::from_cols_array_2d(&inst.model);
+                match bounds {
+                    Some((c, r)) => (m.transform_point3(c), r * max_scale(&m)),
+                    None => (m.w_axis.truncate(), -1.0),
+                }
+            })
+            .collect();
+        let (lo, hi) = spheres.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), (c, _)| (lo.min(*c), hi.max(*c)));
+        let extent = (hi - lo).max(Vec3::splat(1e-6));
+        let mut order: Vec<(u32, u32)> = spheres
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| {
+                let q = ((*c - lo) / extent * 1023.0).clamp(Vec3::ZERO, Vec3::splat(1023.0));
+                (morton3(q.x as u32, q.y as u32, q.z as u32), i as u32)
+            })
+            .collect();
+        order.sort_unstable();
+        let sorted: Vec<Instance> = order.iter().map(|&(_, i)| instances[i as usize]).collect();
+        let clusters = order
+            .chunks(CLUSTER)
+            .enumerate()
+            .map(|(k, chunk)| {
+                let start = (k * CLUSTER) as u32;
+                let end = start + chunk.len() as u32;
+                let s: Vec<(Vec3, f32)> = chunk.iter().map(|&(_, i)| spheres[i as usize]).collect();
+                if s.iter().any(|(_, r)| *r < 0.0) {
+                    return Cluster { start, end, center: Vec3::ZERO, radius: -1.0, inst_radius: 0.0 };
+                }
+                let (a, b) = s.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), (c, r)| (a.min(*c - *r), b.max(*c + *r)));
+                let center = (a + b) * 0.5;
+                let radius = s.iter().map(|(c, r)| c.distance(center) + r).fold(0.0, f32::max);
+                let inst_radius = s.iter().map(|(_, r)| *r).fold(0.0, f32::max);
+                Cluster { start, end, center, radius, inst_radius }
+            })
+            .collect();
+        let contents: &[u8] = if sorted.is_empty() { &[0; 80] } else { bytemuck::cast_slice(&sorted) };
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("instance group"), contents, usage: wgpu::BufferUsages::VERTEX });
+        let g = Some(GpuGroup { mesh, buf, clusters });
+        if let Some(i) = self.groups.iter().position(|g| g.is_none()) {
+            self.groups[i] = g;
+            return GroupId(i as u32);
+        }
+        self.groups.push(g);
+        GroupId(self.groups.len() as u32 - 1)
+    }
+
+    pub(crate) fn destroy_group(&mut self, id: GroupId) {
+        if let Some(g) = self.groups.get_mut(id.0 as usize) {
+            *g = None;
         }
     }
 
@@ -832,44 +974,118 @@ impl Renderer3D {
         let shadows = scene.shadow_strength > 0.0;
         let light = frustum(Mat4::from_cols_array_2d(&globals.light_vp));
 
-        // Sort by mesh, then split into what the camera sees and what casts into the
-        // shadow map. Each list is contiguous per mesh: one draw per mesh and pass.
-        self.order.clear();
-        self.order.extend(0..scene.items.len() as u32);
-        self.order.sort_unstable_by_key(|&i| scene.items[i as usize].0);
-        self.main_list.clear();
-        self.shadow_list.clear();
+        // Split into what the camera sees and what casts into the shadow map, grouped by
+        // mesh (a counting sort, keeping submission order within a mesh): one draw per mesh
+        // and pass. The per-instance tests run on several threads in big scenes.
+        let items = &scene.items[..];
+        let n = items.len();
+        self.vis.clear();
+        self.vis.resize(n, 0);
+        let meshes = &self.meshes;
+        let lod = Lod::new(scene.view_proj);
+        // Per instance: bit 0 in view, bit 1 casts into the shadow map, bits 2.. the mesh
+        // to draw (the instance's own or one of its LODs).
+        let classify = |chunk: &[(MeshId, Instance)], out: &mut [u32]| {
+            for ((mesh, inst), o) in chunk.iter().zip(out) {
+                let Some(Some(m)) = meshes.get(mesh.0 as usize) else { continue };
+                if m.count == 0 {
+                    continue;
+                }
+                let (in_view, in_light, draw) = match m.bounds {
+                    None => (true, shadows, Some(*mesh)),
+                    Some((c, r)) => {
+                        let model = Mat4::from_cols_array_2d(&inst.model);
+                        let wc = model.transform_point3(c);
+                        let wr = r * max_scale(&model);
+                        let draw = if m.lods.is_empty() { Some(*mesh) } else { m.pick(*mesh, lod.size(wc, wr)) };
+                        (!sphere_outside(&view, wc, wr), shadows && m.casts_shadow && !sphere_outside(&light, wc, wr), draw)
+                    }
+                };
+                let Some(draw) = draw.filter(|d| matches!(meshes.get(d.0 as usize), Some(Some(dm)) if dm.count > 0)) else { continue };
+                *o = in_view as u32 | (((in_light && m.casts_shadow) as u32) << 1) | (draw.0 << 2);
+            }
+        };
+        let threads = if n >= PARALLEL_CULL { std::thread::available_parallelism().map_or(1, |p| p.get()).min(4) } else { 1 };
+        if threads > 1 {
+            let per = n.div_ceil(threads);
+            std::thread::scope(|sc| {
+                for (chunk, out) in items.chunks(per).zip(self.vis.chunks_mut(per)) {
+                    sc.spawn(move || classify(chunk, out));
+                }
+            });
+        } else {
+            classify(items, &mut self.vis);
+        }
+        // Per-mesh counts, then each mesh's start offset in the two lists.
+        self.counts.clear();
+        self.counts.resize(meshes.len(), [0, 0]);
+        for &v in &self.vis {
+            if v & 3 != 0 {
+                let c = &mut self.counts[(v >> 2) as usize];
+                c[0] += v & 1;
+                c[1] += (v >> 1) & 1;
+            }
+        }
         self.main_ranges.clear();
         self.shadow_ranges.clear();
-        let push = |list: &mut Vec<Instance>, ranges: &mut Vec<(MeshId, u32, u32)>, mesh: MeshId, inst: Instance| {
-            let n = list.len() as u32;
-            match ranges.last_mut() {
-                Some(r) if r.0 == mesh => r.2 = n + 1,
-                _ => ranges.push((mesh, n, n + 1)),
+        let (mut main_n, mut shadow_n) = (0u32, 0u32);
+        for (i, c) in self.counts.iter_mut().enumerate() {
+            let id = MeshId(i as u32);
+            if c[0] > 0 {
+                self.main_ranges.push((id, main_n, main_n + c[0]));
             }
-            list.push(inst);
-        };
-        for &i in &self.order {
-            let (mesh, inst) = scene.items[i as usize];
-            let Some(Some(m)) = self.meshes.get(mesh.0 as usize) else { continue };
+            if c[1] > 0 {
+                self.shadow_ranges.push((id, shadow_n, shadow_n + c[1]));
+            }
+            let start = [main_n, shadow_n];
+            main_n += c[0];
+            shadow_n += c[1];
+            *c = start;
+        }
+        self.main_list.clear();
+        self.main_list.resize(main_n as usize, Instance::zeroed());
+        self.shadow_list.clear();
+        self.shadow_list.resize(shadow_n as usize, Instance::zeroed());
+        for ((_, inst), &v) in items.iter().zip(&self.vis) {
+            if v & 3 == 0 {
+                continue;
+            }
+            let at = &mut self.counts[(v >> 2) as usize];
+            if v & 1 != 0 {
+                self.main_list[at[0] as usize] = *inst;
+                at[0] += 1;
+            }
+            if v & 2 != 0 {
+                self.shadow_list[at[1] as usize] = *inst;
+                at[1] += 1;
+            }
+        }
+        // Static groups: test each cluster, merging neighbours into one range.
+        self.main_group_ranges.clear();
+        self.shadow_group_ranges.clear();
+        let mut group_main = 0u32;
+        let mut group_shadow = 0u32;
+        for &gid in &scene.groups {
+            let Some(Some(g)) = self.groups.get(gid.0 as usize) else { continue };
+            let Some(Some(m)) = self.meshes.get(g.mesh.0 as usize) else { continue };
             if m.count == 0 {
                 continue;
             }
-            let (in_view, in_light) = match m.bounds {
-                None => (true, true),
-                Some((c, r)) => {
-                    let model = Mat4::from_cols_array_2d(&inst.model);
-                    let wc = model.transform_point3(c);
-                    let s = model.x_axis.truncate().length().max(model.y_axis.truncate().length()).max(model.z_axis.truncate().length());
-                    let wr = r * s;
-                    (!sphere_outside(&view, wc, wr), shadows && !sphere_outside(&light, wc, wr))
+            let cast = shadows && m.casts_shadow;
+            for c in &g.clusters {
+                let always = c.radius < 0.0;
+                // LOD from the cluster's nearest point, so no instance gets less detail
+                // than it would on its own.
+                let draw = if m.lods.is_empty() || always { Some(g.mesh) } else { m.pick(g.mesh, lod.size_near(c.center, c.radius, c.inst_radius)) };
+                let Some(draw) = draw.filter(|d| matches!(self.meshes.get(d.0 as usize), Some(Some(dm)) if dm.count > 0)) else { continue };
+                if always || !sphere_outside(&view, c.center, c.radius) {
+                    extend_range(&mut self.main_group_ranges, gid, draw, c.start, c.end);
+                    group_main += c.end - c.start;
                 }
-            };
-            if in_view {
-                push(&mut self.main_list, &mut self.main_ranges, mesh, inst);
-            }
-            if in_light && m.casts_shadow {
-                push(&mut self.shadow_list, &mut self.shadow_ranges, mesh, inst);
+                if cast && (always || !sphere_outside(&light, c.center, c.radius)) {
+                    extend_range(&mut self.shadow_group_ranges, gid, draw, c.start, c.end);
+                    group_shadow += c.end - c.start;
+                }
             }
         }
         // The shadow list sits after the main list in the one instance buffer.
@@ -895,7 +1111,15 @@ impl Renderer3D {
         write(&self.instances, main * isz, bytemuck::cast_slice(&self.shadow_list));
         write(&self.fx_buf, 0, bytemuck::cast_slice(&scene.fx));
         write(&self.fx_buf, (scene.fx.len() * std::mem::size_of::<Fx>()) as u64, bytemuck::cast_slice(&scene.fx_top));
-        self.prepared = Prepared { main: main as u32, shadow: self.shadow_list.len() as u32, fx: scene.fx.len() as u32, fx_top: scene.fx_top.len() as u32, shadows };
+        self.prepared = Prepared {
+            main: main as u32,
+            shadow: self.shadow_list.len() as u32,
+            group_main,
+            group_shadow,
+            fx: scene.fx.len() as u32,
+            fx_top: scene.fx_top.len() as u32,
+            shadows,
+        };
     }
 
     /// Encode the shadow and scene passes. `first` gets the GPU timer's start stamp.
@@ -917,13 +1141,16 @@ impl Renderer3D {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if p.shadow > 0 {
+            if p.shadow > 0 || !self.shadow_group_ranges.is_empty() {
                 pass.set_pipeline(&self.pipes.shadow);
                 pass.set_bind_group(0, &self.shadow_bind, &[]);
+            }
+            if p.shadow > 0 {
                 let start = p.main as u64 * isz;
                 pass.set_vertex_buffer(1, self.instances.slice(start..start + p.shadow as u64 * isz));
                 self.draw_meshes(&mut pass, &self.shadow_ranges);
             }
+            self.draw_groups(&mut pass, &self.shadow_group_ranges);
         }
 
         let t = self.targets.as_ref().expect("scene targets");
@@ -953,11 +1180,14 @@ impl Renderer3D {
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.main_bind, &[]);
-        if p.main > 0 {
+        if p.main > 0 || !self.main_group_ranges.is_empty() {
             pass.set_pipeline(&self.pipes.main);
+        }
+        if p.main > 0 {
             pass.set_vertex_buffer(1, self.instances.slice(..p.main as u64 * isz));
             self.draw_meshes(&mut pass, &self.main_ranges);
         }
+        self.draw_groups(&mut pass, &self.main_group_ranges);
         let nfx = p.fx + p.fx_top;
         if nfx > 0 {
             pass.set_vertex_buffer(0, self.fx_buf.slice(..nfx as u64 * std::mem::size_of::<Fx>() as u64));
@@ -980,9 +1210,28 @@ impl Renderer3D {
         pass.draw(0..3, 0..1);
     }
 
-    /// Instances drawn into (the view, the shadow map) last frame.
+    /// Instances drawn into (the view, the shadow map) last frame, groups included.
     pub(crate) fn drawn(&self) -> (u32, u32) {
-        (self.prepared.main, self.prepared.shadow)
+        let p = &self.prepared;
+        (p.main + p.group_main, p.shadow + p.group_shadow)
+    }
+
+    fn draw_groups(&self, pass: &mut wgpu::RenderPass, ranges: &[(GroupId, MeshId, u32, u32)]) {
+        let (mut bound_group, mut bound_mesh) = (None, None);
+        for &(gid, mid, start, end) in ranges {
+            let Some(Some(g)) = self.groups.get(gid.0 as usize) else { continue };
+            let Some(Some(m)) = self.meshes.get(mid.0 as usize) else { continue };
+            if bound_mesh != Some(mid) {
+                pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                pass.set_index_buffer(m.ibuf.slice(..), m.index);
+                bound_mesh = Some(mid);
+            }
+            if bound_group != Some(gid) {
+                pass.set_vertex_buffer(1, g.buf.slice(..));
+                bound_group = Some(gid);
+            }
+            pass.draw_indexed(0..m.count, 0, start..end);
+        }
     }
 
     fn draw_meshes(&self, pass: &mut wgpu::RenderPass, ranges: &[(MeshId, u32, u32)]) {
@@ -1000,6 +1249,66 @@ impl Renderer3D {
         let s = self.shadow_tex.width() as u64;
         s * s * 4
     }
+}
+
+/// Largest axis scale of a model matrix (bounding spheres grow by it).
+#[inline]
+fn max_scale(m: &Mat4) -> f32 {
+    m.x_axis.truncate().length_squared().max(m.y_axis.truncate().length_squared()).max(m.z_axis.truncate().length_squared()).sqrt()
+}
+
+/// Append `start..end` of `group` drawn with `mesh`, joining it to the last range when
+/// they touch.
+fn extend_range(ranges: &mut Vec<(GroupId, MeshId, u32, u32)>, group: GroupId, mesh: MeshId, start: u32, end: u32) {
+    match ranges.last_mut() {
+        Some(r) if r.0 == group && r.1 == mesh && r.3 == start => r.3 = end,
+        _ => ranges.push((group, mesh, start, end)),
+    }
+}
+
+/// Screen size of a bounding sphere: its diameter as a fraction of the screen height.
+struct Lod {
+    w_row: Vec4,
+    /// `cot(fov_y / 2)` (for an orthographic camera, 1 over its half height).
+    scale_y: f32,
+}
+
+impl Lod {
+    fn new(view_proj: Mat4) -> Lod {
+        Lod { w_row: view_proj.row(3), scale_y: view_proj.row(1).truncate().length() }
+    }
+
+    #[inline]
+    fn size(&self, c: Vec3, r: f32) -> f32 {
+        let w = self.w_row.truncate().dot(c) + self.w_row.w;
+        if w <= 1e-4 {
+            return f32::MAX;
+        }
+        r * self.scale_y / w
+    }
+
+    /// Size of a sphere of radius `r` at the nearest point of the sphere (`c`, `reach`).
+    #[inline]
+    fn size_near(&self, c: Vec3, reach: f32, r: f32) -> f32 {
+        let w = self.w_row.truncate().dot(c) + self.w_row.w;
+        let near = w - reach * self.w_row.truncate().length();
+        if near <= 1e-4 {
+            return f32::MAX;
+        }
+        r * self.scale_y / near
+    }
+}
+
+/// Interleave the low 10 bits of x, y and z (Morton / Z-order code).
+fn morton3(x: u32, y: u32, z: u32) -> u32 {
+    fn spread(mut v: u32) -> u32 {
+        v &= 0x3ff;
+        v = (v | (v << 16)) & 0x0300_00ff;
+        v = (v | (v << 8)) & 0x0300_f00f;
+        v = (v | (v << 4)) & 0x030c_30c3;
+        (v | (v << 2)) & 0x0924_9249
+    }
+    spread(x) | (spread(y) << 1) | (spread(z) << 2)
 }
 
 fn uniform_entry_fragment() -> wgpu::BindGroupLayoutEntry {
@@ -1033,6 +1342,33 @@ mod tests {
         assert_eq!(std::mem::size_of::<Instance>(), 80);
         assert_eq!(std::mem::size_of::<Fx>(), 52);
         assert_eq!(std::mem::size_of::<Globals>(), 2 * 64 + 11 * 16);
+    }
+
+    #[test]
+    fn lod_screen_size_and_pick() {
+        let mut s = Scene::default();
+        s.look(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, std::f32::consts::FRAC_PI_2, 1.0);
+        let lod = Lod::new(s.view_proj);
+        // fov 90: at distance 10 the screen is 20 tall; a radius-1 sphere is 2/20 of it.
+        assert!((lod.size(Vec3::ZERO, 1.0) - 0.1).abs() < 1e-4);
+        assert!((lod.size(Vec3::new(0.0, 0.0, -10.0), 1.0) - 0.05).abs() < 1e-4);
+        assert_eq!(lod.size(Vec3::new(0.0, 0.0, 20.0), 1.0), f32::MAX, "behind the camera");
+        // The nearest point of a cluster decides.
+        assert!((lod.size_near(Vec3::new(0.0, 0.0, -10.0), 10.0, 1.0) - 0.1).abs() < 1e-4);
+        let lods = [(0.2, Some(MeshId(1))), (0.05, Some(MeshId(2))), (0.01, None)];
+        assert_eq!(pick_lod(&lods, MeshId(0), 0.5), Some(MeshId(0)));
+        assert_eq!(pick_lod(&lods, MeshId(0), 0.1), Some(MeshId(1)));
+        assert_eq!(pick_lod(&lods, MeshId(0), 0.02), Some(MeshId(2)));
+        assert_eq!(pick_lod(&lods, MeshId(0), 0.005), None);
+    }
+
+    #[test]
+    fn morton_keeps_neighbours_close() {
+        assert_eq!(morton3(0, 0, 0), 0);
+        assert_eq!(morton3(1, 0, 0), 1);
+        assert_eq!(morton3(0, 1, 0), 2);
+        assert_eq!(morton3(0, 0, 1), 4);
+        assert_eq!(morton3(1023, 1023, 1023), (1 << 30) - 1);
     }
 
     #[test]
