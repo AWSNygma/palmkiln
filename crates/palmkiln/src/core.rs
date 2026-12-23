@@ -52,6 +52,11 @@ pub struct Ctx<'a> {
     pub keyboard: &'a Keyboard,
     /// Mac host: cursor, wheel, buttons and right-drag. Default on iOS.
     pub mouse: Mouse,
+    /// Every finger on the screen now, by touch id, in the order they went down, in
+    /// physical pixels (the Mac's left button is one finger). For controls the gestures
+    /// can't express, such as twin thumb sticks. A tap that starts and ends between two
+    /// frames shows only as gestures.
+    pub touches: &'a [(u64, V2)],
 }
 
 pub trait Game: 'static {
@@ -146,7 +151,25 @@ impl Core {
         self.tick_at((display > 0.0).then_some(display));
     }
 
+    /// Headless capture (Mac): step the game `frames` times on the fixed 1/60 s clock with
+    /// no window and capture the last. `draw_all` draws every frame offscreen, as a window
+    /// would, so what the game reads back from the renderer (`scene_drawn`, GPU times)
+    /// matches; otherwise only the captured frame is drawn. Never returns.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn run_headless(&mut self, frames: u64, draw_all: bool) -> ! {
+        self.capture_frame = Some(frames.max(1));
+        loop {
+            let last = self.capture_index + 1 >= frames;
+            self.step(None, draw_all || last);
+        }
+    }
+
     fn tick_at(&mut self, display: Option<f64>) {
+        self.step(display, true);
+    }
+
+    /// One frame: `Game::frame`, then (if `render`) draw it.
+    fn step(&mut self, display: Option<f64>, render: bool) {
         let Some(gfx) = self.gfx.as_mut() else { return };
         let now = Instant::now();
         let measured = now.duration_since(self.last).as_secs_f32();
@@ -184,6 +207,7 @@ impl Core {
             twist,
             keyboard: &self.keyboard,
             mouse: self.mouse,
+            touches: self.gestures.touches(),
         };
         if !self.initialized {
             self.game.init(&mut ctx);
@@ -193,7 +217,7 @@ impl Core {
         let t0 = Instant::now();
         self.game.frame(&mut ctx, &mut self.frame);
         let t1 = Instant::now();
-        let shown = ctx.gfx.render(&self.frame);
+        let shown = render && ctx.gfx.render(&self.frame);
         if let Some(b) = self.bench.as_mut() {
             let render = t1.elapsed().as_secs_f32();
             b.skipped += !shown as u32;

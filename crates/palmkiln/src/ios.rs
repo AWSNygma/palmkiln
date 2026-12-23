@@ -27,7 +27,7 @@ thread_local! {
     static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Retained<UIWindow>>> = const { RefCell::new(None) };
     static LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
-    /// The screen's native points-to-pixels scale (before `platform::render_scale`).
+    /// The screen's native points-to-pixels scale (before `platform::screen_scale`).
     static NATIVE_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
@@ -238,7 +238,7 @@ define_class!(
         #[unsafe(method(step:))]
         fn step(&self, link: &CADisplayLink) {
             restart_audio_if_needed();
-            self.apply_render_scale();
+            self.apply_screen_scale();
             // Step the game by the time between the frames' display times.
             let target = link.targetTimestamp();
             with_core(|c| c.tick_display(target));
@@ -267,14 +267,14 @@ define_class!(
 );
 
 impl GameView {
-    /// Follow `platform::set_render_scale`: a smaller content scale gives a smaller
+    /// Follow `platform::set_screen_scale`: a smaller content scale gives a smaller
     /// drawable, which Core Animation scales up to the screen.
-    fn apply_render_scale(&self) {
+    fn apply_screen_scale(&self) {
         let native = NATIVE_SCALE.with(|n| n.get());
         if native <= 0.0 {
             return;
         }
-        let want = native * crate::platform::render_scale() as f64;
+        let want = native * crate::platform::screen_scale() as f64;
         if (self.contentScaleFactor() - want).abs() > 1e-3 {
             self.setContentScaleFactor(want);
             self.layer().setContentsScale(want);
@@ -358,7 +358,7 @@ fn connect(scene: &UIWindowScene, mtm: MainThreadMarker) {
     let view: Retained<GameView> = unsafe { msg_send![GameView::alloc(mtm), initWithFrame: window.bounds()] };
     let native = scene.screen().scale();
     NATIVE_SCALE.with(|n| n.set(native));
-    let scale = native * crate::platform::render_scale() as f64;
+    let scale = native * crate::platform::screen_scale() as f64;
     view.setContentScaleFactor(scale);
     view.setMultipleTouchEnabled(true);
     let layer = view.layer();

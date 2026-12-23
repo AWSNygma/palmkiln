@@ -249,6 +249,11 @@ impl GestureRecognizer {
         std::mem::take(&mut self.twist)
     }
 
+    /// Every finger down now, by touch id, in the order they went down (physical pixels).
+    pub fn touches(&self) -> &[(u64, V2)] {
+        &self.touches
+    }
+
     pub fn active_touches(&self) -> usize {
         self.touches.len()
     }
@@ -411,6 +416,19 @@ impl Mouse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touches_list_every_finger_down() {
+        let mut g = GestureRecognizer::new(1.0);
+        g.touch_down(7, V2::new(10.0, 10.0));
+        g.touch_down(9, V2::new(300.0, 40.0));
+        g.touch_move(9, V2::new(310.0, 50.0));
+        assert_eq!(g.touches(), &[(7, V2::new(10.0, 10.0)), (9, V2::new(310.0, 50.0))]);
+        g.touch_up(7, V2::new(10.0, 10.0), false);
+        assert_eq!(g.touches(), &[(9, V2::new(310.0, 50.0))]);
+        g.touch_up(9, V2::new(310.0, 50.0), true);
+        assert!(g.touches().is_empty());
+    }
 
     #[test]
     fn tap() {

@@ -29,6 +29,18 @@ Nothing a game has to change: `Gesture`, `Key`, `Ctx::keys`, `Sound`, `Bank`, `A
 - Mac host: trackpad pinch zooms, trackpad rotation and Alt+scroll twist (Alt+scroll no longer zooms). `PK_DEVICE=WxH@S` and `PK_DEVICE_SAFE=l,t,r,b` draw at a device's resolution, pixels per point and safe area in a window scaled to fit; captures are at the device size.
 - New example `text_audio` (features `text`, `flac`).
 
+### Hosts, capture and audio for every game (from Dustline's migration)
+
+Nothing a game has to change, except the flag rename below (unreleased). Captures of Deadwall's `laststand`, `battle` and `roster` and of `hello` and `scene3d` are pixel-identical, windowed and headless; the mixer's output for bank sounds, clips and music is bit-identical.
+
+- `Ctx::touches`: every finger down now, by touch id, in physical pixels (`GestureRecognizer::touches`), for twin-stick and other multi-finger controls.
+- `PK_HEADLESS=1` with `PK_CAPTURE`: a Mac capture with no window, display or event loop, pixel-identical to a windowed one. `PK_HEADLESS=last` draws only the captured frame.
+- `Renderer::offscreen(w, h)`: a renderer with no surface (headless runs, tools, GPU tests). `Renderer::capture_image(&Frame) -> Image` and `Renderer::render_image(&Frame, w, h) -> Image` read a frame back into memory, the second at any size (contact sheets, close-ups). `capture` writes `capture_image`'s PNG as before.
+- `platform::set_window_size(w, h)` (points) sets the Mac window and headless size; `PK_WINDOW` also takes points (`1180x545pt`).
+- `platform::set_haptics(bool)` / `haptics()`: a player setting that turns every `haptic` off.
+- Audio: a dialogue bus (`Audio::say(ClipId, gain)`, `stop_voice`, `voice_playing`, `voice_level` for lip-sync, `set_voice_volume`; music ducks to `set_duck`, default 0.45, under a line). `audio::Source` (sound written in code, run in the callback) with `add_source(src, Bus::Sfx | Bus::Music)`, `set_param`, `remove_source`; removed sources are dropped on the game thread. `audio::Looper`: a clip looped with gliding gain, pitch and pan. `OfflineMix` has `say`, `add_source`, `set_param` and `remove_source`. The callback still never allocates (tests).
+- Renamed before release: `platform::set_render_scale`/`render_scale` and `PK_RENDER_SCALE` are now `set_screen_scale`/`screen_scale` and `PK_SCREEN_SCALE`, so they don't clash with games' own scene-scale flags (Dustline's `DL_RENDER_SCALE`).
+
 ### Benchmarks and large 3D scenes
 
 Nothing a game has to change. Captures of `hello` and `scene3d` are pixel-identical; Deadwall passes `scripts/check_deadwall.sh`.
