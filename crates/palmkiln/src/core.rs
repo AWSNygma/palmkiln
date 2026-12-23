@@ -81,6 +81,8 @@ pub struct Core {
     scratch: Vec<Gesture>,
     /// `PK_CAPTURE` path and `PK_CAPTURE_AT` seconds, read once (not every frame).
     capture: Option<(String, f32)>,
+    /// `PK_BENCH=seconds`: frame-time statistics, then exit.
+    bench: Option<Bench>,
 
     #[cfg(target_os = "macos")]
     capture_frame: Option<u64>,
@@ -109,6 +111,7 @@ impl Core {
                 let at = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).unwrap_or(20.0);
                 (path, at)
             }),
+            bench: Bench::from_env(),
 
             #[cfg(target_os = "macos")]
             capture_frame: if crate::platform::engine_env("CAPTURE").is_some() {
@@ -187,8 +190,15 @@ impl Core {
             self.initialized = true;
         }
         self.frame.reset();
+        let t0 = Instant::now();
         self.game.frame(&mut ctx, &mut self.frame);
-        ctx.gfx.render(&self.frame);
+        let t1 = Instant::now();
+        let shown = ctx.gfx.render(&self.frame);
+        if let Some(b) = self.bench.as_mut() {
+            let render = t1.elapsed().as_secs_f32();
+            b.skipped += !shown as u32;
+            b.record(now, (t1 - t0).as_secs_f32(), render, ctx.gfx, self.frame.sprites.len());
+        }
 
         #[cfg(target_os = "macos")]
         {
@@ -250,5 +260,96 @@ impl Core {
     pub fn resume(&mut self) {
         self.reset_clock();
         self.game.resume();
+    }
+}
+
+/// `PK_BENCH=seconds` (with optional `PK_BENCH_WARMUP=seconds`, default 2): run in real
+/// time, collect per-frame timings, print one `[bench]` summary line and exit. On the Mac
+/// the renderer presents without waiting for the display while benchmarking, so the
+/// frame rate shows the engine's throughput instead of the display's 60 or 120 Hz.
+/// `PK_BENCH_OFFSCREEN=1` draws into an offscreen texture instead of the window.
+struct Bench {
+    warmup: f32,
+    length: f32,
+    start: Instant,
+    last: Option<Instant>,
+    /// Milliseconds per measured frame: between frames, in `Game::frame`, in `render`.
+    interval: Vec<f32>,
+    game: Vec<f32>,
+    render: Vec<f32>,
+    gpu: Vec<f32>,
+    sprites: usize,
+    /// Frames the window couldn't present (screen locked, window hidden).
+    skipped: u32,
+}
+
+impl Bench {
+    fn from_env() -> Option<Bench> {
+        let length: f32 = crate::platform::engine_env("BENCH")?.parse().ok().filter(|s: &f32| *s > 0.0)?;
+        let warmup = crate::platform::engine_env("BENCH_WARMUP").and_then(|v| v.parse().ok()).unwrap_or(2.0);
+        let cap = (length * 2000.0) as usize;
+        Some(Bench {
+            warmup,
+            length,
+            start: Instant::now(),
+            last: None,
+            interval: Vec::with_capacity(cap),
+            game: Vec::with_capacity(cap),
+            render: Vec::with_capacity(cap),
+            gpu: Vec::with_capacity(cap),
+            sprites: 0,
+            skipped: 0,
+        })
+    }
+
+    fn record(&mut self, now: Instant, game: f32, render: f32, gfx: &mut Renderer, sprites: usize) {
+        let t = now.duration_since(self.start).as_secs_f32();
+        if t < self.warmup {
+            gfx.drain_gpu_ms(&mut Vec::new());
+            self.skipped = 0;
+            return;
+        }
+        gfx.drain_gpu_ms(&mut self.gpu);
+        if self.last.is_none() {
+            self.skipped = 0;
+        }
+        if let Some(last) = self.last {
+            self.interval.push(now.duration_since(last).as_secs_f32() * 1000.0);
+            self.game.push(game * 1000.0);
+            self.render.push(render * 1000.0);
+            self.sprites = self.sprites.max(sprites);
+        }
+        self.last = Some(now);
+        if t >= self.warmup + self.length {
+            println!("{}", self.summary());
+            if self.skipped as usize * 2 > self.interval.len() {
+                eprintln!("[bench] warning: {} of {} frames were not shown (screen locked or window hidden?); PK_BENCH_OFFSCREEN=1 renders offscreen", self.skipped, self.interval.len());
+            }
+            std::process::exit(0);
+        }
+    }
+
+    fn summary(&mut self) -> String {
+        fn stats(v: &mut [f32]) -> String {
+            if v.is_empty() {
+                return "n/a".into();
+            }
+            v.sort_by(|a, b| a.total_cmp(b));
+            let avg = v.iter().sum::<f32>() / v.len() as f32;
+            let at = |q: usize| v[(v.len() * q / 100).min(v.len() - 1)];
+            format!("avg={avg:.3} p50={:.3} p95={:.3} p99={:.3} max={:.3}", at(50), at(95), at(99), v[v.len() - 1])
+        }
+        let secs: f32 = self.interval.iter().sum::<f32>() / 1000.0;
+        let fps = self.interval.len() as f32 / secs.max(1e-6);
+        format!(
+            "[bench] frames={} skipped={} fps={fps:.1} sprites={} | frame ms {} | game ms {} | render-cpu ms {} | gpu ms {}",
+            self.interval.len(),
+            self.skipped,
+            self.sprites,
+            stats(&mut self.interval),
+            stats(&mut self.game),
+            stats(&mut self.render),
+            stats(&mut self.gpu),
+        )
     }
 }

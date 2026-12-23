@@ -89,9 +89,17 @@ pub struct Renderer {
     terrains: Vec<Option<Terrain>>,
     /// `PK_GPU_TIMING=1`: GPU time of the frame's passes, from timestamp queries.
     timer: Option<GpuTimer>,
+    /// `PK_BENCH_OFFSCREEN=1`: frames go to this texture instead of the window.
+    offscreen: Option<Offscreen>,
     /// The 3D renderer, made the first time a game uses 3D.
     #[cfg(feature = "3d")]
     r3d: Option<crate::gfx3d::Renderer3D>,
+    /// The device was created with timestamp queries (for `set_scene_gpu_budget`).
+    #[cfg(feature = "3d")]
+    timestamps: bool,
+    /// `set_scene_gpu_budget`: the 3D scene's resolution follows the GPU time.
+    #[cfg(feature = "3d")]
+    dynres: Option<DynamicScale>,
     #[cfg(feature = "3d")]
     cfg3d: crate::gfx3d::Scene3DConfig,
     /// The GPU can render, blend and resolve `Rg11b10Ufloat` with 4x MSAA.
@@ -112,8 +120,23 @@ struct GpuTimer {
     period: f64,
     /// Main-pass milliseconds of the frames since the last log line.
     window: Vec<f32>,
+    /// Every timed frame since the last `Renderer::drain_gpu_ms` (for `PK_BENCH`).
+    fresh: Vec<f32>,
     last_ms: Option<f32>,
+    /// Frames measured so far (lets a reader tell a new sample from the last one).
+    samples: u64,
+    /// Print the `[gpu]` line every 2 s (`PK_GPU_TIMING`).
+    log: bool,
     since: std::time::Instant,
+}
+
+/// Offscreen target for benchmarks that must run with the screen locked or the window
+/// hidden, where the window can't present.
+struct Offscreen {
+    view: Option<(wgpu::TextureView, u32, u32)>,
+    /// The previous frame's submission: waited for before the next, so at most two frames
+    /// are in flight, as with a window.
+    prev: Option<wgpu::SubmissionIndex>,
 }
 
 struct TimerSlot {
@@ -135,7 +158,7 @@ enum SlotState {
 impl GpuTimer {
     const SLOTS: usize = 4;
 
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, log: bool) -> GpuTimer {
         let slots = (0..Self::SLOTS)
             .map(|_| TimerSlot {
                 set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("gpu timing"), ty: wgpu::QueryType::Timestamp, count: 2 }),
@@ -160,7 +183,10 @@ impl GpuTimer {
             current: None,
             period: queue.get_timestamp_period() as f64,
             window: Vec::with_capacity(256),
+            fresh: Vec::with_capacity(256),
             last_ms: None,
+            samples: 0,
+            log,
             since: std::time::Instant::now(),
         }
     }
@@ -181,7 +207,13 @@ impl GpuTimer {
                     if t[1] > t[0] {
                         let ms = ((t[1] - t[0]) as f64 * self.period / 1.0e6) as f32;
                         self.last_ms = Some(ms);
-                        self.window.push(ms);
+                        self.samples += 1;
+                        if self.log {
+                            self.window.push(ms);
+                        }
+                        if self.fresh.len() < 4096 {
+                            self.fresh.push(ms);
+                        }
                     }
                 }
                 SlotState::Written => {
@@ -235,6 +267,57 @@ impl GpuTimer {
     }
 }
 
+/// The controller behind `Renderer::set_scene_gpu_budget`.
+#[cfg(feature = "3d")]
+struct DynamicScale {
+    budget: f32,
+    min: f32,
+    /// Smoothed GPU milliseconds.
+    avg: Option<f32>,
+    seen: u64,
+    last_change: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "3d")]
+impl DynamicScale {
+    const STEP: f32 = 0.05;
+    const HOLD: f32 = 0.5;
+
+    fn new(budget: f32, min: f32, seen: u64) -> DynamicScale {
+        DynamicScale { budget: budget.max(0.1), min: min.clamp(0.4, 1.0), avg: None, seen, last_change: None }
+    }
+
+    /// Feed one GPU time; returns a new scale when it should change.
+    fn update(&mut self, ms: f32, scale: f32, now: std::time::Instant) -> Option<f32> {
+        let avg = match self.avg {
+            Some(a) => a * 0.9 + ms * 0.1,
+            None => ms,
+        };
+        self.avg = Some(avg);
+        if self.last_change.is_some_and(|t| now.duration_since(t).as_secs_f32() < Self::HOLD) {
+            return None;
+        }
+        let q = |s: f32| (s / Self::STEP).round() * Self::STEP;
+        let next = if avg > self.budget {
+            // GPU time goes with the pixel count, the square of the scale.
+            let want = scale * (self.budget / avg).sqrt();
+            q(want.max(scale - 2.0 * Self::STEP)).min(scale - Self::STEP)
+        } else if avg < self.budget * 0.75 {
+            scale + Self::STEP
+        } else {
+            return None;
+        };
+        let next = q(next.clamp(self.min, 1.0));
+        if (next - scale).abs() < 1e-3 {
+            return None;
+        }
+        self.last_change = Some(now);
+        // A changed resolution changes the GPU time; start the average again.
+        self.avg = None;
+        Some(next)
+    }
+}
+
 struct Terrain {
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
@@ -260,10 +343,15 @@ impl Renderer {
         }))
         .expect("no GPU adapter");
         let adapter_name = adapter.get_info().name;
-        let timing = crate::platform::engine_env("GPU_TIMING").is_some();
-        let timing = timing && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let bench = crate::platform::engine_env("BENCH").is_some();
+        let timing = crate::platform::engine_env("GPU_TIMING").is_some() || bench;
+        let has_timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let timing = timing && has_timestamps;
+        // With 3D, timestamps are requested whenever the GPU has them, so a game can turn on
+        // `set_scene_gpu_budget` later.
+        let want_timestamps = timing || (cfg!(feature = "3d") && has_timestamps);
         #[cfg_attr(not(feature = "3d"), allow(unused_mut))]
-        let mut features = if timing { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
+        let mut features = if want_timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
         #[cfg(feature = "3d")]
         let hdr_compact = {
             use wgpu::TextureFormatFeatureFlags as F;
@@ -290,6 +378,11 @@ impl Renderer {
         let mut config = surface.get_default_config(&adapter, width.max(1), height.max(1)).expect("surface config");
         config.format = format;
         config.present_mode = wgpu::PresentMode::Fifo;
+        // Benchmarks on the Mac measure throughput: present without waiting for the display.
+        if bench && cfg!(target_os = "macos") {
+            config.present_mode = wgpu::PresentMode::AutoNoVsync;
+            println!("[bench] present {:?} of {:?}", config.present_mode, caps.present_modes);
+        }
         config.desired_maximum_frame_latency = 2;
         surface.configure(&device, &config);
 
@@ -417,14 +510,20 @@ impl Renderer {
         });
 
         let belt = wgpu::util::StagingBelt::new(device.clone(), 1 << 20);
-        let timer = timing.then(|| GpuTimer::new(&device, &queue));
+        let timer = timing.then(|| GpuTimer::new(&device, &queue, crate::platform::engine_env("GPU_TIMING").is_some()));
         if crate::platform::engine_env("GPU_TIMING").is_some() && timer.is_none() {
             eprintln!("[gpu] timing unavailable: the adapter has no timestamp queries");
         }
+        let offscreen = (bench && crate::platform::engine_env("BENCH_OFFSCREEN").as_deref() == Some("1")).then(|| Offscreen { view: None, prev: None });
         Renderer {
             timer,
+            offscreen,
             #[cfg(feature = "3d")]
             r3d: None,
+            #[cfg(feature = "3d")]
+            timestamps: want_timestamps,
+            #[cfg(feature = "3d")]
+            dynres: None,
             #[cfg(feature = "3d")]
             cfg3d: Default::default(),
             #[cfg(feature = "3d")]
@@ -1139,6 +1238,78 @@ impl Renderer {
         self.scene3d().set_bounds(id, bounds);
     }
 
+    /// Level-of-detail meshes for `mesh`. Each `(screen_size, lod)` takes over when an
+    /// instance's bounding sphere covers less than `screen_size` of the screen height
+    /// (its diameter over the height: 0.1 is a tenth of the screen); `None` stops drawing
+    /// the instance. Applies to `Scene::draw` and instance groups (chosen per cluster from
+    /// its nearest point). An empty list turns LODs off.
+    #[cfg(feature = "3d")]
+    pub fn set_mesh_lods(&mut self, mesh: crate::gfx3d::MeshId, lods: &[(f32, Option<crate::gfx3d::MeshId>)]) {
+        self.scene3d().set_lods(mesh, lods);
+    }
+
+    /// Dynamic resolution: keep the GPU frame within `ms` milliseconds by moving the 3D
+    /// scene's render scale between `min_scale` (0.4 to 1) and 1, in steps of 0.05 at most
+    /// twice a second. The terrain, sprites and HUD stay at full resolution. `None` turns
+    /// it off and returns the scene to full resolution. Needs GPU timestamps (every Apple
+    /// GPU wgpu reports them on); without them this does nothing and says so once.
+    #[cfg(feature = "3d")]
+    pub fn set_scene_gpu_budget(&mut self, budget: Option<(f32, f32)>) {
+        let Some((ms, min_scale)) = budget else {
+            if self.dynres.take().is_some() {
+                self.set_scene_scale(1.0);
+            }
+            return;
+        };
+        if !self.timestamps {
+            eprintln!("[gpu] scene GPU budget unavailable: the adapter has no timestamp queries");
+            return;
+        }
+        if self.timer.is_none() {
+            self.timer = Some(GpuTimer::new(&self.device, &self.queue, false));
+        }
+        let seen = self.timer.as_ref().map_or(0, |t| t.samples);
+        self.dynres = Some(DynamicScale::new(ms, min_scale, seen));
+    }
+
+    /// The 3D scene's current render scale (moved by `set_scene_gpu_budget`).
+    #[cfg(feature = "3d")]
+    pub fn scene_scale(&self) -> f32 {
+        self.r3d.as_ref().map_or(1.0, |r| r.scale.clamp(0.4, 1.0))
+    }
+
+    #[cfg(feature = "3d")]
+    fn follow_gpu_budget(&mut self) {
+        let (Some(d), Some(t)) = (self.dynres.as_mut(), self.timer.as_ref()) else { return };
+        if t.samples == d.seen {
+            return;
+        }
+        d.seen = t.samples;
+        let Some(ms) = t.last_ms else { return };
+        let Some(r) = self.r3d.as_mut() else { return };
+        if let Some(scale) = d.update(ms, r.scale.clamp(0.4, 1.0), std::time::Instant::now()) {
+            r.scale = scale;
+        }
+    }
+
+    /// Upload many instances of one mesh once, for static scenery (forests, rocks, walls,
+    /// crowds that don't move). They are kept on the GPU in spatial clusters of 64; each
+    /// frame `Scene::draw_group` draws the clusters inside the view and the shadow area,
+    /// without the per-instance CPU work and upload of `Scene::draw`. Call it again (and
+    /// destroy the old group) to change the instances.
+    #[cfg(feature = "3d")]
+    pub fn create_instance_group(&mut self, mesh: crate::gfx3d::MeshId, instances: &[crate::gfx3d::Instance]) -> crate::gfx3d::GroupId {
+        let device = self.device.clone();
+        self.scene3d().create_group(&device, mesh, instances)
+    }
+
+    #[cfg(feature = "3d")]
+    pub fn destroy_instance_group(&mut self, id: crate::gfx3d::GroupId) {
+        if let Some(r) = self.r3d.as_mut() {
+            r.destroy_group(id);
+        }
+    }
+
     #[cfg(feature = "3d")]
     pub fn destroy_mesh(&mut self, id: crate::gfx3d::MeshId) {
         if let Some(r) = self.r3d.as_mut() {
@@ -1183,6 +1354,12 @@ impl Renderer {
         if let Some(t) = self.timer.as_mut() {
             t.begin(&self.device, &mut enc);
         }
+        #[cfg(feature = "3d")]
+        self.follow_gpu_budget();
+        if self.offscreen.is_some() {
+            self.render_offscreen(frame, enc);
+            return true;
+        }
         let surface_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             other => {
@@ -1206,6 +1383,41 @@ impl Renderer {
         }
         self.queue.present(surface_tex);
         true
+    }
+
+    fn render_offscreen(&mut self, frame: &Frame, mut enc: wgpu::CommandEncoder) {
+        let (w, h) = (self.config.width, self.config.height);
+        let mut off = self.offscreen.take().expect("offscreen");
+        if !matches!(&off.view, Some((_, vw, vh)) if *vw == w && *vh == h) {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("bench offscreen"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            off.view = Some((tex.create_view(&Default::default()), w, h));
+        }
+        let view = &off.view.as_ref().expect("view").0;
+        self.draw(frame, view, &mut enc, true);
+        let idx = self.queue.submit([enc.finish()]);
+        if let Some(t) = self.timer.as_mut() {
+            t.submitted();
+        }
+        if let Some(prev) = off.prev.replace(idx) {
+            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(prev), timeout: None });
+        }
+        self.offscreen = Some(off);
+    }
+
+    /// GPU times measured since the last call, appended to `out` (`PK_BENCH`).
+    pub(crate) fn drain_gpu_ms(&mut self, out: &mut Vec<f32>) {
+        if let Some(t) = self.timer.as_mut() {
+            out.append(&mut t.fresh);
+        }
     }
 
     /// GPU milliseconds of the main pass for a recent frame (`PK_GPU_TIMING=1` only), for
@@ -1404,6 +1616,31 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "3d")]
+    #[test]
+    fn dynamic_scale_follows_budget() {
+        use std::time::{Duration, Instant};
+        let mut d = super::DynamicScale::new(8.0, 0.5, 0);
+        let t0 = Instant::now();
+        let near = |got: Option<f32>, want: Option<f32>| match (got, want) {
+            (Some(g), Some(w)) => (g - w).abs() < 1e-4,
+            (g, w) => g == w,
+        };
+        // Over budget: down by at most two steps, never below the floor.
+        assert!(near(d.update(16.0, 1.0, t0), Some(0.9)));
+        assert!(near(d.update(16.0, 0.9, t0 + Duration::from_millis(100)), None), "holds for half a second");
+        assert!(near(d.update(40.0, 0.55, t0 + Duration::from_secs(1)), Some(0.5)));
+        assert!(near(d.update(40.0, 0.5, t0 + Duration::from_secs(2)), None), "at the floor");
+        // Well under budget: back up one step at a time; near the budget: stay.
+        // The average needs a few frames to come down from 40 ms.
+        let t3 = t0 + Duration::from_secs(3);
+        let ups: Vec<f32> = (0..40).filter_map(|_| d.update(3.0, 0.5, t3)).collect();
+        assert!(ups.len() == 1 && near(Some(ups[0]), Some(0.55)), "{ups:?}");
+        let mut steady = super::DynamicScale::new(8.0, 0.5, 0);
+        assert!(near(steady.update(7.0, 0.55, t0), None), "within the budget band");
+        assert!(near(d.update(1.0, 1.0, t0 + Duration::from_secs(5)), None), "at full resolution");
+    }
+
     #[test]
     fn shaders_validate() {
         let fragment = "    col = mix(col, m[3].rgb * m[6].a, 0.1);";

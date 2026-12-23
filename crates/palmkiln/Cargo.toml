@@ -40,6 +40,10 @@ name = "scene3d"
 required-features = ["3d"]
 
 [[example]]
+name = "bench3d"
+required-features = ["3d"]
+
+[[example]]
 name = "text_audio"
 required-features = ["text", "flac"]
 

@@ -72,6 +72,9 @@ struct Host {
     next_frame: Option<Instant>,
     /// `PK_CAPTURE` runs draw every frame, as before.
     capturing: bool,
+    /// `PK_BENCH`: draw from the event loop as fast as possible. macOS delivers
+    /// `RedrawRequested` at the display's refresh rate, which would cap the measurement.
+    benching: bool,
 }
 
 /// Explicit automated macOS QA only.
@@ -158,17 +161,21 @@ impl ApplicationHandler for Host {
         }
         // Same point size as a 6.1" iPhone in landscape, or the emulated device's points
         // scaled down to fit a laptop screen.
-        let (lw, lh) = match self.device {
-            Some(d) => {
+        let attrs = Window::default_attributes().with_title(self.title.clone());
+        // `PK_WINDOW=1920x1080`: that many physical pixels (benchmarks against other engines).
+        let fixed = crate::platform::engine_env("WINDOW").and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+        });
+        let attrs = match (self.device, fixed) {
+            (Some(d), _) => {
                 let (pw, ph) = (d.w as f64 / d.ppp as f64, d.h as f64 / d.ppp as f64);
                 let fit = (1280.0 / pw).min(800.0 / ph).min(1.0);
-                (pw * fit, ph * fit)
+                attrs.with_inner_size(winit::dpi::LogicalSize::new(pw * fit, ph * fit))
             }
-            None => (852.0, 393.0),
+            (None, Some((w, h))) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)),
+            (None, None) => attrs.with_inner_size(winit::dpi::LogicalSize::new(852.0, 393.0)),
         };
-        let attrs = Window::default_attributes()
-            .with_title(self.title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(lw, lh));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         let size = window.inner_size();
         self.window_px = (size.width, size.height);
@@ -201,6 +208,12 @@ impl ApplicationHandler for Host {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.benching && self.window.is_some() {
+            self.core.hover = None;
+            self.core.tick();
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
         match self.next_frame {
             Some(t) if t > Instant::now() => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             Some(_) => {
@@ -279,6 +292,7 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Focused(false) => self.core.keyboard.release_all(),
             WindowEvent::CursorLeft { .. } => self.core.mouse.pos = None,
+            WindowEvent::RedrawRequested if self.benching => {}
             WindowEvent::RedrawRequested => {
                 self.core.hover = if self.capture_isolated || self.mouse_down {
                     None
@@ -445,6 +459,7 @@ pub fn run<G: Game>(title: &str, game: G) {
         occluded: false,
         next_frame: None,
         capturing: crate::platform::engine_env("CAPTURE").is_some(),
+        benching: crate::platform::engine_env("BENCH").is_some(),
     };
 
     event_loop.run_app(&mut host).expect("run app");
