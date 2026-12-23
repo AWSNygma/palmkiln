@@ -7,6 +7,7 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 - `crates/palmkiln/`: the engine. All source is in `src/`, one file per module.
 - `crates/palmkiln/examples/minimal.rs`: the README's example. Keep it identical to the README.
 - `crates/palmkiln/examples/scene3d.rs`: the 3D example (feature `3d`). `scene.wgsl` and `finish.wgsl` are the default 3D shaders.
+- `crates/palmkiln/examples/model_viewer.rs`: the PBR example (feature `pbr`). `pbr.wgsl` (meshes, shadows, quads), `pbr_post.wgsl` (bloom, finish) and `pbr_env.wgsl` (environment prefilter) are its shaders; `pbr.rs` is the scene API, `pbr_gpu.rs` the renderer.
 - `examples/hello/`: a complete game plus its iOS project (`ios/`), the template for new games.
 - `scripts/ios_sim.sh`: build, install and launch an example on a simulator.
 - `scripts/check_deadwall.sh`: Deadwall's tests and iOS build against this engine (needs `~/swarmfall`).
@@ -31,12 +32,13 @@ Use `PK_MUTE=1` for every automated run, so nothing opens an audio device.
 A change isn't done until you have seen it work.
 
 - **3D:** `PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=60 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p palmkiln --features 3d --example scene3d`, and `EXAMPLE=scene3d scripts/ios_sim.sh` for iPhone and iPad. The HUD shows how many instances survived culling. A culling change must leave the picture unchanged.
+- **PBR (feature `pbr`):** `PK_MODEL=a.glb PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=30 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p palmkiln --features pbr --example model_viewer` (no `PK_MODEL`: metallic/roughness spheres), and `EXAMPLE=model_viewer FEATURES=pbr scripts/ios_sim.sh` for iPhone and iPad. Simulator apps can't open files under `~/Desktop` (macOS privacy prompt; the app hangs in `open`): copy models to `/tmp` first. Don't commit game assets. `PK_GPU_TIMING=1` with a capture logs the frame's offscreen cost.
 - **Anything visible:** capture a frame and look at the PNG.
   `PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=30 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p hello`
   Frames are on a fixed 1/60 s clock, so the same frame number gives the same picture. Capture before and after a renderer change and compare pixels; a refactor should change none.
 - **iOS host, touches, safe areas, audio session:** run in the simulator and take a screenshot with `xcrun simctl io booted screenshot /tmp/sim.png`. Check an iPhone (landscape, Dynamic Island on the left or right) and an iPad.
 - **Performance:** measure, don't guess. On the Mac, `xcrun xctrace record --template 'Time Profiler' --launch -- target/release/hello` and compare main-thread samples before and after. For the GPU, `PK_GPU_TIMING=1` logs the main pass's GPU time every 2 s (real-time runs, not `PK_CAPTURE_FRAME`). A lightly loaded GPU runs at a low clock, so compare only runs at similar load, and keep the window uncovered: a covered window presents without waiting for the display and frame times stop meaning anything. Simulator numbers are not phone numbers; say which you measured.
-- **Shaders:** `cargo test` validates the WGSL with naga (`gfx::tests::shaders_validate`); add new shaders there.
+- **Shaders:** `cargo test` validates the WGSL with naga (`gfx::tests::shaders_validate`, `gfx3d::tests`, `pbr_gpu::tests::pbr_shaders_validate`); add new shaders there.
 - **Device-only behaviour** (haptics, Game Center, iCloud, thermal state) can't be checked in CI. Say so when you report.
 
 ## Rules
