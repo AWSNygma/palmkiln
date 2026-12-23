@@ -2,8 +2,9 @@
 //!
 //! - Sounds are mono f32 buffers at `BANK_RATE`, generated procedurally at
 //!   startup by the game (no asset files).
-//! - The game thread sends commands over a channel; the audio callback drains
-//!   them, so the callback never blocks on a lock.
+//! - The game thread sends commands over a bounded, preallocated channel; the audio
+//!   callback drains them, so the callback never blocks on a lock, allocates or frees.
+//!   (An unbounded `mpsc` channel frees a block every 31 messages on the receiving side.)
 //! - Voice stealing with a per-sound instance cap keeps 20 rifles firing at
 //!   once from turning into noise (and bounds CPU).
 //! - Procedural music runs inside the callback and follows an `intensity`
@@ -523,8 +524,13 @@ impl Freed {
     }
 }
 
+/// Commands the channel holds before the game thread keeps the rest in `overflow`.
+const CMD_QUEUE: usize = 4096;
+
 pub struct Audio {
-    tx: Option<Sender<Cmd>>,
+    tx: Option<SyncSender<Cmd>>,
+    /// Commands that didn't fit in the channel, sent first by the next `send`, in order.
+    overflow: Mutex<std::collections::VecDeque<Cmd>>,
     /// Clips and sources the callback let go of, dropped here rather than on the audio thread.
     freed: Option<Freed>,
     ids: Mutex<ClipIds>,
@@ -540,10 +546,18 @@ impl Audio {
     /// Start output. Falls back to a silent no-op if there's no device, or when
     /// `PK_MUTE` is set (automated captures and tests).
     pub fn new(bank: Bank) -> Audio {
+        Self::with_music(bank, MusicSource::Synth)
+    }
+
+    /// Start output with `music` on the music bus from the first sample:
+    /// `MusicSource::Silence` for a game with its own score (a `Source` on `Bus::Music`
+    /// or clips), so the built-in score never sounds. A `Clip` source starts silent (no
+    /// clip is loaded yet); call `play_music` once it is added.
+    pub fn with_music(bank: Bank, music: MusicSource) -> Audio {
         let started = if crate::platform::engine_env("MUTE").is_some() {
             Err(format!("{}_MUTE is set", crate::platform::config().env_prefix))
         } else {
-            Self::start(bank)
+            Self::start(bank, music)
         };
         match started {
             Ok(a) => a,
@@ -551,6 +565,7 @@ impl Audio {
                 eprintln!("[audio] disabled: {e}");
                 Audio {
                     tx: None,
+                    overflow: Mutex::new(std::collections::VecDeque::new()),
                     freed: None,
                     ids: Mutex::new(ClipIds::default()),
                     source_ids: Mutex::new(ClipIds::default()),
@@ -565,7 +580,7 @@ impl Audio {
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos"))]
-    fn start(bank: Bank) -> Result<Audio, String> {
+    fn start(bank: Bank, music: MusicSource) -> Result<Audio, String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("no output device")?;
@@ -574,8 +589,9 @@ impl Audio {
         let config = supported.config();
         let sr = config.sample_rate;
         let channels = config.channels as usize;
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(CMD_QUEUE);
         let (mut mixer, freed) = Mixer::new(bank, rx, sr);
+        mixer.start_music(music);
         let meter = mixer.meter.clone();
         let err = |e| eprintln!("[audio] stream error: {e}");
         let stream = match format {
@@ -606,6 +622,7 @@ impl Audio {
         stream.play().map_err(|e| e.to_string())?;
         Ok(Audio {
             tx: Some(tx),
+            overflow: Mutex::new(std::collections::VecDeque::new()),
             freed: Some(freed),
             ids: Mutex::new(ClipIds::default()),
             source_ids: Mutex::new(ClipIds::default()),
@@ -617,13 +634,29 @@ impl Audio {
     }
 
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-    fn start(_bank: Bank) -> Result<Audio, String> {
+    fn start(_bank: Bank, _music: MusicSource) -> Result<Audio, String> {
         Err("unsupported platform".into())
     }
 
+    /// Queue a command without blocking. If the channel is full (the audio thread has
+    /// stalled), keep it here and send it, in order, with the next one.
     fn send(&self, c: Cmd) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(c);
+        use std::sync::mpsc::TrySendError;
+        let Some(tx) = &self.tx else { return };
+        let Ok(mut over) = self.overflow.lock() else { return };
+        over.push_back(c);
+        while let Some(c) = over.pop_front() {
+            match tx.try_send(c) {
+                Ok(()) => {}
+                Err(TrySendError::Full(c)) => {
+                    over.push_front(c);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    over.clear();
+                    break;
+                }
+            }
         }
     }
 
@@ -776,8 +809,13 @@ pub struct OfflineMix {
 
 impl OfflineMix {
     pub fn new(bank: Bank, sample_rate: u32) -> OfflineMix {
+        Self::with_music(bank, sample_rate, MusicSource::Synth)
+    }
+    /// As `Audio::with_music`.
+    pub fn with_music(bank: Bank, sample_rate: u32, music: MusicSource) -> OfflineMix {
         let (tx, rx) = channel();
-        let (m, freed) = Mixer::new(bank, rx, sample_rate);
+        let (mut m, freed) = Mixer::new(bank, rx, sample_rate);
+        m.start_music(music);
         OfflineMix { m, tx, ids: ClipIds::default(), source_ids: ClipIds::default(), freed }
     }
     /// As `Audio::say`.
@@ -902,6 +940,14 @@ impl Mixer {
             held_sources: Vec::with_capacity(MAX_SOURCES),
         };
         (m, Freed { clips: freed_rx, sources: sources_rx })
+    }
+
+    /// What the music bus plays from the first sample (before any command).
+    fn start_music(&mut self, music: MusicSource) {
+        if music != MusicSource::Synth {
+            // The score keeps its state, so `set_music` still applies if it comes back.
+            self.tracks[0] = None;
+        }
     }
 
     /// Give a source back to the game thread without dropping it here.
@@ -1866,6 +1912,75 @@ mod tests {
     }
 
     #[test]
+    fn a_full_command_queue_never_frees_in_the_callback() {
+        // The game thread can send dozens of commands a frame; the bounded channel the
+        // audio thread drains must not free anything as it does (an unbounded `mpsc`
+        // channel freed a block every 31 messages here: 2,000 frees in 1,000 callbacks).
+        let (tx, rx) = sync_channel(CMD_QUEUE);
+        let (mut m, _freed) = Mixer::new(bank(), rx, 48_000);
+        let mut buf = vec![0.0f32; 512 * 2];
+        let mut total = 0;
+        for b in 0..1000 {
+            for k in 0..62 {
+                let c = if k % 2 == 0 { Cmd::Play { id: 0, gain: 0.3, pan: 0.0, pitch: 1.0 } } else { Cmd::Param { id: 0, param: 0, value: b as f32 } };
+                assert!(tx.try_send(c).is_ok(), "queue has room");
+            }
+            let ((), n) = watched(|| m.render(&mut buf, 2));
+            total += n;
+        }
+        assert_eq!(total, 0, "allocations or frees in the callback");
+    }
+
+    #[test]
+    fn audio_keeps_commands_in_order_when_the_queue_is_full() {
+        // A stalled audio thread: everything past the channel's room waits on the game
+        // side and goes through in order once there is room.
+        let (tx, rx) = sync_channel(4);
+        let a = Audio {
+            tx: Some(tx),
+            overflow: Mutex::new(std::collections::VecDeque::new()),
+            freed: None,
+            ids: Mutex::new(ClipIds::default()),
+            source_ids: Mutex::new(ClipIds::default()),
+            meter: Arc::new(Meter::default()),
+            rate: 48_000,
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            stream: None,
+            enabled: true,
+        };
+        for v in 0..10 {
+            a.set_voice_volume(v as f32);
+        }
+        let got: Vec<f32> = rx.try_iter().map(|c| if let Cmd::VoiceVolume(v) = c { v } else { -1.0 }).collect();
+        assert_eq!(got, [0.0, 1.0, 2.0, 3.0]);
+        a.set_voice_volume(10.0);
+        let got: Vec<f32> = rx.try_iter().map(|c| if let Cmd::VoiceVolume(v) = c { v } else { -1.0 }).collect();
+        assert_eq!(got, [4.0, 5.0, 6.0, 7.0]);
+        a.set_voice_volume(11.0);
+        a.set_voice_volume(12.0);
+        let got: Vec<f32> = rx.try_iter().map(|c| if let Cmd::VoiceVolume(v) = c { v } else { -1.0 }).collect();
+        assert_eq!(got, [8.0, 9.0, 10.0, 11.0]);
+    }
+
+    #[test]
+    fn starting_silent_never_plays_the_score() {
+        let mut m = OfflineMix::with_music(bank(), 48_000, MusicSource::Silence);
+        m.set_volumes(1.0, 1.0, 1.0);
+        let mut buf = vec![0.0f32; 2 * 4800];
+        m.render(&mut buf, 2);
+        assert!(buf.iter().all(|&v| v == 0.0), "the first samples are silent");
+        // The score can still be brought in later.
+        m.play_music(MusicSource::Synth, 0.0, 1.0);
+        m.set_music_now(1.0, 1);
+        m.render(&mut buf, 2);
+        assert!(buf.iter().any(|&v| v.abs() > 0.01));
+        // The default still starts with the score.
+        let mut m = OfflineMix::new(bank(), 48_000);
+        m.render(&mut buf, 2);
+        assert!(buf.iter().any(|&v| v != 0.0));
+    }
+
+    #[test]
     fn dialogue_meters_ducks_music_and_ends() {
         // Two mixers playing the score: one says a silent line, so only the duck differs.
         let run = |say: bool| {
@@ -1995,4 +2110,5 @@ mod tests {
         eprintln!("mixer: 10s audio in {:.1} ms ({:.2}% of one core)", secs * 1000.0, secs * 10.0);
     }
 }
+
 

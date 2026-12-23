@@ -221,7 +221,7 @@ impl Source for Drone {
 let drone = audio.add_source(Drone { phase: 0.0, hz: 40.0 }, Bus::Sfx).unwrap();
 ```
 
-A source on `Bus::Music` follows the music volume and ducks under dialogue; a game with its own score plays it as a source and silences the built-in one with `play_music(MusicSource::Silence, ..)`. Up to 32 sources at once; removed ones are dropped on the game thread.
+A source on `Bus::Music` follows the music volume and ducks under dialogue; a game with its own score plays it as a source and starts with `Audio::with_music(bank, MusicSource::Silence)`, so the built-in score never sounds. Up to 32 sources at once; removed ones are dropped on the game thread.
 
 Clips are 16-bit in memory, mono or stereo, at any rate; the mixer resamples linearly per voice (for pitch), and `Clip::resampled` does a windowed-sinc conversion once for music. A minute of 48 kHz stereo is 11 MB. `play_music` crossfades with equal power; `MusicSource::Synth` is the procedural score, which plays at start, so a game that never calls `play_music` sounds as before. The audio callback still never allocates or frees: released clips go back to the game thread.
 

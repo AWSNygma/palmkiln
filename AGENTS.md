@@ -52,7 +52,7 @@ A change isn't done until you have seen it work.
 - **Saves must keep loading.** Don't change `platform::data_dir`, `write_atomic` or the cloud key and file layout in a way that loses a player's data. `Config::data_dir_name` must stay what a shipped game set.
 - **Objective-C class names** (`PKAppDelegate`, `PKSceneDelegate`, ...) are referenced from each game's `Info.plist`. Renaming one breaks every game's launch.
 - **Main thread on iOS.** UIKit calls must run on the main thread. Callbacks that may arrive on another thread (audio interruptions, iCloud notifications) only set a flag that the next frame reads.
-- **No allocation in the audio callback.** The mixer pre-allocates its voices and mixes on the stack; commands it handles there (`Play`, ...) must not allocate either.
+- **No allocation in the audio callback.** The mixer pre-allocates its voices and mixes on the stack; commands it handles there (`Play`, ...) must not allocate or free either. Freeing counts: the command channel is bounded (`sync_channel`) because an unbounded `mpsc` channel frees on the receiving side. Allocation tests must send commands at a game's rate (dozens a callback), not one or two.
 - **Metal only.** Don't add wgpu backends or platform crates without asking; app size and build time matter.
 - **Features stay optional.** 3D, PNG and glTF are behind cargo features; a game without them must build and draw exactly as before (check with Deadwall-style 2D captures).
 - **3D layouts are shared with Dustline.** `Vertex3` (36 bytes), `Instance` (80), `Fx` (52), the scene uniform and the shader bindings match Dustline's shaders (`gfx3d::tests::layouts_match_dustline`). Change them only with a CHANGELOG note.
