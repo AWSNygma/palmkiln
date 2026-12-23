@@ -17,6 +17,9 @@ default = []
 png = ["dep:png"]
 # GLB model loading (`mesh::load_glb`).
 gltf = ["3d", "png", "dep:gltf"]
+# Physically based renderer for glTF models: skinning, morph targets, animation, IBL, bloom,
+# tone mapping, KTX2 (zstd, ASTC) textures (`model`, `anim`, `pbr`, `ktx2`).
+pbr = ["gltf", "gltf/KHR_materials_variants", "gltf/KHR_materials_emissive_strength", "gltf/KHR_materials_unlit", "gltf/extras", "dep:ruzstd", "dep:bevy_mikktspace", "dep:astc-decode"]
 
 [dependencies]
 wgpu.workspace = true
@@ -26,10 +29,17 @@ pollster.workspace = true
 glam = { version = "0.34", default-features = false, features = ["std", "bytemuck"], optional = true }
 png = { version = "0.18.1", optional = true }
 gltf = { version = "1.4.1", default-features = false, features = ["utils", "names"], optional = true }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
+bevy_mikktspace = { version = "1.0.0", optional = true }
+astc-decode = { version = "0.3.1", optional = true }
 
 [[example]]
 name = "scene3d"
 required-features = ["3d"]
+
+[[example]]
+name = "model_viewer"
+required-features = ["pbr"]
 
 [dev-dependencies]
 # Same version wgpu uses; tests validate the WGSL shaders without a GPU.

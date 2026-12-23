@@ -11,6 +11,9 @@
 //! - `terrain`: height-blended splat terrain drawn under the sprite layers.
 //! - `gfx3d`, `mesh` (feature `3d`): 3D scene under the sprite layers (instanced meshes,
 //!   sun shadows, billboard effects), mesh builder, GLB loading (feature `gltf`).
+//! - `model`, `anim`, `pbr`, `ktx2` (feature `pbr`): glTF models with skins, morph targets,
+//!   clips and variants; CPU animation; a physically based renderer (IBL, sun shadows,
+//!   point lights, bloom, tone mapping, render targets); KTX2 textures.
 //! - `font`: 5x7 bitmap font.
 //! - `input`: touch gesture recognizer (tap, double tap, long press, drag, pinch).
 //! - `camera`: 2D camera.
@@ -34,6 +37,14 @@ pub mod gfx3d;
 pub mod mesh;
 pub mod image;
 pub mod input;
+#[cfg(feature = "pbr")]
+pub mod anim;
+#[cfg(feature = "pbr")]
+pub mod ktx2;
+#[cfg(feature = "pbr")]
+pub mod model;
+#[cfg(feature = "pbr")]
+pub mod pbr;
 pub mod platform;
 pub mod synth;
 #[cfg(target_os = "ios")]
