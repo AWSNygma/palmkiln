@@ -26,7 +26,7 @@
 //! needs a decoder thread and a lock-free ring feeding the callback; not worth it at this size.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
 pub const BANK_RATE: u32 = 44_100;
@@ -801,7 +801,12 @@ impl Audio {
 /// soundtrack): queue commands, then pull interleaved samples.
 pub struct OfflineMix {
     m: Mixer,
-    tx: Sender<Cmd>,
+    /// Commands waiting for the next `render`, applied in order at its start. A queue the
+    /// caller fills rather than a channel, so `render` never frees (an `mpsc` channel's
+    /// receiver frees a block every 31 messages), as with the live callback.
+    queue: std::cell::RefCell<std::collections::VecDeque<Cmd>>,
+    /// Keeps the mixer's (always empty) command channel connected.
+    _tx: SyncSender<Cmd>,
     ids: ClipIds,
     source_ids: ClipIds,
     freed: Freed,
@@ -813,65 +818,72 @@ impl OfflineMix {
     }
     /// As `Audio::with_music`.
     pub fn with_music(bank: Bank, sample_rate: u32, music: MusicSource) -> OfflineMix {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(1);
         let (mut m, freed) = Mixer::new(bank, rx, sample_rate);
         m.start_music(music);
-        OfflineMix { m, tx, ids: ClipIds::default(), source_ids: ClipIds::default(), freed }
+        let queue = std::cell::RefCell::new(std::collections::VecDeque::with_capacity(256));
+        OfflineMix { m, queue, _tx: tx, ids: ClipIds::default(), source_ids: ClipIds::default(), freed }
+    }
+    fn send(&self, c: Cmd) {
+        self.queue.borrow_mut().push_back(c);
     }
     /// As `Audio::say`.
     pub fn say(&self, id: ClipId, gain: f32) {
-        let _ = self.tx.send(Cmd::Say { id: id.0, gain });
+        self.send(Cmd::Say { id: id.0, gain });
     }
     /// As `Audio::add_source`.
     pub fn add_source(&mut self, src: impl Source, bus: Bus) -> Option<SourceId> {
         self.freed.collect();
         let id = self.source_ids.alloc_below(MAX_SOURCES as u32)?;
-        let _ = self.tx.send(Cmd::AddSource { id, src: Box::new(src), bus });
+        self.send(Cmd::AddSource { id, src: Box::new(src), bus });
         Some(SourceId(id))
     }
     /// As `Audio::set_param`.
     pub fn set_param(&self, id: SourceId, param: u16, value: f32) {
-        let _ = self.tx.send(Cmd::Param { id: id.0, param, value });
+        self.send(Cmd::Param { id: id.0, param, value });
     }
     /// As `Audio::remove_source`.
     pub fn remove_source(&mut self, id: SourceId) {
         if self.source_ids.release(id.0) {
-            let _ = self.tx.send(Cmd::RemoveSource(id.0));
+            self.send(Cmd::RemoveSource(id.0));
         }
         self.freed.collect();
     }
     /// As `Audio::add_clip`.
     pub fn add_clip(&mut self, clip: impl Into<Arc<Clip>>, max_instances: u8, base_gain: f32) -> Option<ClipId> {
         let id = self.ids.alloc()?;
-        let _ = self.tx.send(Cmd::AddClip { id, clip: clip.into(), max_instances, base_gain });
+        self.send(Cmd::AddClip { id, clip: clip.into(), max_instances, base_gain });
         Some(ClipId(id))
     }
     pub fn play_clip(&self, id: ClipId, gain: f32, pan: f32, pitch: f32) {
-        let _ = self.tx.send(Cmd::PlayClip { id: id.0, gain, pan, pitch });
+        self.send(Cmd::PlayClip { id: id.0, gain, pan, pitch });
     }
     pub fn play_music(&self, src: MusicSource, fade: f32, gain: f32) {
-        let _ = self.tx.send(Cmd::PlayMusic { src, fade, gain });
+        self.send(Cmd::PlayMusic { src, fade, gain });
     }
     pub fn play(&self, id: u16, gain: f32, pan: f32, pitch: f32) {
-        let _ = self.tx.send(Cmd::Play { id, gain, pan, pitch });
+        self.send(Cmd::Play { id, gain, pan, pitch });
     }
     pub fn set_music(&self, intensity: f32, mood: u8) {
-        let _ = self.tx.send(Cmd::Music { intensity, mood });
+        self.send(Cmd::Music { intensity, mood });
     }
     pub fn set_volumes(&self, master: f32, sfx: f32, music: f32) {
-        let _ = self.tx.send(Cmd::Volumes { master, sfx, music });
+        self.send(Cmd::Volumes { master, sfx, music });
     }
     /// Jump to an intensity at once, so drums can come in exactly on a bar.
     pub fn set_music_now(&self, intensity: f32, mood: u8) {
-        let _ = self.tx.send(Cmd::MusicNow { intensity, mood });
+        self.send(Cmd::MusicNow { intensity, mood });
     }
     /// Hold the tempo (beats per minute), or let it follow intensity again (`None`).
     /// Held, beat n starts exactly at n * 60 / bpm seconds.
     pub fn lock_tempo(&self, bpm: Option<f32>) {
-        let _ = self.tx.send(Cmd::Tempo(bpm));
+        self.send(Cmd::Tempo(bpm));
     }
     /// Fill `out` (interleaved, `channels` per frame).
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
+        while let Some(c) = self.queue.get_mut().pop_front() {
+            self.m.command(c);
+        }
         self.m.render(out, channels);
     }
 }
@@ -1619,6 +1631,7 @@ impl Music {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{channel, Sender};
 
     fn bank() -> Bank {
         let mut tone = vec![0.0f32; 4410];
@@ -1960,6 +1973,25 @@ mod tests {
         a.set_voice_volume(12.0);
         let got: Vec<f32> = rx.try_iter().map(|c| if let Cmd::VoiceVolume(v) = c { v } else { -1.0 }).collect();
         assert_eq!(got, [8.0, 9.0, 10.0, 11.0]);
+    }
+
+    #[test]
+    fn offline_render_never_frees_either() {
+        let mut m = OfflineMix::new(bank(), 48_000);
+        let mut buf = vec![0.0f32; 512 * 2];
+        let mut total = 0;
+        for b in 0..300 {
+            for k in 0..62 {
+                if k % 2 == 0 {
+                    m.play(0, 0.3, 0.0, 1.0);
+                } else {
+                    m.set_music(b as f32 / 300.0, 1);
+                }
+            }
+            let ((), n) = watched(|| m.render(&mut buf, 2));
+            total += n;
+        }
+        assert_eq!(total, 0, "allocations or frees in OfflineMix::render");
     }
 
     #[test]
