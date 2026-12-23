@@ -1379,6 +1379,9 @@ impl Renderer {
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
+        if self.timer.is_some() {
+            self.time_offscreen(frame, &view);
+        }
         let mut enc = self.upload(frame);
         self.draw(frame, &view, &mut enc, false);
         let row = (w * 4).div_ceil(256) * 256;
@@ -1412,6 +1415,34 @@ impl Renderer {
         drop(data);
         buf.unmap();
         std::fs::write(path, im.to_png_rgb())
+    }
+
+    /// `PK_GPU_TIMING` with a capture: draw the captured frame offscreen 60 times, each
+    /// submitted alone and waited for, and log the CPU time to record it and the time until
+    /// the GPU finished it. Works with the display asleep or locked, where real frames are
+    /// never presented. (Metal's pass timestamps across several passes aren't ordered, so
+    /// this measures completion instead.)
+    fn time_offscreen(&mut self, frame: &Frame, view: &wgpu::TextureView) {
+        let mut cpu = Vec::with_capacity(60);
+        let mut total = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = std::time::Instant::now();
+            let mut enc = self.upload(frame);
+            self.draw(frame, view, &mut enc, false);
+            let buf = enc.finish();
+            let t1 = std::time::Instant::now();
+            self.queue.submit([buf]);
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            cpu.push((t1 - t0).as_secs_f32() * 1000.0);
+            total.push(t0.elapsed().as_secs_f32() * 1000.0);
+        }
+        let med = |v: &mut Vec<f32>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            (v[v.len() / 2], v[v.len() * 9 / 10])
+        };
+        let (c, cp) = med(&mut cpu);
+        let (t, tp) = med(&mut total);
+        println!("[gpu] capture frame x60 offscreen: record median={c:.3}ms p90={cp:.3}ms, record+GPU median={t:.3}ms p90={tp:.3}ms ({}x{})", self.config.width, self.config.height);
     }
 
     /// A new encoder holding this frame's uploads: sprites, cameras, terrain uniform.

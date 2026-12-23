@@ -240,7 +240,7 @@ impl Game for Viewer {
         let (sx, sy) = packer.alloc(32, 32).expect("atlas");
         img.shade(sx as f32, sy as f32, sx as f32 + 32.0, sy as f32 + 32.0, |x, y| {
             let d = ((x - sx as f32 - 16.0).powi(2) + (y - sy as f32 - 16.0).powi(2)).sqrt() / 16.0;
-            (Col(1.0, 1.0, 1.0, 1.0), (1.0 - d).clamp(0.0, 1.0).powi(2))
+            (Col(1.0, 1.0, 1.0, (1.0 - d).clamp(0.0, 1.0).powi(2)), -1.0)
         });
         let font = Font::bake(&mut img, &mut packer);
         let tex = ctx.gfx.create_texture(256, 256, &img.data, Filter::Linear);
@@ -256,7 +256,7 @@ impl Game for Viewer {
             let mut b = Image::new(w, h);
             b.shade(0.0, 0.0, w as f32, h as f32, |_, y| {
                 let t = y / h as f32;
-                (Col(0.12 + 0.5 * t, 0.10 + 0.22 * t, 0.16 + 0.05 * t, 1.0), 1.0)
+                (Col(0.12 + 0.5 * t, 0.10 + 0.22 * t, 0.16 + 0.05 * t, 1.0), -1.0)
             });
             b.circle(330.0, 110.0, 36.0, Col(1.0, 0.86, 0.6, 1.0));
             for k in 0..9 {

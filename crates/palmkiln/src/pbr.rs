@@ -144,7 +144,8 @@ impl Camera {
     }
 }
 
-/// A directional light. `direction` points toward the light; `color` is linear;
+/// A directional light. `direction` points toward the light (the opposite of the way the
+/// light travels); `color` is linear;
 /// `illuminance` is in lux (Bevy's `DirectionalLight`; 0 turns it off).
 #[derive(Clone, Copy, Debug)]
 pub struct DirLight {
@@ -296,11 +297,13 @@ pub struct DrawOpts<'a> {
     pub hidden_meshes: u64,
     /// Lights ignored, base colour shown (highlights, ghosts).
     pub unlit: bool,
+    /// Added to `TEXCOORD_0` before sampling (scrolling water ripples).
+    pub uv_offset: [f32; 2],
 }
 
 impl Default for DrawOpts<'_> {
     fn default() -> Self {
-        DrawOpts { pose: None, variant: None, tint: [1.0; 4], flash: 0.0, opacity: 1.0, cast_shadow: true, hidden_meshes: 0, unlit: false }
+        DrawOpts { pose: None, variant: None, tint: [1.0; 4], flash: 0.0, opacity: 1.0, cast_shadow: true, hidden_meshes: 0, unlit: false, uv_offset: [0.0; 2] }
     }
 }
 
@@ -313,7 +316,7 @@ use crate::anim::Pose;
 pub(crate) struct Instance {
     pub model: [[f32; 4]; 4],
     pub tint: [f32; 4],
-    /// flash, unlit (0/1), 0, 0
+    /// flash, unlit (0/1), uv0 offset
     pub params: [f32; 4],
     /// joint base (u32::MAX: not skinned), skin data offset, morph data offset, vertex count
     pub idx0: [u32; 4],
@@ -565,7 +568,7 @@ impl PbrScene {
         let blend_all = opts.opacity < 0.999;
         let mut tint = opts.tint;
         tint[3] *= opts.opacity.clamp(0.0, 1.0);
-        let params = [opts.flash.clamp(0.0, 1.0), opts.unlit as u32 as f32, 0.0, 0.0];
+        let params = [opts.flash.clamp(0.0, 1.0), opts.unlit as u32 as f32, opts.uv_offset[0], opts.uv_offset[1]];
         for (ni, node) in info.nodes.iter().enumerate() {
             let Some(mi) = node.mesh else { continue };
             if mi < 64 && opts.hidden_meshes & (1 << mi) != 0 {
