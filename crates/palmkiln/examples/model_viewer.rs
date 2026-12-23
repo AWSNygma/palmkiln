@@ -19,7 +19,7 @@
 //! | `PK_TONEMAP=tony\|neutral\|aces\|none`, `PK_EV=9.7` | Display transform, exposure |
 //! | `PK_SHADOW=4096`, `PK_MSAA=1` | Renderer settings |
 //! | `PK_FIRE=1` | A campfire point light with additive sparks |
-//! | `PK_PORTRAIT=1` | A portrait of the first model rendered into a texture, drawn in the HUD |
+//! | `PK_PORTRAIT=1` | A portrait of the first model rendered into a texture, drawn in the HUD (`PK_PORTRAIT=once`: rendered in the first 8 frames only; the texture keeps it) |
 //! | `PK_BACKDROP=1` | A painted backdrop behind the 3D view |
 //! | `PK_GROUND=0` | No ground |
 //! | `PK_MORPH=3:1.0` | Force morph target 3 of every morphing mesh to weight 1 |
@@ -68,6 +68,7 @@ struct Viewer {
     count: usize,
     cpu: Vec<f32>,
     since: f32,
+    frames: u32,
 }
 
 fn flag(name: &str) -> Option<String> {
@@ -405,7 +406,9 @@ impl Game for Viewer {
         }
 
         // A portrait bust of the first model in a render target.
-        if let (Some(target), Some(sh)) = (art.portrait, art.shown.first()) {
+        self.frames += 1;
+        let portrait_now = flag("PORTRAIT").as_deref() != Some("once") || self.frames <= 8;
+        if let (Some(target), Some(sh), true) = (art.portrait, art.shown.first(), portrait_now) {
             let main = &frame.pbr;
             let (sun, fill, ambient, environment, env_intensity, post) = (main.sun, main.fill, main.ambient, main.environment, main.env_intensity, main.post);
             let p = frame.pbr_offscreen(target);
@@ -471,6 +474,7 @@ fn main() {
         count,
         cpu: Vec::with_capacity(256),
         since: 0.0,
+        frames: 0,
     };
     palmkiln::run("Palmkiln model viewer", viewer);
 }

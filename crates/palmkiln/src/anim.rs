@@ -486,3 +486,22 @@ mod tests {
         assert!(per_frame < 4.0, "{per_frame} ms");
     }
 }
+
+/// `PK_TEST_GLB=a.glb PK_TEST_CLIP=idle PK_TEST_T=0.5 cargo test --release --features pbr print_node_worlds -- --ignored --nocapture`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn print_node_worlds() {
+    let Ok(path) = std::env::var("PK_TEST_GLB") else { return };
+    let d = crate::model::ModelData::from_glb(&std::fs::read(path).unwrap()).unwrap();
+    let info = d.info();
+    let clip = info.clip(&std::env::var("PK_TEST_CLIP").unwrap_or("idle".into())).unwrap();
+    let t: f32 = std::env::var("PK_TEST_T").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+    let mut pose = info.rest_pose();
+    info.sample(clip, t, false, &mut pose, 1.0);
+    let mut w = Vec::new();
+    info.world_matrices(&pose, &mut w);
+    for i in [16, 18, 20, 22, 9, 14] {
+        println!("{i} {} {:?}", info.nodes[i].name, w[i].w_axis.truncate());
+    }
+}

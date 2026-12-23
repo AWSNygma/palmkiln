@@ -290,6 +290,9 @@ pub(crate) struct PbrRenderer {
     batches: Vec<Batch>,
     order: Vec<u32>,
     vis: Vec<(bool, bool)>,
+    view_bytes: Vec<u8>,
+    /// (render target, has alpha) of each prepared view, for the passes.
+    pub(crate) view_keys: Vec<(Option<u32>, bool)>,
     /// Fraction of the drawable the main view renders at (0.4..=1).
     pub scale: f32,
 }
@@ -732,6 +735,8 @@ impl PbrRenderer {
             batches: Vec::new(),
             order: Vec::new(),
             vis: Vec::new(),
+            view_bytes: Vec::new(),
+            view_keys: Vec::new(),
             scale: 1.0,
         }
     }
@@ -1411,6 +1416,7 @@ impl PbrRenderer {
         surface: (u32, u32),
     ) {
         self.prepared.clear();
+        self.view_keys.clear();
         self.draws.clear();
         self.insts.clear();
         self.palette.clear();
@@ -1427,7 +1433,9 @@ impl PbrRenderer {
             self.view_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("pbr views"), size: VIEW_STRIDE * self.view_cap, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             rebind = true;
         }
-        let mut view_bytes = vec![0u8; (VIEW_STRIDE * n) as usize];
+        let mut view_bytes = std::mem::take(&mut self.view_bytes);
+        view_bytes.clear();
+        view_bytes.resize((VIEW_STRIDE * n) as usize, 0);
         for (vi, (target, scene)) in views.iter().enumerate() {
             let alpha = scene.needs_alpha();
             let (key, (w, h)) = match target {
@@ -1566,8 +1574,8 @@ impl PbrRenderer {
                 }
             }
             // Pipelines this view needs.
-            let keys: Vec<PipeKey> = self.draws[draws_start..].iter().map(|d| d.key).collect();
-            for k in keys {
+            for d in draws_start..self.draws.len() {
+                let k = self.draws[d].key;
                 self.pipeline(device, k);
             }
             // Quads: decals then effects, offset into the shared buffer.
@@ -1610,6 +1618,7 @@ impl PbrRenderer {
             write(&t.bloom_buf, bytemuck::cast_slice(&bu));
             write(&t.finish_buf, bytemuck::bytes_of(&fu));
             let c = scene.clear;
+            self.view_keys.push((key, alpha));
             self.prepared.push(Prepared {
                 key,
                 view_offset: (vi as u64 * VIEW_STRIDE) as u32,
@@ -1650,16 +1659,13 @@ impl PbrRenderer {
             }
         };
         write(&self.view_buf, &view_bytes);
+        self.view_bytes = view_bytes;
         write(&self.palette_buf, bytemuck::cast_slice(&self.palette));
         write(&self.weights_buf, bytemuck::cast_slice(&self.weights));
         write(&self.inst_buf, bytemuck::cast_slice(&self.insts));
         write(&self.quad_buf, bytemuck::cast_slice(&self.quads));
     }
 
-    /// The views prepared this frame: (render target or `None` for the main view, has alpha).
-    pub(crate) fn views(&self) -> impl Iterator<Item = (Option<u32>, bool)> + '_ {
-        self.prepared.iter().map(|p| (p.key, p.alpha))
-    }
 
     /// Primitive instances drawn into the main view and its shadow map last frame.
     pub(crate) fn drawn(&self) -> (u32, u32) {

@@ -1321,6 +1321,12 @@ impl Renderer {
                 if matches!(other, wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) {
                     self.surface.configure(&self.device, &self.config);
                 }
+                // Render targets don't need the drawable: draw them anyway, or a scene drawn
+                // into one only while the screen is unavailable would never reach it.
+                #[cfg(feature = "pbr")]
+                if let Some(p) = self.pbr.as_ref() {
+                    self.encode_pbr(frame, &mut enc, &p.view_keys, &mut None, true);
+                }
                 // Submit the uploads anyway so the staging belt gets its chunks back.
                 self.queue.submit([enc.finish()]);
                 if let Some(t) = self.timer.as_mut() {
@@ -1496,15 +1502,16 @@ impl Renderer {
             self.backdrops.1 = n.next_power_of_two();
             self.backdrops.0 = Self::make_instances(&device, self.backdrops.1);
         }
-        let sprites: Vec<Sprite> = views
-            .iter()
-            .map(|(_, s)| match s.backdrop {
-                Some(b) => Sprite { pos: [0.5, 0.5], size: [1.0, 1.0], uv: b.uv.0, color: b.tint.0, rot: 0.0 },
-                None => Sprite { pos: [0.0; 2], size: [0.0; 2], uv: [0; 4], color: [0; 4], rot: 0.0 },
-            })
-            .collect();
-        if let Some(sz) = wgpu::BufferSize::new((sprites.len() * std::mem::size_of::<Sprite>()) as u64) {
-            self.belt.write_buffer(enc, &self.backdrops.0, 0, sz).copy_from_slice(bytemuck::cast_slice(&sprites));
+        let sz = std::mem::size_of::<Sprite>();
+        if let Some(size) = wgpu::BufferSize::new((views.len() * sz) as u64) {
+            let mut out = self.belt.write_buffer(enc, &self.backdrops.0, 0, size);
+            for (i, (_, s)) in views.iter().enumerate() {
+                let sprite = match s.backdrop {
+                    Some(b) => Sprite { pos: [0.5, 0.5], size: [1.0, 1.0], uv: b.uv.0, color: b.tint.0, rot: 0.0 },
+                    None => Sprite { pos: [0.0; 2], size: [0.0; 2], uv: [0; 4], color: [0; 4], rot: 0.0 },
+                };
+                out.slice(i * sz..(i + 1) * sz).copy_from_slice(bytemuck::bytes_of(&sprite));
+            }
         }
         self.pbr_renderer();
         let p = self.pbr.as_mut().expect("pbr renderer");
@@ -1535,9 +1542,9 @@ impl Renderer {
         #[cfg(not(feature = "3d"))]
         let scene3d: Option<()> = None;
         #[cfg(feature = "pbr")]
-        let pbr_views: Vec<(Option<u32>, bool)> = self.pbr.as_ref().map(|p| p.views().collect()).unwrap_or_default();
+        let pbr_views: &[(Option<u32>, bool)] = self.pbr.as_ref().map_or(&[], |p| &p.view_keys);
         #[cfg(not(feature = "pbr"))]
-        let pbr_views: Vec<(Option<u32>, bool)> = Vec::new();
+        let pbr_views: &[(Option<u32>, bool)] = &[];
         let pre_passes = scene3d.is_some() || !pbr_views.is_empty();
         #[cfg(feature = "3d")]
         let mut first = if pre_passes { timer.and_then(|t| t.writes(true, false)) } else { None };
@@ -1546,7 +1553,7 @@ impl Renderer {
             r.encode(enc, &frame.scene, first.take());
         }
         #[cfg(feature = "pbr")]
-        let pbr_main = self.encode_pbr(frame, enc, &pbr_views, &mut first);
+        let pbr_main = self.encode_pbr(frame, enc, pbr_views, &mut first, false);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
@@ -1629,13 +1636,16 @@ impl Renderer {
     /// Encode every PBR view's passes; render targets get their finished image here. Returns
     /// the main view's index, whose finish is drawn in the main pass.
     #[cfg(feature = "pbr")]
-    fn encode_pbr(&self, frame: &Frame, enc: &mut wgpu::CommandEncoder, views: &[(Option<u32>, bool)], first: &mut Option<wgpu::RenderPassTimestampWrites<'_>>) -> Option<usize> {
+    fn encode_pbr(&self, frame: &Frame, enc: &mut wgpu::CommandEncoder, views: &[(Option<u32>, bool)], first: &mut Option<wgpu::RenderPassTimestampWrites<'_>>, offscreen_only: bool) -> Option<usize> {
         let p = self.pbr.as_ref()?;
         let textures = &self.textures;
         let tex = |id: TexId| textures.get(id.0 as usize).and_then(|t| t.as_ref()).map(|t| &t.bind);
         let mut main = None;
         let offscreen = frame.pbr_views.active();
         for (i, &(key, alpha)) in views.iter().enumerate() {
+            if key.is_none() && offscreen_only {
+                continue;
+            }
             p.encode_view(enc, i, &tex, first);
             let Some(target) = key else {
                 main = Some(i);
