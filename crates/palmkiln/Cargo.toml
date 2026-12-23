@@ -31,6 +31,10 @@ gltf = { version = "1.4.1", default-features = false, features = ["utils", "name
 name = "scene3d"
 required-features = ["3d"]
 
+[[example]]
+name = "bench3d"
+required-features = ["3d"]
+
 [dev-dependencies]
 # Same version wgpu uses; tests validate the WGSL shaders without a GPU.
 naga = { version = "30.0.2", features = ["wgsl-in"] }

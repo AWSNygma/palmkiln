@@ -52,7 +52,7 @@ pub use input::{Gesture, V2};
 pub use platform::{configure, Config};
 pub use sprite::{Cam, Frame, Rgba, Sprite, TerrainDraw, TexId, Uv};
 #[cfg(feature = "3d")]
-pub use gfx3d::{Fx, Hdr, Instance, MeshId, Scene, Scene3DConfig};
+pub use gfx3d::{Fx, GroupId, Hdr, Instance, MeshId, Scene, Scene3DConfig};
 /// The math crate the 3D API uses (feature `3d`).
 #[cfg(feature = "3d")]
 pub use glam;
