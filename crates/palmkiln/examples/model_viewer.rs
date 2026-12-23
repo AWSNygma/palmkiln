@@ -22,6 +22,8 @@
 //! | `PK_PORTRAIT=1` | A portrait of the first model rendered into a texture, drawn in the HUD |
 //! | `PK_BACKDROP=1` | A painted backdrop behind the 3D view |
 //! | `PK_GROUND=0` | No ground |
+//! | `PK_MORPH=3:1.0` | Force morph target 3 of every morphing mesh to weight 1 |
+//! | `PK_PBR_SCALE=0.7` | Render the 3D view at this fraction of the screen |
 
 use palmkiln::anim::Pose;
 use palmkiln::font::Font;
@@ -232,6 +234,9 @@ impl Game for Viewer {
         let shadow = flag_f("SHADOW", 2048.0) as u32;
         let msaa = flag_f("MSAA", 4.0) as u32;
         ctx.gfx.configure_pbr(PbrConfig { shadow_size: shadow, msaa, ..Default::default() });
+        if let Some(scale) = flag("PBR_SCALE").and_then(|v| v.parse().ok()) {
+            ctx.gfx.set_pbr_scale(scale);
+        }
 
         let mut img = Image::new(256, 256);
         let mut packer = ShelfPacker::new(256, 256);
@@ -374,6 +379,13 @@ impl Game for Viewer {
             let t = t0 + self.t + i as f32 * 0.37;
             if let Some(&c) = sh.clips.get(sh.clip) {
                 info.sample(c, t, true, &mut sh.pose, 1.0);
+            }
+            if let Some((k, w)) = flag("MORPH").and_then(|v| v.split_once(':').and_then(|(k, w)| Some((k.parse::<usize>().ok()?, w.parse::<f32>().ok()?)))) {
+                for (mi, m) in info.meshes.iter().enumerate() {
+                    if k < m.default_weights.len() {
+                        sh.pose.mesh_weights_mut(&info, mi)[k] = w;
+                    }
+                }
             }
             let m = Mat4::from_translation(spot(i)) * sh.place;
             s.draw_model(&sh.model, m, &DrawOpts { pose: Some(&sh.pose), variant: sh.variant, ..Default::default() });
