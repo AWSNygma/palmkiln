@@ -35,7 +35,7 @@ To try engine changes in a game before pushing them, point Cargo at a local chec
 palmkiln = { path = "../palmkiln/crates/palmkiln" }
 ```
 
-CI here also builds and tests Deadwall against every engine commit, so `main` stays safe to pull. `CHANGELOG.md` says what a game must change when the API moves.
+Before engine changes reach `main` they are checked against Deadwall (`scripts/check_deadwall.sh`), so `main` stays safe to pull. `CHANGELOG.md` says what a game must change when the API moves.
 
 Palmkiln 0.1 is Deadwall's engine, taken out of the game so other games can share it. In the iPhone 18 Pro Max simulator Deadwall holds 60 fps with 15,000 awake infected attacking at once (23,000 to 28,000 sprites a frame).
 

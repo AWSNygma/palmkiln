@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- CI job `deadwall`: builds and tests Deadwall against every engine commit (branch from the `DEADWALL_REF` repository variable).
+- `scripts/check_deadwall.sh`: runs Deadwall's tests and iOS build against the engine checkout, before pushing to `main`.
 - README: how a game depends on Palmkiln through git and tries a local checkout.
 
 ## 0.1.0 (2026-12-22)
