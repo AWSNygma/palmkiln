@@ -54,7 +54,7 @@ PK_CAPTURE=/tmp/hello.png PK_CAPTURE_FRAME=30 PK_MUTE=1 cargo run --release -p h
 cargo test --release                         # tests
 ```
 
-On the Mac: click to tap, drag to pan, scroll to zoom, shift+drag for a long-press drag.
+On the Mac: click to tap, drag to pan, scroll or trackpad-pinch to zoom, shift+drag for a long-press drag, trackpad rotation or Alt+scroll to twist. `PK_DEVICE=2622x1206@3` runs at a phone's resolution (see Engine flags).
 
 To run on a device or ship to the App Store, open the example's Xcode project:
 
@@ -102,21 +102,22 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 
 | Module | What it does |
 |---|---|
-| `core` | `Game` trait (`init`, `frame`, `suspend`, `resume`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, keys |
-| `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture and camera (`Cam::World` or `Cam::Ui`) |
+| `core` | `Game` trait (`init`, `frame`, `suspend`, `resume`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, twist, keys, keyboard and mouse (Mac) |
+| `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture, camera (`Cam::World` or `Cam::Ui`) and optional clip rectangle (`set_clip`) |
 | `gfx` | wgpu renderer (Metal only), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
 | `terrain` | Height-blended splat terrain drawn under the sprite layers |
 | `gfx3d` (feature `3d`) | 3D scene under the terrain and sprites: instanced vertex-coloured meshes, one sun with a shadow map, sky/ground ambient light, haze, billboard effects (smoke, dust, tracers, ground strokes), 4x MSAA HDR, render scale, replaceable shaders |
 | `mesh` (feature `3d`) | `MeshBuilder` (boxes, cylinders, spikes, polygons, transforms), `MeshData`, GLB loading with textures baked into vertex colours (feature `gltf`) |
 | `image` | CPU RGBA image, anti-aliased SDF shapes (circles, ellipses, rounded rects, polygons, lines), shelf atlas packer, mip downsampling, PNG encoder, PNG decoder (feature `png`) |
 | `font` | 5x7 bitmap font baked into your atlas: measure, draw, centre, shadow |
-| `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan) |
+| `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
+| `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text) and `Mouse` for the Mac host |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion |
-| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
+| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV and FLAC (feature `flac`) clips in mono or stereo, looping music tracks with crossfades, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
 | `platform` | `configure`, data directory, atomic writes, haptics, preferred frame rate, render scale, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions |
-| `app` | macOS dev host (winit): mouse as touch, keyboard, 10 fps while the window is covered, timer pacing below 60 fps |
+| `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), 10 fps while the window is covered, timer pacing below 60 fps |
 
 ### A frame
 
@@ -163,6 +164,32 @@ How a 3D frame is drawn:
 
 The 3D code comes from Dustline's engine and keeps its vertex, instance and shader layouts, so Dustline's desert shaders run on it unchanged (see `CHANGELOG.md`).
 
+## Text and audio
+
+```rust
+// init: fonts once (TTF/OTF bytes), music decoded off the main thread in a real game.
+let title = self.text.add_font(&std::fs::read("cinzel.ttf")?)?;
+let body = self.text.add_font(&std::fs::read("noto_sans_display.ttf")?)?;
+let rate = audio.sample_rate();
+let camp = audio.add_clip(Clip::decode(&std::fs::read("music_camp.flac")?)?.resampled(rate), 1, 1.0).unwrap();
+let click = audio.add_clip(Clip::decode(&std::fs::read("ui_click.wav")?)?, 4, 0.8).unwrap();
+audio.play_music(MusicSource::Clip { id: camp, looped: true }, 1.5, 1.0);
+
+// frame: sizes in drawable pixels (points times ppp).
+let h1 = Style::new(title, 34.0 * ctx.ppp).color(Rgba::rgb(240, 200, 120)).outline(1.5 * ctx.ppp, Rgba::BLACK).shadow(0.0, 3.0, Rgba::new(0, 0, 0, 160));
+self.text.draw(ctx.gfx, frame, "Camp", x, y, &h1);
+frame.set_clip(Some([px, py, pw, ph]));             // a scrolling panel
+let b = self.text.draw(ctx.gfx, frame, story, px + pad, py - scroll, &Style::new(body, 16.0 * ctx.ppp).wrap(pw - 2.0 * pad).line_height(1.25));
+frame.set_clip(None);
+audio.play_clip(click, 1.0, 0.0, 1.0);
+```
+
+Glyphs are rasterized on first use at the size they're drawn, into 1024-pixel atlas pages (up to 8 by default, the least recently used is reused after that), and only the new rows are uploaded. `Text::draw` leaves the frame on the layer it was on, so the game's sprites can follow. Kerning is read from the font's `GPOS` table (Google Fonts have no `kern` table, which is all fontdue reads). No shaping: ligatures and complex scripts aren't supported.
+
+Clips are 16-bit in memory, mono or stereo, at any rate; the mixer resamples linearly per voice (for pitch), and `Clip::resampled` does a windowed-sinc conversion once for music. A minute of 48 kHz stereo is 11 MB. `play_music` crossfades with equal power; `MusicSource::Synth` is the procedural score, which plays at start, so a game that never calls `play_music` sounds as before. The audio callback still never allocates or frees: released clips go back to the game thread.
+
+[`crates/palmkiln/examples/text_audio.rs`](crates/palmkiln/examples/text_audio.rs) shows both (`cargo run --release -p palmkiln --features text,flac --example text_audio`; `EXAMPLE=text_audio FEATURES="text flac" scripts/ios_sim.sh`). It reads macOS's own fonts unless `PK_FONT_TITLE`/`PK_FONT_BODY` name others; Palmkiln ships no fonts.
+
 ## Cargo features
 
 | Feature | Adds | Dependencies |
@@ -170,6 +197,8 @@ The 3D code comes from Dustline's engine and keeps its vertex, instance and shad
 | `3d` | `gfx3d`, `mesh`, `Frame::scene`, `palmkiln::glam` | glam |
 | `png` | `Image::from_png` | png |
 | `gltf` | `mesh::load_glb` (implies `3d` and `png`) | gltf |
+| `text` | `text` module (TrueType text) | fontdue, ttf-parser |
+| `flac` | `audio::Clip::from_flac` (WAV needs no feature) | claxon |
 
 ## Engine flags
 
@@ -187,6 +216,8 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_DATA_DIR=dir` | Use this folder for saves instead of Application Support (Mac) |
 | `PK_CLOUD_DIR=dir` | Use this folder as iCloud (Mac), so two hosts with different `PK_DATA_DIR`s sync through it |
 | `PK_FAKE_NOTCH=1` | Simulate an iPhone safe area on the Mac |
+| `PK_DEVICE=WxH@S` | Mac: draw as a device with a W x H pixel drawable at S pixels per point (`2622x1206@3` is an iPhone 17 in landscape); `ctx.screen`, `ppp`, touches and captures follow, the window shows it scaled to fit |
+| `PK_DEVICE_SAFE=l,t,r,b` | Safe-area insets in points for `PK_DEVICE` (`62,0,62,21` for a landscape iPhone) |
 | `PK_ART_LOG=1`, `PK_ATLAS_MANIFEST=file.csv` | Atlas packing diagnostics |
 
 `[capture] frame index=… instances=… batches=…` on stdout reports what the captured frame drew.
@@ -212,8 +243,6 @@ iCloud and Game Center need their capabilities on your App ID and an entitlement
 
 0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. Planned next:
 
-- TrueType text, already working in forks of this engine in other games.
-- A fuller keyboard map for the Mac host (today a fixed set of keys).
 - Publishing the crate on crates.io.
 
 ## License
