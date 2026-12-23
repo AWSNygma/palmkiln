@@ -116,6 +116,9 @@ pub struct Frame {
     pub ui: CamUniform,
     pub sprites: Vec<Sprite>,
     pub batches: Vec<Batch>,
+    /// 3D scene drawn under the terrain and sprites when `scene.enabled` (feature `3d`).
+    #[cfg(feature = "3d")]
+    pub scene: crate::gfx3d::Scene,
 }
 
 impl Default for Frame {
@@ -127,6 +130,8 @@ impl Default for Frame {
             ui: CamUniform::default(),
             sprites: Vec::with_capacity(32 * 1024),
             batches: Vec::with_capacity(64),
+            #[cfg(feature = "3d")]
+            scene: Default::default(),
         }
     }
 }
@@ -136,6 +141,8 @@ impl Frame {
         self.sprites.clear();
         self.batches.clear();
         self.terrain = None;
+        #[cfg(feature = "3d")]
+        self.scene.reset();
     }
 
     /// Start (or continue) a batch drawing with `tex` in camera space `cam`.

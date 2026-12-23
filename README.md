@@ -2,14 +2,14 @@
 
 **An agent-first engine for mobile games, written in Rust.**
 
-Palmkiln is a small engine for iPhone and iPad games: a wgpu (Metal) sprite renderer, a native UIKit host, touch gestures, audio and procedural music, iCloud saves, Game Center and haptics. You develop on the Mac, where the same game runs in a window with the mouse acting as a finger.
+Palmkiln is a small engine for iPhone and iPad games: a wgpu (Metal) sprite renderer, an optional 3D scene renderer (instanced meshes, sun shadows, effects, glTF), a native UIKit host, touch gestures, audio and procedural music, iCloud saves, Game Center and haptics. You develop on the Mac, where the same game runs in a window with the mouse acting as a finger.
 
 It is built to be worked on by coding agents as well as people:
 
 - **An agent can check its own work.** `PK_CAPTURE` renders a chosen frame offscreen to a PNG and exits, on a fixed 60 Hz clock so the same frame number always shows the same picture. Agents look at the image instead of guessing.
 - **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen).
 - **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
-- **One small codebase to read.** About 5,500 lines, one render pipeline, one instance buffer, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
+- **One small codebase to read.** About 7,800 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
 
 Games draw their art in code at launch (the SDF painter and atlas packer are part of the engine), so a game can ship with no asset files at all.
 
@@ -106,7 +106,9 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture and camera (`Cam::World` or `Cam::Ui`) |
 | `gfx` | wgpu renderer (Metal only), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
 | `terrain` | Height-blended splat terrain drawn under the sprite layers |
-| `image` | CPU RGBA image, anti-aliased SDF shapes (circles, ellipses, rounded rects, polygons, lines), shelf atlas packer, mip downsampling, PNG encoder |
+| `gfx3d` (feature `3d`) | 3D scene under the terrain and sprites: instanced vertex-coloured meshes, one sun with a shadow map, sky/ground ambient light, haze, billboard effects (smoke, dust, tracers, ground strokes), 4x MSAA HDR, render scale, replaceable shaders |
+| `mesh` (feature `3d`) | `MeshBuilder` (boxes, cylinders, spikes, polygons, transforms), `MeshData`, GLB loading with textures baked into vertex colours (feature `gltf`) |
+| `image` | CPU RGBA image, anti-aliased SDF shapes (circles, ellipses, rounded rects, polygons, lines), shelf atlas packer, mip downsampling, PNG encoder, PNG decoder (feature `png`) |
 | `font` | 5x7 bitmap font baked into your atlas: measure, draw, centre, shadow |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan) |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion |
@@ -128,6 +130,46 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 On phones the GPU's cost is mostly pixels: the terrain and blended sprites are shaded at the screen's full density (3x on most iPhones). `platform::set_render_scale(0.67)` draws a 3x iPhone at 2x, 56% fewer pixels, and Core Animation scales the image up to the screen at no cost. `ctx.screen`, `ctx.ppp`, touch positions and the safe area all follow, so a layout written in `ppp` units doesn't change. It's a good response to `platform::power_constrained()`. iOS only; the Mac host always draws at 1.
 
 Keep simulation and drawing apart in your game: a fixed-step simulation with interpolated drawing keeps it deterministic and testable without a GPU. Deadwall steps at 30 Hz and draws at 60.
+
+## 3D
+
+Turn on the `3d` feature (`gltf` adds GLB loading and PNG decoding). A 2D game that leaves it off builds and draws exactly as before; with it on, nothing 3D is allocated until a game uploads a mesh or enables a scene.
+
+```rust
+// init: build or load meshes once.
+let mut b = palmkiln::mesh::MeshBuilder::new();
+b.cube(Vec3::new(0.0, 0.5, 0.0), Vec3::splat(0.5), palmkiln::mesh::rgb(0xb07a48));
+self.crate_mesh = ctx.gfx.upload_mesh(&b.finish());
+
+// frame: fill the scene, then draw the HUD as usual on top.
+let s = &mut frame.scene;
+s.enabled = true;
+s.look(eye, target, 0.85, ctx.screen.x / ctx.screen.y);
+s.sun_dir = Vec3::new(-0.45, 0.8, 0.35).normalize();
+s.shadow_center = target;
+s.draw(self.crate_mesh, Mat4::from_translation(p), palmkiln::gfx3d::PLAIN);
+s.plume(p + Vec3::Y * 2.0, 0.8, 1.0, [0.5, 0.5, 0.5, 0.6]);
+```
+
+[`crates/palmkiln/examples/scene3d.rs`](crates/palmkiln/examples/scene3d.rs) is a complete scene (`cargo run --release -p palmkiln --features 3d --example scene3d`; `EXAMPLE=scene3d scripts/ios_sim.sh` in the simulator).
+
+How a 3D frame is drawn:
+
+1. Instances are tested against the camera's view and the sun's shadow area (bounding spheres from `upload_mesh`), sorted by mesh, and uploaded with the sprites through one staging belt.
+2. A shadow pass (skipped when `shadow_strength` is 0) and the scene pass draw one instanced call per mesh. The scene pass renders into 4x MSAA colour and depth that live only in tile memory, resolved into a 32-bit HDR image (`Rg11b10Ufloat`).
+3. The main pass starts by tone-mapping that image to the screen, then draws the terrain and sprite layers, so the HUD costs no extra pass.
+
+`Renderer::configure_3d(Scene3DConfig { .. })` sets the shadow map size (default 2048), MSAA (1 or 4), HDR precision and the shaders. A game can replace `scene.wgsl` and `finish.wgsl` with its own, keeping the bindings; two texture arrays (`set_scene_layers`, `load_scene_layer`) feed them. `set_scene_scale(0.4..1)` renders the scene below the screen's resolution while the HUD stays sharp.
+
+The 3D code comes from Dustline's engine and keeps its vertex, instance and shader layouts, so Dustline's desert shaders run on it unchanged (see `CHANGELOG.md`).
+
+## Cargo features
+
+| Feature | Adds | Dependencies |
+|---|---|---|
+| `3d` | `gfx3d`, `mesh`, `Frame::scene`, `palmkiln::glam` | glam |
+| `png` | `Image::from_png` | png |
+| `gltf` | `mesh::load_glb` (implies `3d` and `png`) | gltf |
 
 ## Engine flags
 
@@ -170,7 +212,7 @@ iCloud and Game Center need their capabilities on your App ID and an entitlement
 
 0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. Planned next:
 
-- A 3D renderer (meshes, glTF, lighting) and TrueType text, already working in forks of this engine in other games.
+- TrueType text, already working in forks of this engine in other games.
 - A fuller keyboard map for the Mac host (today a fixed set of keys).
 - Publishing the crate on crates.io.
 

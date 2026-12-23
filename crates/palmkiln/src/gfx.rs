@@ -87,8 +87,16 @@ pub struct Renderer {
         Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     terrain_extension_source: Option<&'static str>,
     terrains: Vec<Option<Terrain>>,
-    /// `PK_GPU_TIMING=1`: GPU time of the main pass, from timestamp queries.
+    /// `PK_GPU_TIMING=1`: GPU time of the frame's passes, from timestamp queries.
     timer: Option<GpuTimer>,
+    /// The 3D renderer, made the first time a game uses 3D.
+    #[cfg(feature = "3d")]
+    r3d: Option<crate::gfx3d::Renderer3D>,
+    #[cfg(feature = "3d")]
+    cfg3d: crate::gfx3d::Scene3DConfig,
+    /// The GPU can render, blend and resolve `Rg11b10Ufloat` with 4x MSAA.
+    #[cfg(feature = "3d")]
+    hdr_compact: bool,
 }
 
 /// Measures the GPU time of the main pass with two timestamps per frame. Each frame writes
@@ -197,9 +205,14 @@ impl GpuTimer {
         }
     }
 
-    fn writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    /// Timestamp writes for a pass that starts (`begin`) and/or ends (`end`) the timed span.
+    fn writes(&self, begin: bool, end: bool) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
         let i = self.current?;
-        Some(wgpu::RenderPassTimestampWrites { query_set: &self.slots[i].set, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) })
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.slots[i].set,
+            beginning_of_pass_write_index: begin.then_some(0),
+            end_of_pass_write_index: end.then_some(1),
+        })
     }
 
     /// After submit: map what this frame copied, and mark this frame's slot written.
@@ -249,9 +262,23 @@ impl Renderer {
         let adapter_name = adapter.get_info().name;
         let timing = crate::platform::engine_env("GPU_TIMING").is_some();
         let timing = timing && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        #[cfg_attr(not(feature = "3d"), allow(unused_mut))]
+        let mut features = if timing { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
+        #[cfg(feature = "3d")]
+        let hdr_compact = {
+            use wgpu::TextureFormatFeatureFlags as F;
+            let f = adapter.get_texture_format_features(wgpu::TextureFormat::Rg11b10Ufloat);
+            let ok = adapter.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+                && f.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                && f.flags.contains(F::FILTERABLE | F::BLENDABLE | F::MULTISAMPLE_X4 | F::MULTISAMPLE_RESOLVE);
+            if ok {
+                features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+            }
+            ok
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("palmkiln"),
-            required_features: if timing { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
+            required_features: features,
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         }))
@@ -396,6 +423,12 @@ impl Renderer {
         }
         Renderer {
             timer,
+            #[cfg(feature = "3d")]
+            r3d: None,
+            #[cfg(feature = "3d")]
+            cfg3d: Default::default(),
+            #[cfg(feature = "3d")]
+            hdr_compact,
             belt,
             device,
             queue,
@@ -1037,6 +1070,94 @@ impl Renderer {
         (pipe, layout)
     }
 
+    /// The 3D renderer, made on first use with the current `Scene3DConfig`.
+    #[cfg(feature = "3d")]
+    fn scene3d(&mut self) -> &mut crate::gfx3d::Renderer3D {
+        let (device, hdr, format, cfg) = (&self.device, self.hdr_compact, self.format, self.cfg3d);
+        self.r3d.get_or_insert_with(|| crate::gfx3d::Renderer3D::new(device, hdr, format, cfg))
+    }
+
+    /// Set the 3D renderer's shaders, shadow map size, MSAA and HDR format (feature `3d`).
+    /// Call it before uploading meshes: changing it later rebuilds the 3D renderer, and
+    /// meshes and scene layers uploaded before are lost.
+    #[cfg(feature = "3d")]
+    pub fn configure_3d(&mut self, cfg: crate::gfx3d::Scene3DConfig) {
+        self.cfg3d = cfg;
+        if self.r3d.take().is_some() {
+            eprintln!("[3d] configure_3d after 3D was in use: meshes and layers were dropped");
+        }
+    }
+
+    /// The colour format the 3D scene renders into (`Rg11b10Ufloat` or `Rgba16Float`).
+    #[cfg(feature = "3d")]
+    pub fn scene_hdr_format(&mut self) -> wgpu::TextureFormat {
+        self.scene3d().hdr_format()
+    }
+
+    /// The 3D settings in use.
+    #[cfg(feature = "3d")]
+    pub fn scene_config(&self) -> crate::gfx3d::Scene3DConfig {
+        self.r3d.as_ref().map_or(self.cfg3d, |r| r.config())
+    }
+
+    /// Upload a mesh for drawing with `Scene::draw`. Meshes up to 65,536 vertices use
+    /// 16-bit indices.
+    #[cfg(feature = "3d")]
+    pub fn upload_mesh(&mut self, mesh: &crate::mesh::MeshData) -> crate::gfx3d::MeshId {
+        let device = self.device.clone();
+        self.scene3d().upload(&device, mesh)
+    }
+
+    /// Leave a mesh out of the shadow map (flat ground that only receives shadows).
+    #[cfg(feature = "3d")]
+    pub fn set_casts_shadow(&mut self, id: crate::gfx3d::MeshId, on: bool) {
+        self.scene3d().set_casts_shadow(id, on);
+    }
+
+    /// Model-space bounding sphere used to skip instances outside the view and the shadow
+    /// area. `upload_mesh` computes one from the vertices; set a bigger one if a custom
+    /// vertex shader moves vertices outward, or `None` to never skip the mesh.
+    #[cfg(feature = "3d")]
+    pub fn set_mesh_bounds(&mut self, id: crate::gfx3d::MeshId, bounds: Option<(glam::Vec3, f32)>) {
+        self.scene3d().set_bounds(id, bounds);
+    }
+
+    #[cfg(feature = "3d")]
+    pub fn destroy_mesh(&mut self, id: crate::gfx3d::MeshId) {
+        if let Some(r) = self.r3d.as_mut() {
+            r.destroy(id);
+        }
+    }
+
+    /// Render the 3D scene at this fraction (0.4 to 1) of the drawable's resolution; the
+    /// terrain and sprites stay at full resolution.
+    #[cfg(feature = "3d")]
+    pub fn set_scene_scale(&mut self, scale: f32) {
+        self.scene3d().scale = scale;
+    }
+
+    /// Make texture-array slot 0 or 1 (`layers_a`, `layers_b` in the scene shader) hold
+    /// `count` square layers of `size` pixels, with mips. Until then each is 1x1 white.
+    #[cfg(feature = "3d")]
+    pub fn set_scene_layers(&mut self, slot: usize, size: u32, count: u32) {
+        let device = self.device.clone();
+        self.scene3d().set_layers(&device, slot, size, count);
+    }
+
+    /// Upload one layer (`size` x `size` RGBA8) of a slot set by `set_scene_layers`.
+    #[cfg(feature = "3d")]
+    pub fn load_scene_layer(&mut self, slot: usize, index: u32, image: &crate::image::Image) {
+        let queue = self.queue.clone();
+        self.scene3d().load_layer(&queue, slot, index, image);
+    }
+
+    /// Mesh instances the last 3D frame drew into the view and into the shadow map, after
+    /// culling.
+    #[cfg(feature = "3d")]
+    pub fn scene_drawn(&self) -> (u32, u32) {
+        self.r3d.as_ref().map_or((0, 0), |r| r.drawn())
+    }
+
     /// Draw the frame. Returns false if the surface wasn't available (skip frame).
     pub fn render(&mut self, frame: &Frame) -> bool {
         // Record the uploads first and take the drawable as late as possible: iOS has only a
@@ -1152,6 +1273,13 @@ impl Renderer {
                 upload(&mut self.belt, &mut enc, &t.uniform, bytemuck::cast_slice(&u));
             }
         }
+        #[cfg(feature = "3d")]
+        if frame.scene.enabled {
+            let (w, h) = (self.config.width, self.config.height);
+            let (device, hdr, format, cfg) = (&self.device, self.hdr_compact, self.format, self.cfg3d);
+            let r = self.r3d.get_or_insert_with(|| crate::gfx3d::Renderer3D::new(device, hdr, format, cfg));
+            r.prepare(device, &mut self.belt, &mut enc, &frame.scene, w, h);
+        }
         self.belt.finish_and_recall_on_submit(&enc);
         enc
     }
@@ -1160,6 +1288,16 @@ impl Renderer {
     fn draw(&self, frame: &Frame, view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder, timed: bool) {
         let n = (frame.sprites.len() as u64).min(self.capacity);
         let timer = if timed { self.timer.as_ref() } else { None };
+        // The 3D scene renders into its own targets first; its finished image is then the
+        // first draw of the main pass.
+        #[cfg(feature = "3d")]
+        let scene3d = self.r3d.as_ref().filter(|_| frame.scene.enabled);
+        #[cfg(not(feature = "3d"))]
+        let scene3d: Option<()> = None;
+        #[cfg(feature = "3d")]
+        if let Some(r) = scene3d {
+            r.encode(enc, &frame.scene, timer.and_then(|t| t.writes(true, false)));
+        }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
@@ -1178,10 +1316,14 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: timer.and_then(|t| t.writes()),
+                timestamp_writes: timer.and_then(|t| t.writes(scene3d.is_none(), true)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            #[cfg(feature = "3d")]
+            if let Some(r) = scene3d {
+                r.draw_finish(&mut pass);
+            }
             if let Some(td) = frame.terrain {
                 if let Some(Some(t)) = self.terrains.get(td.id as usize) {
                     let pipeline = if t.extension.is_some() {

@@ -6,6 +6,7 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 
 - `crates/palmkiln/`: the engine. All source is in `src/`, one file per module.
 - `crates/palmkiln/examples/minimal.rs`: the README's example. Keep it identical to the README.
+- `crates/palmkiln/examples/scene3d.rs`: the 3D example (feature `3d`). `scene.wgsl` and `finish.wgsl` are the default 3D shaders.
 - `examples/hello/`: a complete game plus its iOS project (`ios/`), the template for new games.
 - `scripts/ios_sim.sh`: build, install and launch an example on a simulator.
 - `scripts/check_deadwall.sh`: Deadwall's tests and iOS build against this engine (needs `~/swarmfall`).
@@ -14,6 +15,8 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 
 ```sh
 cargo test --release                                   # all tests
+cargo test --release --all-features                    # with 3D, PNG and glTF
+cargo clippy --release --all-targets --all-features -- -D warnings
 cargo clippy --release --all-targets -- -D warnings    # must be clean (CI fails on warnings)
 IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release -p palmkiln -p hello --target aarch64-apple-ios -- -D warnings   # the iOS host too
 cargo run --release -p hello                           # run on the Mac
@@ -27,6 +30,7 @@ Use `PK_MUTE=1` for every automated run, so nothing opens an audio device.
 
 A change isn't done until you have seen it work.
 
+- **3D:** `PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=60 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p palmkiln --features 3d --example scene3d`, and `EXAMPLE=scene3d scripts/ios_sim.sh` for iPhone and iPad. The HUD shows how many instances survived culling. A culling change must leave the picture unchanged.
 - **Anything visible:** capture a frame and look at the PNG.
   `PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=30 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p hello`
   Frames are on a fixed 1/60 s clock, so the same frame number gives the same picture. Capture before and after a renderer change and compare pixels; a refactor should change none.
@@ -44,6 +48,8 @@ A change isn't done until you have seen it work.
 - **Main thread on iOS.** UIKit calls must run on the main thread. Callbacks that may arrive on another thread (audio interruptions, iCloud notifications) only set a flag that the next frame reads.
 - **No allocation in the audio callback.** The mixer pre-allocates its voices and mixes on the stack; commands it handles there (`Play`, ...) must not allocate either.
 - **Metal only.** Don't add wgpu backends or platform crates without asking; app size and build time matter.
+- **Features stay optional.** 3D, PNG and glTF are behind cargo features; a game without them must build and draw exactly as before (check with Deadwall-style 2D captures).
+- **3D layouts are shared with Dustline.** `Vertex3` (36 bytes), `Instance` (80), `Fx` (52), the scene uniform and the shader bindings match Dustline's shaders (`gfx3d::tests::layouts_match_dustline`). Change them only with a CHANGELOG note.
 - **Keep it small.** No editor, no ECS, no scripting layer. Games own their simulation; the engine draws, plays sound and talks to the OS.
 - **Style:** follow the file you're in. Don't run `cargo fmt` over the whole tree; some files keep long lines on purpose.
 - **Secrets:** never commit a Team ID (`DEVELOPMENT_TEAM`), passwords, tokens or signing material. `project.yml` ships with `DEVELOPMENT_TEAM: ""`.

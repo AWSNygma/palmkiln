@@ -9,6 +9,8 @@
 //! - `gfx`: the wgpu renderer, textures, offscreen capture to PNG.
 //! - `image`: CPU raster, SDF shape painter and atlas packer for procedural art.
 //! - `terrain`: height-blended splat terrain drawn under the sprite layers.
+//! - `gfx3d`, `mesh` (feature `3d`): 3D scene under the sprite layers (instanced meshes,
+//!   sun shadows, billboard effects), mesh builder, GLB loading (feature `gltf`).
 //! - `font`: 5x7 bitmap font.
 //! - `input`: touch gesture recognizer (tap, double tap, long press, drag, pinch).
 //! - `camera`: 2D camera.
@@ -26,6 +28,10 @@ pub mod cloud;
 pub mod core;
 pub mod font;
 pub mod gfx;
+#[cfg(feature = "3d")]
+pub mod gfx3d;
+#[cfg(feature = "3d")]
+pub mod mesh;
 pub mod image;
 pub mod input;
 pub mod platform;
@@ -45,3 +51,8 @@ pub use gfx::{Filter, Renderer};
 pub use input::{Gesture, V2};
 pub use platform::{configure, Config};
 pub use sprite::{Cam, Frame, Rgba, Sprite, TerrainDraw, TexId, Uv};
+#[cfg(feature = "3d")]
+pub use gfx3d::{Fx, Hdr, Instance, MeshId, Scene, Scene3DConfig};
+/// The math crate the 3D API uses (feature `3d`).
+#[cfg(feature = "3d")]
+pub use glam;

@@ -13,6 +13,33 @@ Nothing a game has to change. Captures of Deadwall's `laststand`, `battle` and `
 - The capture flags are read once at start instead of every frame. The `[audio] disabled` message names the game's flag prefix.
 - Tests validate the WGSL shaders with naga (dev-dependency only). CI also runs clippy for the iOS host.
 
+### 3D, from Dustline
+
+- New optional features: `3d` (modules `gfx3d` and `mesh`, `Frame::scene`, `palmkiln::glam`), `png` (`Image::from_png`) and `gltf` (`mesh::load_glb`). Without them nothing changes.
+- The renderer is Dustline's (`dl_engine::gfx3d`, `mesh`), with the same `Vertex3`, `Instance`, `Fx`, uniform and bindings, and these changes:
+  - Instances outside the view or the shadow area are skipped (bounding spheres from `upload_mesh`, `Renderer::set_mesh_bounds` to override). Pixel-identical captures with and without culling.
+  - Per-frame uploads go through the staging belt instead of `queue.write_buffer`.
+  - The shadow map defaults to 2048 (16 MB) instead of 4096 (64 MB), and its pass is skipped when `shadow_strength` is 0.
+  - HDR defaults to `Rg11b10Ufloat` (half of `Rgba16Float`'s memory traffic); depth stays in tile memory unless the finish shader reads it.
+  - The two texture arrays are 1x1 until a game sets them (Dustline allocates about 150 MB for them at start). Nothing 3D exists until first use.
+  - The finish (tone-map) draw is the first draw of the main pass, not a pass of its own.
+  - Meshes up to 65,536 vertices use 16-bit indices.
+  - `Scene::look_range` sets near and far; `Scene::time` replaces `weather_time`; `gfx3d::PLAIN` is the no-flash tint.
+- Default shaders (`scene.wgsl`, `finish.wgsl`): vertex colour times an optional texture-array layer, sun with 4-tap PCF shadows, sky/ground ambient, a small highlight, haze, `mesh::UNLIT` glow, capsule, ground-stroke and procedural-noise smoke effects, ACES-fit tone map.
+- `scripts/ios_sim.sh` runs examples of the palmkiln crate (`EXAMPLE=scene3d`, built with `FEATURES`, default `3d gltf`).
+
+### Moving Dustline onto Palmkiln's 3D
+
+1. Depend on `palmkiln` with `features = ["gltf"]`; `dl_engine::gfx3d` and `dl_engine::mesh` become `palmkiln::gfx3d` and `palmkiln::mesh`.
+2. Keep Dustline's look with its shaders and settings:
+   `gfx.configure_3d(Scene3DConfig { scene_shader: Some(include_str!("scene.wgsl")), finish_shader: Some(include_str!("finish.wgsl")), finish_reads_depth: true, shadow_size: 4096, msaa: 4, hdr: Hdr::Half })`, before uploading meshes. Then try `Hdr::Compact` and 2048 and compare captures.
+3. `load_detail(sheet)` becomes `set_scene_layers(0, 512, 11)` plus `load_scene_layer(0, i, &layer)` per layer; `load_field(i, img)` becomes `set_scene_layers(1, 1024, 24)` plus `load_scene_layer(1, i, img)`.
+4. `mesh::Surface` is a plain `u32` here: keep Dustline's enum in the game and write `Surface::Sand as u32`.
+5. `Scene::weather_time` is `Scene::time`. `Scene::tread` and `capture_details`/`InspectionLens` stay in Dustline: push `Fx { cloud: -3.0, .. }` for treads.
+6. The tyre compression in Dustline's vertex shader moves vertices inward only, so the computed bounds hold; any shader that pushes vertices outward needs `set_mesh_bounds`.
+
+Checked: Dustline's own `scene.wgsl` and `finish.wgsl` build and draw through `Scene3DConfig` (Mac capture of the `scene3d` example).
+
 ## Unreleased
 
 - `scripts/check_deadwall.sh`: runs Deadwall's tests and iOS build against the engine checkout, before pushing to `main`.

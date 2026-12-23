@@ -671,6 +671,46 @@ pub fn downsample(src: &[u8], w: u32, h: u32) -> Vec<u8> {
 }
 
 impl Image {
+    /// Decode a PNG into a premultiplied RGBA8 image (feature `png`). Any bit depth and
+    /// colour type; palette images are expanded.
+    #[cfg(feature = "png")]
+    pub fn from_png(bytes: &[u8]) -> Result<Image, String> {
+        let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+        dec.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = dec.read_info().map_err(|e| e.to_string())?;
+        let mut buf = vec![0; reader.output_buffer_size().ok_or("png too large")?];
+        let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+        let (w, h) = (info.width, info.height);
+        let mut data = vec![0u8; (w * h) as usize * 4];
+        let src = &buf[..info.buffer_size()];
+        let pm = |c: u8, a: u8| ((c as u16 * a as u16 + 127) / 255) as u8;
+        match info.color_type {
+            png::ColorType::Rgba => {
+                for (d, s) in data.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    d.copy_from_slice(&[pm(s[0], s[3]), pm(s[1], s[3]), pm(s[2], s[3]), s[3]]);
+                }
+            }
+            png::ColorType::Rgb => {
+                for (d, s) in data.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+                    d.copy_from_slice(&[s[0], s[1], s[2], 255]);
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                for (d, s) in data.chunks_exact_mut(4).zip(src.chunks_exact(2)) {
+                    let g = pm(s[0], s[1]);
+                    d.copy_from_slice(&[g, g, g, s[1]]);
+                }
+            }
+            png::ColorType::Grayscale => {
+                for (d, s) in data.chunks_exact_mut(4).zip(src.iter()) {
+                    d.copy_from_slice(&[*s, *s, *s, 255]);
+                }
+            }
+            png::ColorType::Indexed => return Err("indexed png was not expanded".into()),
+        }
+        Ok(Image { w, h, data })
+    }
+
     /// Encode as PNG (RGBA8, un-premultiplied). Uses stored deflate blocks so
     /// there are no dependencies; fine for build-time assets like the app icon.
     pub fn to_png(&self) -> Vec<u8> {
@@ -738,6 +778,24 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
         }
     }
     out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+#[cfg(all(test, feature = "png"))]
+mod png_tests {
+    #[test]
+    fn png_round_trip() {
+        let mut img = super::Image::new(3, 2);
+        img.set(0, 0, super::Col(1.0, 0.0, 0.0, 1.0));
+        img.set(1, 0, super::Col(0.0, 1.0, 0.0, 0.5));
+        let back = super::Image::from_png(&img.to_png()).unwrap();
+        assert_eq!((back.w, back.h), (3, 2));
+        assert_eq!(&back.data[0..4], &[255, 0, 0, 255]);
+        // Half-transparent green stays premultiplied (within rounding).
+        assert!((back.data[5] as i32 - 128).abs() <= 1 && (back.data[7] as i32 - 128).abs() <= 1);
+        assert_eq!(back.data[11], 0);
+        let rgb = super::Image::from_png(&img.to_png_rgb()).unwrap();
+        assert_eq!(&rgb.data[0..4], &[255, 0, 0, 255]);
+    }
 }
 
 #[cfg(test)]

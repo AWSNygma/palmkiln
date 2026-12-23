@@ -11,12 +11,25 @@ categories = ["game-engines", "rendering"]
 
 [features]
 default = []
+# 3D scene: instanced meshes, sun shadows, billboard effects (`gfx3d`, `mesh`). Adds glam.
+3d = ["dep:glam"]
+# PNG decoding (`Image::from_png`).
+png = ["dep:png"]
+# GLB model loading (`mesh::load_glb`).
+gltf = ["3d", "png", "dep:gltf"]
 
 [dependencies]
 wgpu.workspace = true
 cpal = "0.18.2"
 bytemuck.workspace = true
 pollster.workspace = true
+glam = { version = "0.34", default-features = false, features = ["std", "bytemuck"], optional = true }
+png = { version = "0.18.1", optional = true }
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names"], optional = true }
+
+[[example]]
+name = "scene3d"
+required-features = ["3d"]
 
 [dev-dependencies]
 # Same version wgpu uses; tests validate the WGSL shaders without a GPU.

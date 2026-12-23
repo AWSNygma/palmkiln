@@ -1,0 +1,1071 @@
+//! 3D scene (feature `3d`): instanced vertex-coloured meshes lit by one sun with a shadow
+//! map, plus camera-facing billboard effects (dust, smoke, fire, tracers, beams).
+//!
+//! Each frame the game fills [`Frame::scene`](crate::sprite::Frame): a camera, the light,
+//! mesh instances and effects, and sets `enabled`. The renderer culls instances against
+//! the view and the sun's shadow area, sorts them by mesh and issues one instanced draw per
+//! mesh, first into the shadow map and then into a multisampled HDR target. The HDR image
+//! is tone-mapped as the first draw of the main pass, so the terrain and sprite layers
+//! (the HUD) draw on top in the same pass.
+//!
+//! Taken from Dustline's engine (`dl_engine::gfx3d`) with the same vertex, instance,
+//! effect and uniform layouts and the same shader bindings, so its shaders drop in through
+//! [`Scene3DConfig`]. Changes: uploads go through the renderer's staging belt, instances
+//! outside the view or the shadow area are skipped, the shadow map size, MSAA and HDR
+//! format are settings (2048, 4x, 32-bit HDR by default), nothing is allocated until a
+//! game uses 3D, the finish pass is merged into the main pass, and depth is kept only
+//! when the finish shader reads it.
+
+use crate::mesh::{MeshData, Vertex3};
+use bytemuck::{Pod, Zeroable};
+use glam::camera::rh::{proj::directx, view::look_at_mat4};
+use glam::{Mat4, Vec3, Vec4};
+use wgpu::util::DeviceExt;
+
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub const DEFAULT_SHADOW_SIZE: u32 = 2048;
+const SCENE_SHADER: &str = include_str!("scene.wgsl");
+const FINISH_SHADER: &str = include_str!("finish.wgsl");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MeshId(pub u32);
+
+/// Tint for `Scene::draw` that leaves a mesh's colours alone (alpha is the flash).
+pub const PLAIN: [f32; 4] = [1.0, 1.0, 1.0, 0.0];
+
+/// One mesh instance: model matrix (columns) and tint. `tint.rgb` multiplies the vertex
+/// colours; `tint.a` flashes the mesh toward white (hit feedback).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Instance {
+    pub model: [[f32; 4]; 4],
+    pub tint: [f32; 4],
+}
+
+/// A billboard capsule from `a` to `b` with radius `width`, facing the camera. `a == b`
+/// gives a round puff. `soft` 0..1 is how much of the radius fades out. `color` is
+/// premultiplied sRGB; alpha 0 with non-zero RGB is additive. `cloud`: negative is a
+/// capsule (below -1.5 it lies on the ground), otherwise a lit noisy puff with that seed.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Fx {
+    pub a: [f32; 3],
+    pub width: f32,
+    pub b: [f32; 3],
+    pub soft: f32,
+    pub color: [f32; 4],
+    pub cloud: f32,
+}
+
+/// The scene uniform (group 0, binding 0 in the shaders).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Globals {
+    view_proj: [[f32; 4]; 4],
+    light_vp: [[f32; 4]; 4],
+    cam_pos: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    sun_dir: [f32; 4],
+    sun_col: [f32; 4],
+    sky: [f32; 4],
+    ground: [f32; 4],
+    haze_col: [f32; 4],
+    haze: [f32; 4],
+    shadow: [f32; 4],
+    projection: [f32; 4],
+}
+
+/// Precision of the scene's colour buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hdr {
+    /// 32-bit `Rg11b10Ufloat` where the GPU can render and blend it (every Apple GPU),
+    /// else `Rgba16Float`. Half the memory traffic of `Half`; no alpha, no negatives.
+    Compact,
+    /// 64-bit `Rgba16Float`.
+    Half,
+}
+
+/// 3D renderer settings (`Renderer::configure_3d`). The defaults suit a phone.
+#[derive(Clone, Copy, Debug)]
+pub struct Scene3DConfig {
+    /// WGSL replacing `scene.wgsl` (same entry points, vertex inputs and bindings).
+    pub scene_shader: Option<&'static str>,
+    /// WGSL replacing `finish.wgsl`.
+    pub finish_shader: Option<&'static str>,
+    /// Bind the scene depth to the finish shader (binding 2; multisampled when `msaa` > 1).
+    /// Costs storing depth every frame; leave off unless the finish reads it.
+    pub finish_reads_depth: bool,
+    /// Shadow map width and height in texels.
+    pub shadow_size: u32,
+    /// Samples per pixel: 1 or 4.
+    pub msaa: u32,
+    pub hdr: Hdr,
+}
+
+impl Default for Scene3DConfig {
+    fn default() -> Self {
+        Scene3DConfig { scene_shader: None, finish_shader: None, finish_reads_depth: false, shadow_size: DEFAULT_SHADOW_SIZE, msaa: 4, hdr: Hdr::Compact }
+    }
+}
+
+/// The 3D part of a frame. Leave `enabled` false for screens that are pure 2D.
+pub struct Scene {
+    pub enabled: bool,
+    pub clear: [f64; 4],
+    pub view_proj: Mat4,
+    pub cam_pos: Vec3,
+    pub cam_right: Vec3,
+    pub cam_up: Vec3,
+    /// Near and far clip distances `look` used.
+    pub near: f32,
+    pub far: f32,
+    /// Unit vector pointing toward the sun.
+    pub sun_dir: Vec3,
+    /// Linear colours of the sun and of the sky and ground halves of the ambient light.
+    pub sun_color: Vec3,
+    pub sky: Vec3,
+    pub ground: Vec3,
+    /// Area the shadow map covers: a square of half-size `shadow_radius`.
+    pub shadow_center: Vec3,
+    pub shadow_radius: f32,
+    /// 0 turns shadows off (and skips the shadow pass).
+    pub shadow_strength: f32,
+    /// Seconds, for animated materials in custom shaders.
+    pub time: f32,
+    /// Ground-plane haze: fades to `haze_color` (sRGB) between `haze_near` and `haze_far`
+    /// from `haze_center`, scaled by `haze_amount`.
+    pub haze_color: Vec3,
+    pub haze_center: Vec3,
+    pub haze_near: f32,
+    pub haze_far: f32,
+    pub haze_amount: f32,
+    items: Vec<(MeshId, Instance)>,
+    pub fx: Vec<Fx>,
+    /// Effects drawn after `fx` without depth testing (always on top).
+    pub fx_top: Vec<Fx>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Scene {
+            enabled: false,
+            clear: [0.0, 0.0, 0.0, 1.0],
+            view_proj: Mat4::IDENTITY,
+            cam_pos: Vec3::ZERO,
+            cam_right: Vec3::X,
+            cam_up: Vec3::Y,
+            near: 0.5,
+            far: 400.0,
+            sun_dir: Vec3::new(0.3, 0.9, 0.3).normalize(),
+            sun_color: Vec3::splat(0.8),
+            sky: Vec3::splat(0.5),
+            ground: Vec3::splat(0.3),
+            shadow_center: Vec3::ZERO,
+            shadow_radius: 30.0,
+            shadow_strength: 1.0,
+            time: 0.0,
+            haze_color: Vec3::splat(0.8),
+            haze_center: Vec3::ZERO,
+            haze_near: 1.0e5,
+            haze_far: 2.0e5,
+            haze_amount: 0.0,
+            items: Vec::with_capacity(4096),
+            fx: Vec::with_capacity(4096),
+            fx_top: Vec::with_capacity(256),
+        }
+    }
+}
+
+impl Scene {
+    pub fn reset(&mut self) {
+        self.enabled = false;
+        self.items.clear();
+        self.fx.clear();
+        self.fx_top.clear();
+    }
+
+    /// Perspective camera looking from `eye` at `target` (clip range 0.5 to 400).
+    pub fn look(&mut self, eye: Vec3, target: Vec3, fov_y: f32, aspect: f32) {
+        self.look_range(eye, target, fov_y, aspect, 0.5, 400.0);
+    }
+
+    /// `look` with its own near and far clip distances.
+    pub fn look_range(&mut self, eye: Vec3, target: Vec3, fov_y: f32, aspect: f32, near: f32, far: f32) {
+        let view = look_at_mat4(eye, target, Vec3::Y);
+        let proj = directx::perspective(fov_y, aspect.max(0.01), near, far);
+        self.view_proj = proj * view;
+        self.cam_pos = eye;
+        self.near = near;
+        self.far = far;
+        let fwd = (target - eye).normalize();
+        self.cam_right = fwd.cross(Vec3::Y).normalize();
+        self.cam_up = self.cam_right.cross(fwd).normalize();
+    }
+
+    #[inline]
+    pub fn draw(&mut self, mesh: MeshId, model: Mat4, tint: [f32; 4]) {
+        self.items.push((mesh, Instance { model: model.to_cols_array_2d(), tint }));
+    }
+
+    /// Mesh instances drawn this frame.
+    pub fn instances(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn puff(&mut self, p: Vec3, r: f32, soft: f32, color: [f32; 4]) {
+        self.fx.push(Fx { a: p.into(), width: r, b: p.into(), soft, color, cloud: -1.0 });
+    }
+
+    #[inline]
+    pub fn line(&mut self, a: Vec3, b: Vec3, width: f32, soft: f32, color: [f32; 4]) {
+        self.fx.push(Fx { a: a.into(), width, b: b.into(), soft, color, cloud: -1.0 });
+    }
+
+    /// A translucent stroke on the ground (skid marks, contact shadows).
+    pub fn ground_stroke(&mut self, a: Vec3, b: Vec3, width: f32, soft: f32, color: [f32; 4]) {
+        self.fx.push(Fx { a: a.into(), b: b.into(), width, soft, color, cloud: -2.0 });
+    }
+
+    /// Soft, ground-aligned darkening under an object.
+    pub fn contact(&mut self, a: Vec3, b: Vec3, width: f32, opacity: f32) {
+        self.ground_stroke(a, b, width, 0.93, [0.025 * opacity, 0.032 * opacity, 0.04 * opacity, opacity]);
+    }
+
+    /// A lit, noisy puff of smoke or dust; `seed` (0 or more) varies its shape.
+    pub fn plume(&mut self, p: Vec3, radius: f32, seed: f32, color: [f32; 4]) {
+        self.fx.push(Fx { a: p.into(), b: p.into(), width: radius, soft: 1.0, color, cloud: seed });
+    }
+
+    /// Project a world point to pixel coordinates on a `w` x `h` target. `None` when
+    /// behind the camera.
+    pub fn to_screen(&self, p: Vec3, w: f32, h: f32) -> Option<(f32, f32)> {
+        let c = self.view_proj * p.extend(1.0);
+        if c.w <= 1e-4 {
+            return None;
+        }
+        let n = c / c.w;
+        Some(((n.x * 0.5 + 0.5) * w, (0.5 - n.y * 0.5) * h))
+    }
+
+    /// Ray from a pixel into the world: (origin, unit direction).
+    pub fn screen_ray(&self, x: f32, y: f32, w: f32, h: f32) -> (Vec3, Vec3) {
+        let inv = self.view_proj.inverse();
+        let nx = x / w * 2.0 - 1.0;
+        let ny = 1.0 - y / h * 2.0;
+        let a = inv.project_point3(Vec3::new(nx, ny, 0.0));
+        let b = inv.project_point3(Vec3::new(nx, ny, 1.0));
+        (a, (b - a).normalize())
+    }
+
+    /// Where a pixel's ray meets the ground plane y = `height`.
+    pub fn screen_to_ground(&self, x: f32, y: f32, w: f32, h: f32, height: f32) -> Option<Vec3> {
+        let (o, d) = self.screen_ray(x, y, w, h);
+        if d.y.abs() < 1e-5 {
+            return None;
+        }
+        let t = (height - o.y) / d.y;
+        (t > 0.0).then(|| o + d * t)
+    }
+
+    fn light_view_proj(&self, shadow_size: u32) -> Mat4 {
+        let c = self.shadow_center;
+        let up = if self.sun_dir.y.abs() > 0.95 { Vec3::Z } else { Vec3::Y };
+        let r = self.shadow_radius;
+        // Align the shadow camera to its texel grid, or fine edges shimmer when the camera
+        // moves by less than one shadow texel.
+        let axis_x = up.cross(self.sun_dir).normalize();
+        let axis_y = self.sun_dir.cross(axis_x).normalize();
+        let texel = 2.0 * r / shadow_size as f32;
+        let snap = |axis: Vec3| {
+            let v = c.dot(axis);
+            axis * ((v / texel).round() * texel - v)
+        };
+        let c = c + snap(axis_x) + snap(axis_y);
+        let light_view = look_at_mat4(c + self.sun_dir * 150.0, c, up);
+        let light_proj = directx::orthographic(-r, r, -r, r, 1.0, 300.0);
+        light_proj * light_view
+    }
+
+    fn globals(&self, shadow_size: u32) -> Globals {
+        let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
+        Globals {
+            view_proj: self.view_proj.to_cols_array_2d(),
+            light_vp: self.light_view_proj(shadow_size).to_cols_array_2d(),
+            cam_pos: v4(self.cam_pos, 1.0),
+            cam_right: v4(self.cam_right, 0.0),
+            cam_up: v4(self.cam_up, 0.0),
+            sun_dir: v4(self.sun_dir.normalize(), 0.0),
+            sun_col: v4(self.sun_color, 0.0),
+            sky: v4(self.sky, 0.0),
+            ground: v4(self.ground, 0.0),
+            haze_col: v4(self.haze_color, self.haze_amount),
+            haze: [self.haze_center.x, self.haze_center.z, self.haze_near, self.haze_far],
+            shadow: [1.0 / shadow_size as f32, 0.00017, self.shadow_strength, self.time],
+            projection: [
+                self.view_proj.row(0).truncate().length().recip(),
+                self.view_proj.row(1).truncate().length().recip(),
+                self.near,
+                self.far,
+            ],
+        }
+    }
+}
+
+/// The six planes of a clip-space frustum (DirectX depth 0..1), normalised, pointing in.
+fn frustum(m: Mat4) -> [Vec4; 6] {
+    let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
+    [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2, r3 - r2].map(|p| p / p.truncate().length().max(1e-20))
+}
+
+#[inline]
+fn sphere_outside(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
+    planes.iter().any(|p| p.truncate().dot(c) + p.w < -r)
+}
+
+struct GpuMesh {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index: wgpu::IndexFormat,
+    count: u32,
+    /// Drawn into the shadow map. Flat ground only receives shadows.
+    casts_shadow: bool,
+    /// Model-space bounding sphere; `None` never culls.
+    bounds: Option<(Vec3, f32)>,
+}
+
+struct Targets {
+    /// Size the scene renders at (`scale` x the drawable).
+    sw: u32,
+    sh: u32,
+    /// MSAA colour (transient); `None` with `msaa` 1, which draws into `resolve`.
+    color: Option<wgpu::TextureView>,
+    depth: wgpu::TextureView,
+    resolve: wgpu::TextureView,
+    finish: wgpu::BindGroup,
+}
+
+struct Pipes {
+    main: wgpu::RenderPipeline,
+    shadow: wgpu::RenderPipeline,
+    fx: wgpu::RenderPipeline,
+    fx_top: wgpu::RenderPipeline,
+    finish: wgpu::RenderPipeline,
+    finish_layout: wgpu::BindGroupLayout,
+}
+
+/// What `prepare` put in the buffers this frame.
+#[derive(Default)]
+struct Prepared {
+    main: u32,
+    shadow: u32,
+    fx: u32,
+    fx_top: u32,
+    shadows: bool,
+}
+
+pub(crate) struct Renderer3D {
+    cfg: Scene3DConfig,
+    hdr: wgpu::TextureFormat,
+    meshes: Vec<Option<GpuMesh>>,
+    globals: wgpu::Buffer,
+    main_layout: wgpu::BindGroupLayout,
+    main_bind: wgpu::BindGroup,
+    shadow_bind: wgpu::BindGroup,
+    pipes: Pipes,
+    shadow_tex: wgpu::Texture,
+    shadow_view: wgpu::TextureView,
+    shadow_samp: wgpu::Sampler,
+    repeat: wgpu::Sampler,
+    finish_samp: wgpu::Sampler,
+    layers: [wgpu::Texture; 2],
+    instances: wgpu::Buffer,
+    inst_cap: u64,
+    fx_buf: wgpu::Buffer,
+    fx_cap: u64,
+    targets: Option<Targets>,
+    /// Scratch: instance order by mesh, visible lists and their draw ranges.
+    order: Vec<u32>,
+    main_list: Vec<Instance>,
+    shadow_list: Vec<Instance>,
+    main_ranges: Vec<(MeshId, u32, u32)>,
+    shadow_ranges: Vec<(MeshId, u32, u32)>,
+    prepared: Prepared,
+    /// Fraction of the drawable's resolution the scene renders at (0.4..=1). Below 1 the
+    /// scene is scaled up by the finish draw while the HUD stays sharp.
+    pub scale: f32,
+}
+
+impl Renderer3D {
+    pub(crate) fn new(device: &wgpu::Device, adapter_hdr_compact: bool, format: wgpu::TextureFormat, cfg: Scene3DConfig) -> Renderer3D {
+        assert!(cfg.msaa == 1 || cfg.msaa == 4, "msaa must be 1 or 4");
+        assert!(cfg.shadow_size.is_power_of_two() && cfg.shadow_size <= device.limits().max_texture_dimension_2d);
+        let hdr = if cfg.hdr == Hdr::Compact && adapter_hdr_compact { wgpu::TextureFormat::Rg11b10Ufloat } else { wgpu::TextureFormat::Rgba16Float };
+        let uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let array = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene main"),
+            entries: &[
+                uniform_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                array(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                array(5),
+            ],
+        });
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene shadow"), entries: &[uniform_entry] });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow map"),
+            size: wgpu::Extent3d { width: cfg.shadow_size, height: cfg.shadow_size, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&Default::default());
+        let shadow_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let repeat = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("scene layers"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let finish_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("finish"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // 1x1 white until a game sets its own layers.
+        let layers = [Self::layer_texture(device, 1, 1), Self::layer_texture(device, 1, 1)];
+        let main_bind = Self::main_bind(device, &main_layout, &globals, &shadow_view, &shadow_samp, &repeat, &layers);
+        let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &shadow_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+        });
+        let pipes = Self::pipelines(device, &cfg, hdr, format, &main_layout, &shadow_layout);
+        let (inst_cap, fx_cap) = (1024, 1024);
+        Renderer3D {
+            cfg,
+            hdr,
+            meshes: Vec::new(),
+            globals,
+            main_layout,
+            main_bind,
+            shadow_bind,
+            pipes,
+            shadow_tex,
+            shadow_view,
+            shadow_samp,
+            repeat,
+            finish_samp,
+            layers,
+            instances: Self::buffer(device, inst_cap * std::mem::size_of::<Instance>() as u64, "scene instances"),
+            inst_cap,
+            fx_buf: Self::buffer(device, fx_cap * std::mem::size_of::<Fx>() as u64, "scene fx"),
+            fx_cap,
+            targets: None,
+            order: Vec::new(),
+            main_list: Vec::new(),
+            shadow_list: Vec::new(),
+            main_ranges: Vec::new(),
+            shadow_ranges: Vec::new(),
+            prepared: Prepared::default(),
+            scale: 1.0,
+        }
+    }
+
+    pub(crate) fn hdr_format(&self) -> wgpu::TextureFormat {
+        self.hdr
+    }
+
+    pub(crate) fn config(&self) -> Scene3DConfig {
+        self.cfg
+    }
+
+    fn layer_texture(device: &wgpu::Device, size: u32, count: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene layers"),
+            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: count },
+            mip_level_count: size.ilog2() + 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    fn main_bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+        shadow_view: &wgpu::TextureView,
+        shadow_samp: &wgpu::Sampler,
+        repeat: &wgpu::Sampler,
+        layers: &[wgpu::Texture; 2],
+    ) -> wgpu::BindGroup {
+        let array = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let (a, b) = (array(&layers[0]), array(&layers[1]));
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene main"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(shadow_samp) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&a) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(repeat) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&b) },
+            ],
+        })
+    }
+
+    fn pipelines(
+        device: &wgpu::Device,
+        cfg: &Scene3DConfig,
+        hdr: wgpu::TextureFormat,
+        format: wgpu::TextureFormat,
+        main_layout: &wgpu::BindGroupLayout,
+        shadow_layout: &wgpu::BindGroupLayout,
+    ) -> Pipes {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene"),
+            source: wgpu::ShaderSource::Wgsl(cfg.scene_shader.unwrap_or(SCENE_SHADER).into()),
+        });
+        let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4, 8 => Uint32, 9 => Unorm16x2];
+        let iattrs = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
+        let buffers = [
+            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex3>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vattrs }),
+            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Instance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &iattrs }),
+        ];
+        let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene main"), bind_group_layouts: &[Some(main_layout)], immediate_size: 0 });
+        let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene shadow"), bind_group_layouts: &[Some(shadow_layout)], immediate_size: 0 });
+        let depth_state = |write: bool, compare: wgpu::CompareFunction, bias: wgpu::DepthBiasState| wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(write),
+            depth_compare: Some(compare),
+            stencil: Default::default(),
+            bias,
+        };
+        let msaa = wgpu::MultisampleState { count: cfg.msaa, ..Default::default() };
+        let main = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scene main"),
+            layout: Some(&main_pl),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &buffers },
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, Default::default())),
+            multisample: msaa,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scene shadow"),
+            layout: Some(&shadow_pl),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), compilation_options: Default::default(), buffers: &buffers },
+            // No culling: kit meshes are often open shells.
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, wgpu::DepthBiasState { constant: 1, slope_scale: 1.0, clamp: 0.0 })),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        let fattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x4, 5 => Float32];
+        let fx_buffers = [Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Fx>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &fattrs })];
+        let make_fx = |compare: wgpu::CompareFunction, label| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&main_pl),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_fx"), compilation_options: Default::default(), buffers: &fx_buffers },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: Some(depth_state(false, compare, Default::default())),
+                multisample: msaa,
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_fx"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let fx = make_fx(wgpu::CompareFunction::LessEqual, "scene fx");
+        let fx_top = make_fx(wgpu::CompareFunction::Always, "scene fx top");
+
+        let finish_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene finish"),
+            source: wgpu::ShaderSource::Wgsl(cfg.finish_shader.unwrap_or(FINISH_SHADER).into()),
+        });
+        let mut entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            wgpu::BindGroupLayoutEntry { binding: 3, ..uniform_entry_fragment() },
+        ];
+        if cfg.finish_reads_depth {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: cfg.msaa > 1,
+                },
+                count: None,
+            });
+        }
+        let finish_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene finish"), entries: &entries });
+        let finish_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene finish"), bind_group_layouts: &[Some(&finish_layout)], immediate_size: 0 });
+        let finish = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scene finish"),
+            layout: Some(&finish_pl),
+            vertex: wgpu::VertexState { module: &finish_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &finish_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Pipes { main, shadow, fx, fx_top, finish, finish_layout }
+    }
+
+    fn buffer(device: &wgpu::Device, size: u64, label: &str) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+    }
+
+    pub(crate) fn upload(&mut self, device: &wgpu::Device, mesh: &MeshData) -> MeshId {
+        let small = mesh.vertices.len() <= u16::MAX as usize + 1;
+        let (index, ibytes): (_, Vec<u8>) = if small {
+            let idx: Vec<u16> = mesh.indices.iter().map(|&i| i as u16).collect();
+            (wgpu::IndexFormat::Uint16, bytemuck::cast_slice(&idx).to_vec())
+        } else {
+            (wgpu::IndexFormat::Uint32, bytemuck::cast_slice(&mesh.indices).to_vec())
+        };
+        let mk = |bytes: &[u8], usage: wgpu::BufferUsages| {
+            // Never zero-sized (wgpu rejects empty vertex buffers).
+            let contents: &[u8] = if bytes.is_empty() { &[0; 4] } else { bytes };
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("mesh"), contents, usage })
+        };
+        let gm = GpuMesh {
+            vbuf: mk(bytemuck::cast_slice(&mesh.vertices), wgpu::BufferUsages::VERTEX),
+            ibuf: mk(&ibytes, wgpu::BufferUsages::INDEX),
+            index,
+            count: mesh.indices.len() as u32,
+            casts_shadow: true,
+            bounds: Some(mesh.bounding_sphere()),
+        };
+        if let Some(i) = self.meshes.iter().position(|m| m.is_none()) {
+            self.meshes[i] = Some(gm);
+            return MeshId(i as u32);
+        }
+        self.meshes.push(Some(gm));
+        MeshId(self.meshes.len() as u32 - 1)
+    }
+
+    pub(crate) fn set_casts_shadow(&mut self, id: MeshId, on: bool) {
+        if let Some(Some(m)) = self.meshes.get_mut(id.0 as usize) {
+            m.casts_shadow = on;
+        }
+    }
+
+    pub(crate) fn set_bounds(&mut self, id: MeshId, bounds: Option<(Vec3, f32)>) {
+        if let Some(Some(m)) = self.meshes.get_mut(id.0 as usize) {
+            m.bounds = bounds;
+        }
+    }
+
+    pub(crate) fn destroy(&mut self, id: MeshId) {
+        if let Some(m) = self.meshes.get_mut(id.0 as usize) {
+            *m = None;
+        }
+    }
+
+    pub(crate) fn set_layers(&mut self, device: &wgpu::Device, slot: usize, size: u32, count: u32) {
+        assert!(slot < 2, "layer slot is 0 or 1");
+        assert!(size.is_power_of_two() && count >= 1);
+        self.layers[slot] = Self::layer_texture(device, size, count);
+        self.main_bind = Self::main_bind(device, &self.main_layout, &self.globals, &self.shadow_view, &self.shadow_samp, &self.repeat, &self.layers);
+    }
+
+    /// Upload one square straight-or-premultiplied RGBA8 layer with its mips.
+    pub(crate) fn load_layer(&self, queue: &wgpu::Queue, slot: usize, index: u32, image: &crate::image::Image) {
+        let t = &self.layers[slot];
+        assert_eq!((image.w, image.h), (t.width(), t.height()), "layer size");
+        assert!(index < t.depth_or_array_layers());
+        let mut size = image.w;
+        let mut pixels = std::borrow::Cow::Borrowed(&image.data[..]);
+        for mip in 0..t.mip_level_count() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip, origin: wgpu::Origin3d { x: 0, y: 0, z: index }, aspect: wgpu::TextureAspect::All },
+                &pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: Some(size) },
+                wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+            );
+            if size > 1 {
+                pixels = std::borrow::Cow::Owned(crate::image::downsample(&pixels, size, size));
+                size /= 2;
+            }
+        }
+    }
+
+    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+        let scale = self.scale.clamp(0.4, 1.0);
+        let (sw, sh) = if scale < 0.999 { (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1)) } else { (w, h) };
+        if matches!(&self.targets, Some(t) if t.sw == sw && t.sh == sh) {
+            return;
+        }
+        let msaa = self.cfg.msaa;
+        let mk = |format, samples, label, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        // Tile memory only, unless the finish shader reads depth.
+        let depth_usage = if self.cfg.finish_reads_depth { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::TRANSIENT_ATTACHMENT };
+        let depth = mk(DEPTH, msaa, "scene depth", depth_usage);
+        let color = (msaa > 1).then(|| mk(self.hdr, msaa, "scene msaa colour", wgpu::TextureUsages::TRANSIENT_ATTACHMENT));
+        let resolve = mk(self.hdr, 1, "scene colour", wgpu::TextureUsages::TEXTURE_BINDING);
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolve) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.finish_samp) },
+            wgpu::BindGroupEntry { binding: 3, resource: self.globals.as_entire_binding() },
+        ];
+        if self.cfg.finish_reads_depth {
+            entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&depth) });
+        }
+        let finish = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene finish"), layout: &self.pipes.finish_layout, entries: &entries });
+        self.targets = Some(Targets { sw, sh, color, depth, resolve, finish });
+    }
+
+    /// Cull, sort and upload this frame's instances, effects and uniform (through the
+    /// renderer's staging belt, into `enc`).
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, belt: &mut wgpu::util::StagingBelt, enc: &mut wgpu::CommandEncoder, scene: &Scene, w: u32, h: u32) {
+        self.ensure_targets(device, w, h);
+        let globals = scene.globals(self.cfg.shadow_size);
+        let view = frustum(scene.view_proj);
+        let shadows = scene.shadow_strength > 0.0;
+        let light = frustum(Mat4::from_cols_array_2d(&globals.light_vp));
+
+        // Sort by mesh, then split into what the camera sees and what casts into the
+        // shadow map. Each list is contiguous per mesh: one draw per mesh and pass.
+        self.order.clear();
+        self.order.extend(0..scene.items.len() as u32);
+        self.order.sort_unstable_by_key(|&i| scene.items[i as usize].0);
+        self.main_list.clear();
+        self.shadow_list.clear();
+        self.main_ranges.clear();
+        self.shadow_ranges.clear();
+        let push = |list: &mut Vec<Instance>, ranges: &mut Vec<(MeshId, u32, u32)>, mesh: MeshId, inst: Instance| {
+            let n = list.len() as u32;
+            match ranges.last_mut() {
+                Some(r) if r.0 == mesh => r.2 = n + 1,
+                _ => ranges.push((mesh, n, n + 1)),
+            }
+            list.push(inst);
+        };
+        for &i in &self.order {
+            let (mesh, inst) = scene.items[i as usize];
+            let Some(Some(m)) = self.meshes.get(mesh.0 as usize) else { continue };
+            if m.count == 0 {
+                continue;
+            }
+            let (in_view, in_light) = match m.bounds {
+                None => (true, true),
+                Some((c, r)) => {
+                    let model = Mat4::from_cols_array_2d(&inst.model);
+                    let wc = model.transform_point3(c);
+                    let s = model.x_axis.truncate().length().max(model.y_axis.truncate().length()).max(model.z_axis.truncate().length());
+                    let wr = r * s;
+                    (!sphere_outside(&view, wc, wr), shadows && !sphere_outside(&light, wc, wr))
+                }
+            };
+            if in_view {
+                push(&mut self.main_list, &mut self.main_ranges, mesh, inst);
+            }
+            if in_light && m.casts_shadow {
+                push(&mut self.shadow_list, &mut self.shadow_ranges, mesh, inst);
+            }
+        }
+        // The shadow list sits after the main list in the one instance buffer.
+        let main = self.main_list.len() as u64;
+        let total = main + self.shadow_list.len() as u64;
+        if total > self.inst_cap {
+            self.inst_cap = total.next_power_of_two();
+            self.instances = Self::buffer(device, self.inst_cap * std::mem::size_of::<Instance>() as u64, "scene instances");
+        }
+        let nfx = (scene.fx.len() + scene.fx_top.len()) as u64;
+        if nfx > self.fx_cap {
+            self.fx_cap = nfx.next_power_of_two();
+            self.fx_buf = Self::buffer(device, self.fx_cap * std::mem::size_of::<Fx>() as u64, "scene fx");
+        }
+        let mut write = |target: &wgpu::Buffer, offset: u64, bytes: &[u8]| {
+            if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+                belt.write_buffer(enc, target, offset, size).copy_from_slice(bytes);
+            }
+        };
+        let isz = std::mem::size_of::<Instance>() as u64;
+        write(&self.globals, 0, bytemuck::bytes_of(&globals));
+        write(&self.instances, 0, bytemuck::cast_slice(&self.main_list));
+        write(&self.instances, main * isz, bytemuck::cast_slice(&self.shadow_list));
+        write(&self.fx_buf, 0, bytemuck::cast_slice(&scene.fx));
+        write(&self.fx_buf, (scene.fx.len() * std::mem::size_of::<Fx>()) as u64, bytemuck::cast_slice(&scene.fx_top));
+        self.prepared = Prepared { main: main as u32, shadow: self.shadow_list.len() as u32, fx: scene.fx.len() as u32, fx_top: scene.fx_top.len() as u32, shadows };
+    }
+
+    /// Encode the shadow and scene passes. `first` gets the GPU timer's start stamp.
+    pub(crate) fn encode(&self, enc: &mut wgpu::CommandEncoder, scene: &Scene, first: Option<wgpu::RenderPassTimestampWrites<'_>>) {
+        let p = &self.prepared;
+        let isz = std::mem::size_of::<Instance>() as u64;
+        let mut first = first;
+        // Skipped entirely with shadows off; the shader then ignores the (stale) map.
+        if p.shadows {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: first.take(),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if p.shadow > 0 {
+                pass.set_pipeline(&self.pipes.shadow);
+                pass.set_bind_group(0, &self.shadow_bind, &[]);
+                let start = p.main as u64 * isz;
+                pass.set_vertex_buffer(1, self.instances.slice(start..start + p.shadow as u64 * isz));
+                self.draw_meshes(&mut pass, &self.shadow_ranges);
+            }
+        }
+
+        let t = self.targets.as_ref().expect("scene targets");
+        let (view, resolve_target, store) = match &t.color {
+            Some(msaa) => (msaa, Some(&t.resolve), wgpu::StoreOp::Discard),
+            None => (&t.resolve, None, wgpu::StoreOp::Store),
+        };
+        let depth_store = if self.cfg.finish_reads_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: scene.clear[0], g: scene.clear[1], b: scene.clear[2], a: scene.clear[3] }),
+                    store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &t.depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: depth_store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: first.take(),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.main_bind, &[]);
+        if p.main > 0 {
+            pass.set_pipeline(&self.pipes.main);
+            pass.set_vertex_buffer(1, self.instances.slice(..p.main as u64 * isz));
+            self.draw_meshes(&mut pass, &self.main_ranges);
+        }
+        let nfx = p.fx + p.fx_top;
+        if nfx > 0 {
+            pass.set_vertex_buffer(0, self.fx_buf.slice(..nfx as u64 * std::mem::size_of::<Fx>() as u64));
+            if p.fx > 0 {
+                pass.set_pipeline(&self.pipes.fx);
+                pass.draw(0..4, 0..p.fx);
+            }
+            if p.fx_top > 0 {
+                pass.set_pipeline(&self.pipes.fx_top);
+                pass.draw(0..4, p.fx..nfx);
+            }
+        }
+    }
+
+    /// Draw the finished scene over the whole target (first draw of the main pass).
+    pub(crate) fn draw_finish(&self, pass: &mut wgpu::RenderPass) {
+        let t = self.targets.as_ref().expect("scene targets");
+        pass.set_pipeline(&self.pipes.finish);
+        pass.set_bind_group(0, &t.finish, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Instances drawn into (the view, the shadow map) last frame.
+    pub(crate) fn drawn(&self) -> (u32, u32) {
+        (self.prepared.main, self.prepared.shadow)
+    }
+
+    fn draw_meshes(&self, pass: &mut wgpu::RenderPass, ranges: &[(MeshId, u32, u32)]) {
+        for &(id, start, end) in ranges {
+            let Some(Some(m)) = self.meshes.get(id.0 as usize) else { continue };
+            pass.set_vertex_buffer(0, m.vbuf.slice(..));
+            pass.set_index_buffer(m.ibuf.slice(..), m.index);
+            pass.draw_indexed(0..m.count, 0, start..end);
+        }
+    }
+
+    /// Memory the shadow map takes, for the docs and tests.
+    #[allow(dead_code)]
+    pub(crate) fn shadow_bytes(&self) -> u64 {
+        let s = self.shadow_tex.width() as u64;
+        s * s * 4
+    }
+}
+
+fn uniform_entry_fragment() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate(src: &str) {
+        let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+    }
+
+    #[test]
+    fn scene_shaders_validate() {
+        validate(SCENE_SHADER);
+        validate(FINISH_SHADER);
+    }
+
+    #[test]
+    fn layouts_match_dustline() {
+        // Dustline's shaders read these layouts; keep them so they drop in.
+        assert_eq!(std::mem::size_of::<Vertex3>(), 36);
+        assert_eq!(std::mem::size_of::<Instance>(), 80);
+        assert_eq!(std::mem::size_of::<Fx>(), 52);
+        assert_eq!(std::mem::size_of::<Globals>(), 2 * 64 + 11 * 16);
+    }
+
+    #[test]
+    fn shadow_projection_in_range() {
+        let s = Scene { sun_dir: Vec3::new(0.35, 0.78, 0.52).normalize(), shadow_center: Vec3::new(100.0, 0.0, 2.0), shadow_radius: 42.0, ..Default::default() };
+        let lvp = s.light_view_proj(DEFAULT_SHADOW_SIZE);
+        let top = lvp * Vec3::new(100.0, 2.5, 0.0).extend(1.0);
+        let ground = lvp * (Vec3::new(100.0, 2.5, 0.0) - s.sun_dir * (2.5 / s.sun_dir.y)).extend(1.0);
+        assert!((top.x - ground.x).abs() < 1e-3 && (top.y - ground.y).abs() < 1e-3);
+        assert!(top.z < ground.z && top.z > 0.0 && ground.z < 1.0);
+    }
+
+    #[test]
+    fn frustum_culls_only_what_is_outside() {
+        let mut s = Scene::default();
+        s.look(Vec3::new(0.0, 5.0, -10.0), Vec3::ZERO, 0.9, 16.0 / 9.0);
+        let f = frustum(s.view_proj);
+        assert!(!sphere_outside(&f, Vec3::ZERO, 0.5), "in front");
+        assert!(sphere_outside(&f, Vec3::new(0.0, 5.0, -20.0), 1.0), "behind the camera");
+        assert!(sphere_outside(&f, Vec3::new(200.0, 0.0, 0.0), 1.0), "far to the side");
+        assert!(sphere_outside(&f, Vec3::new(0.0, 0.0, 600.0), 1.0), "beyond far");
+        // A big sphere off screen whose edge reaches into view is kept.
+        assert!(!sphere_outside(&f, Vec3::new(30.0, 0.0, 10.0), 25.0));
+        // Exhaustive check against projected corners: any point inside clip space is kept.
+        for x in -10..=10 {
+            for z in -5..=30 {
+                let p = Vec3::new(x as f32 * 3.0, 0.0, z as f32 * 3.0);
+                let c = s.view_proj * p.extend(1.0);
+                let inside = c.w > 0.0 && c.x.abs() <= c.w && c.y.abs() <= c.w && c.z >= 0.0 && c.z <= c.w;
+                if inside {
+                    assert!(!sphere_outside(&f, p, 0.01), "{p} is visible");
+                }
+            }
+        }
+    }
+}

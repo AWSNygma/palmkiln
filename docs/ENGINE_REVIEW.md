@@ -56,28 +56,30 @@ System Trace before taking it back.
 | `configure` warns when it comes too late | Building the game value before `run` reads the config; a late `configure` was silently ignored, which would have put Deadwall's saves in the wrong folder | Found while moving Deadwall onto Palmkiln for the benchmark |
 | WGSL shaders validated in tests (naga) | Shader typos surface in `cargo test`, not at launch on a phone | `gfx::tests::shaders_validate` |
 
-## 3D: what to fix when porting Dustline's renderer
+## 3D: Dustline's renderer, ported
 
-Palmkiln has no 3D yet. Dustline's `dl_engine/gfx3d.rs` works and is the starting point.
-Reading it against mobile GPU practice, these are the changes worth making in the port:
+Palmkiln's `gfx3d` and `mesh` (feature `3d`) are Dustline's 3D code with the same data and
+shader layouts, so Dustline's shaders drop in (checked on the Mac). Changes made in the port:
 
-1. **Uploads through the staging belt.** It calls `queue.write_buffer` for instances,
-   effects and globals each frame, which made a new Metal buffer every frame in Deadwall
-   (23% of the Mac main thread before Deadwall 1.3.2).
-2. **Frustum culling** before sorting instances. Every instance is drawn twice today
-   (shadow and colour pass), visible or not.
-3. **Shadow map size.** 4096² `Depth32Float` is 64 MB and redrawn every frame. 2048²
-   (16 MB) with the shadow area fitted to the view, or redrawn only when the sun or
-   casters move, is the usual phone budget.
-4. **Tile memory.** MSAA colour already uses a transient attachment. MSAA depth is
-   stored for a later pass; resolving what that pass needs inside the main pass would
-   avoid writing 4x depth to memory. The [infosia/wgpu](https://github.com/infosia/wgpu)
-   fork shows memoryless attachments and subpasses on Metal, but upstream wgpu is
-   enough for transient attachments.
-5. **Smaller formats.** `Rg11b10Ufloat` instead of `Rgba16Float` halves scene bandwidth
-   when alpha isn't needed, as Filament and Godot's mobile renderer do.
-6. **Instance size.** A 3x4 affine matrix plus a packed tint is 52 bytes against 80.
-7. **Render scale** for the 3D target alone, so the HUD stays sharp (see below).
+| Change | Effect |
+|---|---|
+| Frustum culling against the view and the shadow area | `scene3d` example, 405 instances: 253 drawn to the view, 385 to the shadow map. Captures identical with culling off |
+| Uploads through the staging belt | No new Metal buffer per frame (the same fix cut Deadwall's main thread by 20%) |
+| Shadow map 2048 by default, pass skipped with shadows off | 16 MB instead of 64 MB |
+| `Rg11b10Ufloat` HDR, depth kept in tile memory | Half the colour traffic; no depth store |
+| Texture arrays and the whole renderer made on first use | Dustline reserves about 150 MB for its arrays at start; a game without them reserves none, a 2D game nothing at all |
+| Tone map drawn inside the main pass | One full-screen store and load fewer per frame |
+| 16-bit indices for meshes up to 65,536 vertices | Half the index memory |
+
+Mac GPU time for the `scene3d` example with 4,000 crates (1704x786, `PK_GPU_TIMING`): about
+0.6-0.67 ms with Dustline's settings (4096 shadows, 16-bit HDR, depth stored) and 0.45-0.53 ms
+with the defaults. Culling made no measurable GPU difference there (the Mac GPU isn't
+limited by geometry in this scene); it matters for vertex work on phones and for larger
+worlds. Phone numbers are still to be measured.
+
+Still worth doing: a 3x4 matrix instance (52 instead of 80 bytes) and a cheaper default
+`fs` path once a phone profile shows where 3D time goes. The instance size is shared with
+Dustline's shaders, so that change needs its agent.
 
 ## Other engines: what they do that Palmkiln could use
 
@@ -98,9 +100,8 @@ Content was rephrased for compliance with licensing restrictions.
 1. **Profile Deadwall on the phone** (Baldwin Phone) with Metal System Trace and
    `SF_GPU_TIMING=1` once it runs on Palmkiln: confirms where phone GPU time goes and
    whether terrain sample skipping is worth it there.
-2. **Port the 3D renderer** from Dustline with the fixes above, plus TrueType text and
-   PNG decoding from the forks. Needs `glam`, `gltf`, `fontdue` and `png`; app size
-   should be checked.
+2. **Move Dustline onto Palmkiln's 3D** (its agent, with Mark's OK; steps in
+   `CHANGELOG.md`), then port TrueType text (`fontdue`) from the forks.
 3. **Thermal policy helper:** a small function that lowers the frame rate or render
    scale when `power_constrained()` turns on, so every game gets it.
 4. **ASTC textures** for shipped art (a build-time encoder, a runtime upload path).

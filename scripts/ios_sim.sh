@@ -1,7 +1,9 @@
 #!/bin/zsh
 # Build an example for the iOS Simulator, install and launch it (no Xcode project needed).
 #   scripts/ios_sim.sh [device-name] [--debug]
-# EXAMPLE=hello (default) picks the crate under examples/. Every PK_* variable in the
+# EXAMPLE=hello (default) picks the crate under examples/, or an example of the palmkiln
+# crate (crates/palmkiln/examples/, e.g. EXAMPLE=scene3d) built with FEATURES (default
+# "3d gltf") and hello's Info.plist. Every PK_* variable in the
 # environment is forwarded to the app (PK_CAPTURE, PK_MUTE, ...).
 # PK_CONSOLE=1 attaches the app's stdout (blocks until the app exits).
 set -euo pipefail
@@ -14,12 +16,18 @@ TARGET=aarch64-apple-ios-sim
 BUNDLE_ID="com.palmkiln.$EX"
 
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
-cargo build $FLAG --target $TARGET -p "$EX" --bin "$EX"
+if [[ -d "examples/$EX" ]]; then
+  cargo build $FLAG --target $TARGET -p "$EX" --bin "$EX"
+  BIN="target/$TARGET/$PROFILE/$EX"; PLIST="examples/$EX/ios/Info.plist"
+else
+  cargo build $FLAG --target $TARGET -p palmkiln --example "$EX" --features "${FEATURES:-3d gltf}"
+  BIN="target/$TARGET/$PROFILE/examples/$EX"; PLIST="examples/hello/ios/Info.plist"
+fi
 
 APP="build/sim/$EX.app"
 rm -rf "$APP"; mkdir -p "$APP"
-cp "target/$TARGET/$PROFILE/$EX" "$APP/$EX"
-sed -e "s/\$(PRODUCT_BUNDLE_IDENTIFIER)/$BUNDLE_ID/" -e "s/\$(EXECUTABLE_NAME)/$EX/" -e "s/\$(MARKETING_VERSION)/0.1.0/" -e "s/\$(CURRENT_PROJECT_VERSION)/1/" "examples/$EX/ios/Info.plist" > "$APP/Info.plist"
+cp "$BIN" "$APP/$EX"
+sed -e "s/\$(PRODUCT_BUNDLE_IDENTIFIER)/$BUNDLE_ID/" -e "s/\$(EXECUTABLE_NAME)/$EX/" -e "s/\$(MARKETING_VERSION)/0.1.0/" -e "s/\$(CURRENT_PROJECT_VERSION)/1/" "$PLIST" > "$APP/Info.plist"
 plutil -insert CFBundleSupportedPlatforms -json '["iPhoneSimulator"]' "$APP/Info.plist"
 plutil -insert UIDeviceFamily -json '[1,2]' "$APP/Info.plist"   # what TARGETED_DEVICE_FAMILY "1,2" adds in Xcode
 codesign --force --sign - --timestamp=none "$APP" >/dev/null
