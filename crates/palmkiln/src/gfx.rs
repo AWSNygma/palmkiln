@@ -598,6 +598,23 @@ impl Renderer {
         );
     }
 
+    /// Upload only the rectangle `x, y, w, h` of `rgba` (the whole texture's pixels, premultiplied
+    /// RGBA8), e.g. glyphs added to an atlas. Rectangles outside the texture are ignored.
+    pub fn update_texture_region(&mut self, id: TexId, rgba: &[u8], x: u32, y: u32, w: u32, h: u32) {
+        let Some(t) = self.textures.get(id.0 as usize).and_then(|t| t.as_ref()) else { return };
+        assert_eq!(rgba.len(), (t.w * t.h * 4) as usize);
+        if w == 0 || h == 0 || x + w > t.w || y + h > t.h {
+            return;
+        }
+        let row = (t.w * 4) as usize;
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &t.texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            &rgba[y as usize * row..(y + h) as usize * row],
+            wgpu::TexelCopyBufferLayout { offset: x as u64 * 4, bytes_per_row: Some(t.w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+
     /// Create a height-blended terrain (see `terrain.rs`). `materials` holds
     /// `terrain::MATERIALS` square straight-RGBA8 layers of `mat_size`;
     /// `splat` holds two `w x h` RGBA8 layers, one texel per tile. `repeat` is
@@ -1347,10 +1364,24 @@ impl Renderer {
             }
             let mut cur_cam = None;
             let mut cur_tex = None;
+            let mut cur_clip = None;
             for b in &frame.batches {
                 let end = b.end.min(n as u32);
                 if end <= b.start {
                     continue;
+                }
+                if cur_clip != Some(b.clip) {
+                    // Scissor from `Frame::set_clip`, cut to the target (wgpu rejects rects
+                    // outside it). The scissor only affects the sprite draws after this point.
+                    let (tw, th) = (self.config.width, self.config.height);
+                    let [x, y, w, h] = b.clip.unwrap_or([0, 0, tw, th]);
+                    let (x, y) = (x.min(tw), y.min(th));
+                    let (w, h) = (w.min(tw - x), h.min(th - y));
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    pass.set_scissor_rect(x, y, w, h);
+                    cur_clip = Some(b.clip);
                 }
                 if cur_cam != Some(b.cam) {
                     let bind = match b.cam {

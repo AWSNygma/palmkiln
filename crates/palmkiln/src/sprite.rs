@@ -91,6 +91,8 @@ pub struct Batch {
     pub cam: Cam,
     pub start: u32,
     pub end: u32,
+    /// Scissor rectangle in drawable pixels (`x, y, w, h`), from `Frame::set_clip`.
+    pub clip: Option<[u32; 4]>,
 }
 
 /// Maps a camera space to clip space: clip = p * scale + offset.
@@ -116,6 +118,8 @@ pub struct Frame {
     pub ui: CamUniform,
     pub sprites: Vec<Sprite>,
     pub batches: Vec<Batch>,
+    /// Clip rectangle for the layers that follow (`set_clip`).
+    clip: Option<[u32; 4]>,
     /// 3D scene drawn under the terrain and sprites when `scene.enabled` (feature `3d`).
     #[cfg(feature = "3d")]
     pub scene: crate::gfx3d::Scene,
@@ -130,6 +134,7 @@ impl Default for Frame {
             ui: CamUniform::default(),
             sprites: Vec::with_capacity(32 * 1024),
             batches: Vec::with_capacity(64),
+            clip: None,
             #[cfg(feature = "3d")]
             scene: Default::default(),
         }
@@ -141,6 +146,7 @@ impl Frame {
         self.sprites.clear();
         self.batches.clear();
         self.terrain = None;
+        self.clip = None;
         #[cfg(feature = "3d")]
         self.scene.reset();
     }
@@ -148,17 +154,50 @@ impl Frame {
     /// Start (or continue) a batch drawing with `tex` in camera space `cam`.
     pub fn layer(&mut self, tex: TexId, cam: Cam) {
         let n = self.sprites.len() as u32;
+        let clip = self.clip;
         if let Some(b) = self.batches.last_mut() {
-            if b.tex == tex && b.cam == cam {
+            if b.tex == tex && b.cam == cam && b.clip == clip {
                 return;
             }
             if b.start == b.end && b.end == n {
                 b.tex = tex;
                 b.cam = cam;
+                b.clip = clip;
                 return;
             }
         }
-        self.batches.push(Batch { tex, cam, start: n, end: n });
+        self.batches.push(Batch { tex, cam, start: n, end: n, clip });
+    }
+
+    /// Clip what follows to a rectangle in drawable pixels (`[x, y, w, h]`, the same space
+    /// as `ctx.screen` and touch positions), or stop clipping with `None`. The current layer
+    /// continues with the new clip, and later `layer` calls keep it until it changes, so a
+    /// scrolling panel is `set_clip(Some(panel))`, its contents, `set_clip(None)`.
+    /// Fractional edges round outward to whole pixels; a rect off the screen hides its sprites.
+    pub fn set_clip(&mut self, rect: Option<[f32; 4]>) {
+        let clip = rect.map(|[x, y, w, h]| {
+            let (x0, y0) = (x.floor().max(0.0), y.floor().max(0.0));
+            let (x1, y1) = ((x + w).ceil().max(x0), (y + h).ceil().max(y0));
+            [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]
+        });
+        if clip == self.clip {
+            return;
+        }
+        self.clip = clip;
+        if let Some(b) = self.batches.last().copied() {
+            self.layer(b.tex, b.cam);
+        }
+    }
+
+    /// The clip set by `set_clip`, in whole pixels.
+    pub fn clip(&self) -> Option<[u32; 4]> {
+        self.clip
+    }
+
+    /// `layer` with a clip rectangle (see `set_clip`); the clip stays for later layers.
+    pub fn layer_clipped(&mut self, tex: TexId, cam: Cam, rect: [f32; 4]) {
+        self.set_clip(Some(rect));
+        self.layer(tex, cam);
     }
 
     #[inline]
@@ -194,5 +233,37 @@ impl Frame {
             return;
         }
         self.quad_rot((x0 + x1) * 0.5, (y0 + y1) * 0.5, len, width, dy.atan2(dx), uv, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_splits_batches_and_layer_keeps_it() {
+        let mut f = Frame::default();
+        let (a, b) = (TexId(1), TexId(2));
+        f.layer(a, Cam::Ui);
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        f.set_clip(Some([10.2, 20.0, 30.5, 40.0]));
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        f.layer(b, Cam::Ui);
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        f.set_clip(None);
+        f.layer(a, Cam::Ui);
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        let got: Vec<_> = f.batches.iter().map(|b| (b.tex, b.start, b.end, b.clip)).collect();
+        let c = Some([10, 20, 31, 40]);
+        assert_eq!(got, vec![(a, 0, 1, None), (a, 1, 2, c), (b, 2, 3, c), (a, 3, 4, None)]);
+        // Without clips, layers merge as before.
+        let mut g = Frame::default();
+        g.layer(a, Cam::Ui);
+        g.set_clip(None);
+        g.layer(a, Cam::Ui);
+        g.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        assert_eq!(g.batches.len(), 1);
+        g.reset();
+        assert_eq!(g.clip(), None);
     }
 }
