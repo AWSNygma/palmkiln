@@ -15,6 +15,7 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 ```sh
 cargo test --release                                   # all tests
 cargo clippy --release --all-targets -- -D warnings    # must be clean (CI fails on warnings)
+IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release -p palmkiln -p hello --target aarch64-apple-ios -- -D warnings   # the iOS host too
 cargo run --release -p hello                           # run on the Mac
 scripts/ios_sim.sh "iPhone 17"                         # run in the iOS Simulator
 IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release -p hello --lib --target aarch64-apple-ios   # device build links
@@ -30,7 +31,8 @@ A change isn't done until you have seen it work.
   `PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=30 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p hello`
   Frames are on a fixed 1/60 s clock, so the same frame number gives the same picture. Capture before and after a renderer change and compare pixels; a refactor should change none.
 - **iOS host, touches, safe areas, audio session:** run in the simulator and take a screenshot with `xcrun simctl io booted screenshot /tmp/sim.png`. Check an iPhone (landscape, Dynamic Island on the left or right) and an iPad.
-- **Performance:** measure, don't guess. On the Mac, `xcrun xctrace record --template 'Time Profiler' --launch -- target/release/hello` and compare main-thread samples before and after. Simulator numbers are not phone numbers; say which you measured.
+- **Performance:** measure, don't guess. On the Mac, `xcrun xctrace record --template 'Time Profiler' --launch -- target/release/hello` and compare main-thread samples before and after. For the GPU, `PK_GPU_TIMING=1` logs the main pass's GPU time every 2 s (real-time runs, not `PK_CAPTURE_FRAME`). A lightly loaded GPU runs at a low clock, so compare only runs at similar load, and keep the window uncovered: a covered window presents without waiting for the display and frame times stop meaning anything. Simulator numbers are not phone numbers; say which you measured.
+- **Shaders:** `cargo test` validates the WGSL with naga (`gfx::tests::shaders_validate`); add new shaders there.
 - **Device-only behaviour** (haptics, Game Center, iCloud, thermal state) can't be checked in CI. Say so when you report.
 
 ## Rules
@@ -40,7 +42,7 @@ A change isn't done until you have seen it work.
 - **Saves must keep loading.** Don't change `platform::data_dir`, `write_atomic` or the cloud key and file layout in a way that loses a player's data. `Config::data_dir_name` must stay what a shipped game set.
 - **Objective-C class names** (`PKAppDelegate`, `PKSceneDelegate`, ...) are referenced from each game's `Info.plist`. Renaming one breaks every game's launch.
 - **Main thread on iOS.** UIKit calls must run on the main thread. Callbacks that may arrive on another thread (audio interruptions, iCloud notifications) only set a flag that the next frame reads.
-- **No allocation in the audio callback.** The mixer pre-allocates its voices.
+- **No allocation in the audio callback.** The mixer pre-allocates its voices and mixes on the stack; commands it handles there (`Play`, ...) must not allocate either.
 - **Metal only.** Don't add wgpu backends or platform crates without asking; app size and build time matter.
 - **Keep it small.** No editor, no ECS, no scripting layer. Games own their simulation; the engine draws, plays sound and talks to the OS.
 - **Style:** follow the file you're in. Don't run `cargo fmt` over the whole tree; some files keep long lines on purpose.

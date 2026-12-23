@@ -27,6 +27,8 @@ thread_local! {
     static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Retained<UIWindow>>> = const { RefCell::new(None) };
     static LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
+    /// The screen's native points-to-pixels scale (before `platform::render_scale`).
+    static NATIVE_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
 /// True on iPad (`UIUserInterfaceIdiomPad`).
@@ -234,9 +236,12 @@ define_class!(
         }
 
         #[unsafe(method(step:))]
-        fn step(&self, _link: &CADisplayLink) {
+        fn step(&self, link: &CADisplayLink) {
             restart_audio_if_needed();
-            with_core(|c| c.tick());
+            self.apply_render_scale();
+            // Step the game by the time between the frames' display times.
+            let target = link.targetTimestamp();
+            with_core(|c| c.tick_display(target));
         }
 
         #[unsafe(method(touchesBegan:withEvent:))]
@@ -262,6 +267,21 @@ define_class!(
 );
 
 impl GameView {
+    /// Follow `platform::set_render_scale`: a smaller content scale gives a smaller
+    /// drawable, which Core Animation scales up to the screen.
+    fn apply_render_scale(&self) {
+        let native = NATIVE_SCALE.with(|n| n.get());
+        if native <= 0.0 {
+            return;
+        }
+        let want = native * crate::platform::render_scale() as f64;
+        if (self.contentScaleFactor() - want).abs() > 1e-3 {
+            self.setContentScaleFactor(want);
+            self.layer().setContentsScale(want);
+            self.sync_size();
+        }
+    }
+
     fn forward(&self, touches: &NSSet<UITouch>) {
         let scale = self.contentScaleFactor() as f32;
         with_core(|c| {
@@ -299,6 +319,10 @@ impl GameView {
         let layer_ptr = Retained::as_ptr(&layer) as *mut std::ffi::c_void;
         with_core(|c| {
             c.safe = safe;
+            if c.ppp != s && c.ppp > 0.0 {
+                // Touch slop is in pixels; keep it the same distance in points.
+                c.gestures.slop *= s / c.ppp;
+            }
             c.ppp = s;
             match c.gfx.as_mut() {
                 Some(g) => {
@@ -332,7 +356,9 @@ fn connect(scene: &UIWindowScene, mtm: MainThreadMarker) {
     let window = UIWindow::initWithWindowScene(UIWindow::alloc(mtm), scene);
     let vc: Retained<GameViewController> = unsafe { msg_send![GameViewController::alloc(mtm), init] };
     let view: Retained<GameView> = unsafe { msg_send![GameView::alloc(mtm), initWithFrame: window.bounds()] };
-    let scale = scene.screen().scale();
+    let native = scene.screen().scale();
+    NATIVE_SCALE.with(|n| n.set(native));
+    let scale = native * crate::platform::render_scale() as f64;
     view.setContentScaleFactor(scale);
     view.setMultipleTouchEnabled(true);
     let layer = view.layer();
@@ -612,7 +638,7 @@ pub(crate) fn begin_background() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = UIApplication::sharedApplication(mtm);
     let name = NSString::from_str("Save to iCloud");
-    let handler = block2::RcBlock::new(|| end_background());
+    let handler = block2::RcBlock::new(end_background);
     let id: usize = unsafe { msg_send![&*app, beginBackgroundTaskWithName: &*name, expirationHandler: &*handler] };
     let old = BG_TASK.swap(id, std::sync::atomic::Ordering::AcqRel);
     if old != 0 {

@@ -18,6 +18,10 @@ cpal = "0.18.2"
 bytemuck.workspace = true
 pollster.workspace = true
 
+[dev-dependencies]
+# Same version wgpu uses; tests validate the WGSL shaders without a GPU.
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+
 # macOS dev host.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 winit.workspace = true

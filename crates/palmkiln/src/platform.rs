@@ -34,8 +34,20 @@ impl Default for Config {
 static CONFIG: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
 
 /// Set the app config. Only the first call counts; later calls are ignored.
+///
+/// Reading the data directory or any engine flag fixes the config, so call this before
+/// building the game value too (`run("..", MyGame::new())` builds it first). A late
+/// call with a different config prints a warning, as saves would go to the wrong folder.
 pub fn configure(config: Config) {
-    let _ = CONFIG.set(config);
+    if let Err(late) = CONFIG.set(config) {
+        let used = self::config();
+        if late.data_dir_name != used.data_dir_name || late.env_prefix != used.env_prefix {
+            eprintln!(
+                "[config] configure({:?}, {:?}) came after the config was read and is ignored; using ({:?}, {:?})",
+                late.data_dir_name, late.env_prefix, used.data_dir_name, used.env_prefix
+            );
+        }
+    }
 }
 
 /// The config passed to [`configure`], or the default.
@@ -101,6 +113,29 @@ pub fn set_preferred_fps(fps: u32) {
 #[cfg(not(target_os = "ios"))]
 pub fn preferred_fps() -> u32 {
     PREFERRED_FPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `render_scale` as f32 bits; 0 until first read (then `<prefix>_RENDER_SCALE` or 1).
+static RENDER_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Draw at a fraction (0.25 to 1) of the screen's native pixel density; iOS scales the
+/// image up to the screen. 0.67 on a 3x iPhone draws at 2x: 56% fewer pixels to fill,
+/// for a slightly softer picture. Takes effect on the next frame; `Ctx::screen`, `ppp`,
+/// touch positions and the safe area all follow, so layouts in `ppp` units are unchanged.
+/// Starts at `<prefix>_RENDER_SCALE` if set. iOS only; the Mac host always draws at 1.
+pub fn set_render_scale(scale: f32) {
+    let s = if scale.is_finite() { scale.clamp(0.25, 1.0) } else { 1.0 };
+    RENDER_SCALE.store(s.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The scale set by [`set_render_scale`] (1 by default).
+pub fn render_scale() -> f32 {
+    let bits = RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    if bits != 0 {
+        return f32::from_bits(bits);
+    }
+    set_render_scale(engine_env("RENDER_SCALE").and_then(|v| v.parse().ok()).unwrap_or(1.0));
+    f32::from_bits(RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// iOS Low Power Mode is on (or the device is thermally stressed).
@@ -208,6 +243,17 @@ mod tests {
         assert_eq!(engine_env("TEST_FLAG_SET").as_deref(), Some("1"));
         assert_eq!(engine_env("TEST_FLAG_EMPTY"), None);
         assert_eq!(engine_env("TEST_FLAG_UNSET"), None);
+    }
+
+    #[test]
+    fn render_scale_is_clamped() {
+        set_render_scale(0.1);
+        assert_eq!(render_scale(), 0.25);
+        set_render_scale(f32::NAN);
+        assert_eq!(render_scale(), 1.0);
+        set_render_scale(0.67);
+        assert_eq!(render_scale(), 0.67);
+        set_render_scale(1.0);
     }
 
     #[test]

@@ -65,8 +65,12 @@ pub struct Core {
     pub safe: Insets,
     frame: Frame,
     last: Instant,
+    /// Display time of the previous frame (iOS: `CADisplayLink.targetTimestamp`, seconds).
+    last_display: Option<f64>,
     initialized: bool,
     scratch: Vec<Gesture>,
+    /// `PK_CAPTURE` path and `PK_CAPTURE_AT` seconds, read once (not every frame).
+    capture: Option<(String, f32)>,
 
     #[cfg(target_os = "macos")]
     capture_frame: Option<u64>,
@@ -86,8 +90,13 @@ impl Core {
             safe: Insets::default(),
             frame: Frame::default(),
             last: Instant::now(),
+            last_display: None,
             initialized: false,
             scratch: Vec::new(),
+            capture: crate::platform::engine_env("CAPTURE").map(|path| {
+                let at = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).unwrap_or(20.0);
+                (path, at)
+            }),
 
             #[cfg(target_os = "macos")]
             capture_frame: if crate::platform::engine_env("CAPTURE").is_some() {
@@ -108,12 +117,32 @@ impl Core {
     /// Reset the frame clock (after resuming from background).
     pub fn reset_clock(&mut self) {
         self.last = Instant::now();
+        self.last_display = None;
     }
 
     pub fn tick(&mut self) {
+        self.tick_at(None);
+    }
+
+    /// Run a frame that will be shown at `display` seconds (a display-link target time).
+    /// `dt` is then the gap between display times, which is steady, rather than between
+    /// callbacks, which jitter with main-thread scheduling.
+    pub fn tick_display(&mut self, display: f64) {
+        self.tick_at((display > 0.0).then_some(display));
+    }
+
+    fn tick_at(&mut self, display: Option<f64>) {
         let Some(gfx) = self.gfx.as_mut() else { return };
         let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
+        let measured = now.duration_since(self.last).as_secs_f32();
+        let dt = match (display, self.last_display) {
+            (Some(t), Some(prev)) if t > prev => (t - prev) as f32,
+            _ => measured,
+        }
+        .min(0.1);
+        if display.is_some() {
+            self.last_display = display;
+        }
 
         #[cfg(target_os = "macos")]
         let dt = if self.capture_frame.is_some() {
@@ -160,8 +189,8 @@ impl Core {
         use std::sync::OnceLock;
         static START: OnceLock<Instant> = OnceLock::new();
         let start = *START.get_or_init(Instant::now);
-        let Some(path) = crate::platform::engine_env("CAPTURE") else { return };
-        let at: f32 = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).unwrap_or(20.0);
+        let Some((path, at)) = &self.capture else { return };
+        let at = *at;
         #[cfg(target_os = "macos")]
         let due = match self.capture_frame {
             Some(target) => self.capture_index == target,
@@ -185,7 +214,7 @@ impl Core {
             self.frame.batches.len(),
         );
         if let Some(gfx) = self.gfx.as_mut() {
-            match gfx.capture(&self.frame, std::path::Path::new(&path)) {
+            match gfx.capture(&self.frame, std::path::Path::new(path)) {
                 Ok(()) => println!("[capture] wrote {path}"),
                 Err(e) => {
                     eprintln!("[capture] failed {path}: {e}");

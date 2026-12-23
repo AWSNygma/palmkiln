@@ -112,16 +112,20 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion |
 | `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
-| `platform` | `configure`, data directory, atomic writes, haptics, preferred frame rate, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
-| `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing, multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions |
+| `platform` | `configure`, data directory, atomic writes, haptics, preferred frame rate, render scale, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
+| `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions |
 | `app` | macOS dev host (winit): mouse as touch, keyboard, 10 fps while the window is covered, timer pacing below 60 fps |
 
 ### A frame
 
-1. The host (display link on iOS, winit redraw on the Mac) collects touches, runs them through the gesture recognizer and calls `Game::frame`.
+1. The host (display link on iOS, winit redraw on the Mac) collects touches, runs them through the gesture recognizer and calls `Game::frame`. On iOS `ctx.dt` is the time between the frames' display times, which is steadier than the time between callbacks.
 2. The game pushes sprites into the `Frame`, layer by layer.
 3. The renderer uploads every instance once and draws each layer with one instanced call.
-4. Audio runs on its own thread; the game sends it commands over a channel.
+4. Audio runs on its own thread; the game sends it commands over a channel. The callback never allocates.
+
+### Fill rate and render scale
+
+On phones the GPU's cost is mostly pixels: the terrain and blended sprites are shaded at the screen's full density (3x on most iPhones). `platform::set_render_scale(0.67)` draws a 3x iPhone at 2x, 56% fewer pixels, and Core Animation scales the image up to the screen at no cost. `ctx.screen`, `ctx.ppp`, touch positions and the safe area all follow, so a layout written in `ppp` units doesn't change. It's a good response to `platform::power_constrained()`. iOS only; the Mac host always draws at 1.
 
 Keep simulation and drawing apart in your game: a fixed-step simulation with interpolated drawing keeps it deterministic and testable without a GPU. Deadwall steps at 30 Hz and draws at 60.
 
@@ -136,6 +140,8 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_CAPTURE_AT=secs` | Capture after this many seconds of real time (default 20) |
 | `PK_CAPTURE_ISOLATE=1` | During a capture, ignore mouse and keyboard input to the window (Mac) |
 | `PK_MUTE=1` | Don't open an audio device |
+| `PK_GPU_TIMING=1` | Log the GPU time of the main pass every 2 s (`[gpu] frames=… pass avg=… p95=… max=…`); `Renderer::gpu_ms()` returns the latest |
+| `PK_RENDER_SCALE=0.25..1` | Starting value of `platform::set_render_scale` (iOS) |
 | `PK_DATA_DIR=dir` | Use this folder for saves instead of Application Support (Mac) |
 | `PK_CLOUD_DIR=dir` | Use this folder as iCloud (Mac), so two hosts with different `PK_DATA_DIR`s sync through it |
 | `PK_FAKE_NOTCH=1` | Simulate an iPhone safe area on the Mac |
@@ -162,7 +168,7 @@ iCloud and Game Center need their capabilities on your App ID and an entitlement
 
 ## Status
 
-0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. Planned next:
+0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. Planned next:
 
 - A 3D renderer (meshes, glTF, lighting) and TrueType text, already working in forks of this engine in other games.
 - A fuller keyboard map for the Mac host (today a fixed set of keys).
