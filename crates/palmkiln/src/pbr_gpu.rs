@@ -916,7 +916,17 @@ impl PbrRenderer {
                 base: m.base_color,
                 emissive: [m.emissive[0], m.emissive[1], m.emissive[2], 0.0],
                 pbr: [m.metallic, m.roughness, m.normal_scale, m.occlusion_strength],
-                alpha: [cutoff, m.unlit as u32 as f32, m.double_sided as u32 as f32, matches!(m.alpha, AlphaMode::Additive) as u32 as f32],
+                alpha: [
+                    cutoff,
+                    m.unlit as u32 as f32,
+                    m.double_sided as u32 as f32,
+                    match m.alpha {
+                        AlphaMode::Opaque => 0.0,
+                        AlphaMode::Mask(_) => 1.0,
+                        AlphaMode::Blend => 2.0,
+                        AlphaMode::Additive => 3.0,
+                    },
+                ],
                 sets: [m.base_color_tex, m.metallic_roughness_tex, m.normal_tex, m.occlusion_tex].map(|t| t.map_or(0.0, |t| t.uv_set.min(1) as f32)),
                 sets2: [m.emissive_tex.map_or(0.0, |t| t.uv_set.min(1) as f32), 0.0, 0.0, 0.0],
             };

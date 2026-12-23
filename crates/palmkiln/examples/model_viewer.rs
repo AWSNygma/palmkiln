@@ -24,6 +24,7 @@
 //! | `PK_GROUND=0` | No ground |
 //! | `PK_MORPH=3:1.0` | Force morph target 3 of every morphing mesh to weight 1 |
 //! | `PK_PBR_SCALE=0.7` | Render the 3D view at this fraction of the screen |
+//! | `PK_OPACITY=0.5`, `PK_FLASH=0.6`, `PK_TINT=1,0.4,0.4`, `PK_UNLIT=1`, `PK_HIDE=3` | Draw options for every model (`PK_HIDE`: mesh mask) |
 
 use palmkiln::anim::Pose;
 use palmkiln::font::Font;
@@ -389,7 +390,21 @@ impl Game for Viewer {
                 }
             }
             let m = Mat4::from_translation(spot(i)) * sh.place;
-            s.draw_model(&sh.model, m, &DrawOpts { pose: Some(&sh.pose), variant: sh.variant, ..Default::default() });
+            let tint = flag("TINT").map(|v| {
+                let c: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                [c.first().copied().unwrap_or(1.0), c.get(1).copied().unwrap_or(1.0), c.get(2).copied().unwrap_or(1.0), 1.0]
+            });
+            let opts = DrawOpts {
+                pose: Some(&sh.pose),
+                variant: sh.variant,
+                opacity: flag_f("OPACITY", 1.0),
+                flash: flag_f("FLASH", 0.0),
+                tint: tint.unwrap_or([1.0; 4]),
+                unlit: flag("UNLIT").is_some(),
+                hidden_meshes: flag_f("HIDE", 0.0) as u64,
+                ..Default::default()
+            };
+            s.draw_model(&sh.model, m, &opts);
         }
         if flag("FIRE").is_some() {
             let p = Vec3::new(extent * 0.9, 0.0, extent * 0.6);
