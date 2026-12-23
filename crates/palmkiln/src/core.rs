@@ -1,7 +1,7 @@
 //! Platform-neutral frame loop shared by the iOS (UIKit) and macOS (winit) hosts.
 
 use crate::gfx::Renderer;
-use crate::input::{Gesture, GestureRecognizer, V2};
+use crate::input::{Gesture, GestureRecognizer, Keyboard, Mouse, V2};
 use crate::sprite::Frame;
 use std::time::Instant;
 
@@ -14,7 +14,8 @@ pub struct Insets {
     pub bottom: f32,
 }
 
-/// Keyboard keys used by the desktop dev build (no keyboard on iPhone).
+/// Keyboard keys used by the desktop dev build (no keyboard on iPhone). A fixed set kept
+/// for games that match on it; [`Ctx::keyboard`] has every key, modifiers and typed text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Space,
@@ -44,6 +45,13 @@ pub struct Ctx<'a> {
     pub keys: &'a [Key],
     /// Desktop only: cursor position when no button is held.
     pub hover: Option<V2>,
+    /// Two-finger rotation since the last frame, radians, counter-clockwise positive (Mac:
+    /// trackpad rotation or Alt+scroll). Pivot on the `Gesture::Pinch` centre.
+    pub twist: f32,
+    /// Mac host: every key, held keys, modifiers and typed text. Empty on iOS.
+    pub keyboard: &'a Keyboard,
+    /// Mac host: cursor, wheel, buttons and right-drag. Default on iOS.
+    pub mouse: Mouse,
 }
 
 pub trait Game: 'static {
@@ -60,6 +68,8 @@ pub struct Core {
     pub gfx: Option<Renderer>,
     pub gestures: GestureRecognizer,
     pub keys: Vec<Key>,
+    pub keyboard: Keyboard,
+    pub mouse: Mouse,
     pub hover: Option<V2>,
     pub ppp: f32,
     pub safe: Insets,
@@ -85,6 +95,8 @@ impl Core {
             gfx: None,
             gestures: GestureRecognizer::new(ppp),
             keys: Vec::new(),
+            keyboard: Keyboard::default(),
+            mouse: Mouse::default(),
             hover: None,
             ppp,
             safe: Insets::default(),
@@ -155,6 +167,7 @@ impl Core {
         self.gestures.update();
         std::mem::swap(&mut self.scratch, &mut self.gestures.out);
         let keys = std::mem::take(&mut self.keys);
+        let twist = self.gestures.take_twist();
         let (w, h) = gfx.size();
         let mut ctx = Ctx {
             gfx,
@@ -165,6 +178,9 @@ impl Core {
             gestures: &self.scratch,
             keys: &keys,
             hover: self.hover,
+            twist,
+            keyboard: &self.keyboard,
+            mouse: self.mouse,
         };
         if !self.initialized {
             self.game.init(&mut ctx);
@@ -181,6 +197,8 @@ impl Core {
 
         self.capture_if_due();
         self.scratch.clear();
+        self.keyboard.end_frame();
+        self.mouse.end_frame();
     }
 
     /// `PK_CAPTURE=path [PK_CAPTURE_AT=seconds]`: write one offscreen frame

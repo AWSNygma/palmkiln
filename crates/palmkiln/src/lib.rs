@@ -48,7 +48,7 @@ pub use core::{Ctx, Game, Insets, Key};
 pub use ios::run;
 pub use camera::Camera2D;
 pub use gfx::{Filter, Renderer};
-pub use input::{Gesture, V2};
+pub use input::{Gesture, KeyCode, Keyboard, Mods, Mouse, V2};
 pub use platform::{configure, Config};
 pub use sprite::{Cam, Frame, Rgba, Sprite, TerrainDraw, TexId, Uv};
 #[cfg(feature = "3d")]

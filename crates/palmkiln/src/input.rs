@@ -7,8 +7,11 @@
 //! | Drag (one finger)       | pan camera, drag build ghost        |
 //! | LongPress, then drag    | box-select units                    |
 //! | Pinch (two fingers)     | zoom + pan                          |
+//! | Twist (two fingers)     | rotate (`twist`, read through `Ctx::twist`) |
 //!
 //! Positions are physical pixels, matching the UI camera.
+//!
+//! The Mac host also fills a [`Keyboard`] and a [`Mouse`] (`Ctx::keyboard`, `Ctx::mouse`).
 
 use std::time::Instant;
 
@@ -73,7 +76,8 @@ enum State {
     Pending { id: u64, start: V2, t0: Instant },
     LongHeld { id: u64, start: V2 },
     Dragging { id: u64, last: V2, long: bool },
-    Pinching { a: u64, b: u64, center: V2, dist: f32 },
+    /// `angle`: direction from finger `a` to `b` (radians, y down), for the twist.
+    Pinching { a: u64, b: u64, center: V2, dist: f32, angle: f32 },
     WaitAllUp,
 }
 
@@ -82,6 +86,10 @@ pub struct GestureRecognizer {
     state: State,
     last_tap: Option<(Instant, V2)>,
     pub out: Vec<Gesture>,
+    /// Two-finger rotation since the last frame in radians, counter-clockwise on screen
+    /// positive. A separate value rather than a `Gesture` variant so that games matching
+    /// every `Gesture` keep compiling. `Core` moves it into `Ctx::twist` each frame.
+    pub twist: f32,
     /// Movement threshold in pixels before a touch becomes a drag.
     pub slop: f32,
     pub long_press_secs: f32,
@@ -95,6 +103,7 @@ impl GestureRecognizer {
             state: State::Idle,
             last_tap: None,
             out: Vec::new(),
+            twist: 0.0,
             slop: 10.0 * pixels_per_point,
             long_press_secs: 0.35,
             double_tap_secs: 0.3,
@@ -118,7 +127,7 @@ impl GestureRecognizer {
                     self.out.push(Gesture::Cancel);
                 }
                 let a = self.pos(first).unwrap_or(p);
-                self.state = State::Pinching { a: first, b: id, center: (a + p) * 0.5, dist: a.dist(p).max(1.0) };
+                self.state = State::Pinching { a: first, b: id, center: (a + p) * 0.5, dist: a.dist(p).max(1.0), angle: angle(a, p) };
             }
             State::Pinching { .. } | State::WaitAllUp => {}
         }
@@ -157,12 +166,16 @@ impl GestureRecognizer {
                 self.out.push(Gesture::Drag { pos: p, delta: p - last, long });
                 self.state = State::Dragging { id, last: p, long };
             }
-            State::Pinching { a, b, center, dist } if a == id || b == id => {
+            State::Pinching { a, b, center, dist, angle: old } if a == id || b == id => {
                 let (Some(pa), Some(pb)) = (self.pos(a), self.pos(b)) else { return };
                 let c = (pa + pb) * 0.5;
                 let d = pa.dist(pb).max(1.0);
                 self.out.push(Gesture::Pinch { center: c, scale: d / dist, pan: c - center });
-                self.state = State::Pinching { a, b, center: c, dist: d };
+                // Fingers closer than the slop give a noisy angle; hold it until they separate.
+                let new = if d > self.slop { angle(pa, pb) } else { old };
+                // y is down, so a clockwise-looking turn increases atan2: negate for CCW positive.
+                self.twist -= wrap_angle(new - old);
+                self.state = State::Pinching { a, b, center: c, dist: d, angle: new };
             }
             _ => {}
         }
@@ -226,8 +239,172 @@ impl GestureRecognizer {
         self.out.push(Gesture::PinchEnd);
     }
 
+    /// Trackpad or Alt+wheel rotation on the Mac host (radians, counter-clockwise positive).
+    pub fn twist_by(&mut self, radians: f32) {
+        self.twist += radians;
+    }
+
+    /// The twist since the last call, and reset it (`Core` calls this once per frame).
+    pub fn take_twist(&mut self) -> f32 {
+        std::mem::take(&mut self.twist)
+    }
+
     pub fn active_touches(&self) -> usize {
         self.touches.len()
+    }
+}
+
+fn angle(a: V2, b: V2) -> f32 {
+    (b.y - a.y).atan2(b.x - a.x)
+}
+
+/// `a` wrapped into -pi..pi.
+fn wrap_angle(a: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    a - TAU * ((a + PI) / TAU).floor()
+}
+
+// ---------------------------------------------------------------- keyboard and mouse
+
+/// A key on a hardware keyboard (the Mac dev host). Physical positions on a US layout:
+/// `Equal` is the `=`/`+` key, `Minus` the `-`/`_` key. Read typed characters, which follow
+/// the layout and Shift, from `Keyboard::text`. New keys may be added in any release, so a
+/// `match` needs a `_` arm.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum KeyCode {
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    Left, Right, Up, Down,
+    Space, Enter, Escape, Tab, Backspace, Delete, Home, End, PageUp, PageDown,
+    Minus, Equal, Comma, Period, Slash, Backslash, Semicolon, Quote, Backquote, BracketLeft, BracketRight,
+    NumpadAdd, NumpadSubtract, NumpadEnter,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    Shift, Control, Alt, Super,
+}
+
+impl KeyCode {
+    /// The letter key for `'a'..='z'` or `'A'..='Z'`, the digit key for `'0'..='9'`.
+    pub fn from_char(c: char) -> Option<KeyCode> {
+        const LETTERS: [KeyCode; 26] = {
+            use KeyCode::*;
+            [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z]
+        };
+        const DIGITS: [KeyCode; 10] = {
+            use KeyCode::*;
+            [Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9]
+        };
+        match c {
+            'a'..='z' => Some(LETTERS[c as usize - 'a' as usize]),
+            'A'..='Z' => Some(LETTERS[c as usize - 'A' as usize]),
+            '0'..='9' => Some(DIGITS[c as usize - '0' as usize]),
+            _ => None,
+        }
+    }
+}
+
+/// Modifier keys held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    /// Command on the Mac.
+    pub cmd: bool,
+}
+
+/// One key press (or auto-repeat) this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyPress {
+    pub code: KeyCode,
+    /// Modifiers held when the key went down.
+    pub mods: Mods,
+    /// An auto-repeat of a held key.
+    pub repeat: bool,
+}
+
+/// Keyboard state for a frame: presses since the last frame, keys held now, modifiers and
+/// typed text. Empty on iOS. The older `Ctx::keys` (a fixed set of `Key`s) still works.
+#[derive(Clone, Debug, Default)]
+pub struct Keyboard {
+    /// Presses and auto-repeats since the last frame, in order.
+    pub presses: Vec<KeyPress>,
+    /// Characters typed since the last frame (layout and Shift applied; no control characters).
+    pub text: String,
+    pub mods: Mods,
+    held: [u64; 2],
+}
+
+impl Keyboard {
+    /// `code` went down this frame (not counting auto-repeat).
+    pub fn pressed(&self, code: KeyCode) -> bool {
+        self.presses.iter().any(|p| p.code == code && !p.repeat)
+    }
+
+    /// `code` went down or auto-repeated this frame.
+    pub fn pressed_or_repeated(&self, code: KeyCode) -> bool {
+        self.presses.iter().any(|p| p.code == code)
+    }
+
+    /// `code` is held down now.
+    pub fn held(&self, code: KeyCode) -> bool {
+        let i = code as usize;
+        self.held[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    /// Record a key going down (`repeat`: auto-repeat) or up. Hosts call this.
+    pub fn key(&mut self, code: KeyCode, down: bool, repeat: bool) {
+        let i = code as usize;
+        let bit = 1u64 << (i % 64);
+        if down {
+            self.held[i / 64] |= bit;
+            self.presses.push(KeyPress { code, mods: self.mods, repeat });
+        } else {
+            self.held[i / 64] &= !bit;
+        }
+    }
+
+    /// Forget held keys (the window lost focus, so their releases won't arrive).
+    pub fn release_all(&mut self) {
+        self.held = [0; 2];
+        self.mods = Mods::default();
+    }
+
+    /// Start a new frame: drop this frame's presses and text, keep what is held.
+    pub fn end_frame(&mut self) {
+        self.presses.clear();
+        self.text.clear();
+    }
+}
+
+/// Mouse state for a frame on the Mac host (iOS: always the default). The left button is
+/// also a finger for the gesture recognizer, and the wheel still zooms through
+/// `Gesture::Pinch`; this is the raw input for games that want more.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mouse {
+    /// Cursor position in drawable pixels, while it is over the window.
+    pub pos: Option<V2>,
+    /// Scroll since the last frame in drawable pixels, as winit reports it: positive values
+    /// mean the content should move right and down. Wheel lines count as 40 points.
+    pub wheel: V2,
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+    /// Right button went down or up this frame.
+    pub right_pressed: bool,
+    pub right_released: bool,
+    /// Cursor movement while the right button is held, since the last frame (right-drag).
+    pub right_drag: V2,
+}
+
+impl Mouse {
+    /// Start a new frame: keep position and buttons, clear the per-frame values.
+    pub fn end_frame(&mut self) {
+        self.wheel = V2::default();
+        self.right_pressed = false;
+        self.right_released = false;
+        self.right_drag = V2::default();
     }
 }
 
@@ -265,5 +442,44 @@ mod tests {
         g.touch_up(2, V2::new(200.0, 0.0), false);
         g.touch_up(1, V2::new(0.0, 0.0), false);
         assert!(g.out.contains(&Gesture::PinchEnd));
+    }
+
+    #[test]
+    fn twist_is_counter_clockwise_positive() {
+        let mut g = GestureRecognizer::new(1.0);
+        g.touch_down(1, V2::new(0.0, 0.0));
+        g.touch_down(2, V2::new(100.0, 0.0));
+        // Finger 2 moves up the screen (y down): a counter-clockwise turn of 45 degrees.
+        g.touch_move(2, V2::new(100.0, -100.0));
+        let t = g.take_twist();
+        assert!((t - std::f32::consts::FRAC_PI_4).abs() < 1e-4, "{t}");
+        assert_eq!(g.take_twist(), 0.0);
+        // Across the -pi/pi seam: no jump of a full turn.
+        g.touch_move(2, V2::new(-100.0, -1.0));
+        g.touch_move(2, V2::new(-100.0, 1.0));
+        let t = g.take_twist();
+        assert!(t > 0.0 && t < std::f32::consts::PI, "{t}");
+        // Pinch still reported as before.
+        assert!(g.out.iter().any(|e| matches!(e, Gesture::Pinch { .. })));
+    }
+
+    #[test]
+    fn keyboard_tracks_presses_and_held_keys() {
+        let mut k = Keyboard::default();
+        k.mods.shift = true;
+        k.key(KeyCode::Equal, true, false);
+        k.key(KeyCode::Right, true, false);
+        k.key(KeyCode::Right, true, true);
+        assert!(k.pressed(KeyCode::Equal) && k.presses[0].mods.shift);
+        assert!(k.held(KeyCode::Right) && k.held(KeyCode::Equal) && !k.held(KeyCode::Left));
+        k.end_frame();
+        assert!(!k.pressed(KeyCode::Equal) && k.held(KeyCode::Equal));
+        k.key(KeyCode::Equal, false, false);
+        assert!(!k.held(KeyCode::Equal));
+        // Codes past 64 use the second word.
+        k.key(KeyCode::Super, true, false);
+        assert!(k.held(KeyCode::Super));
+        assert_eq!(KeyCode::from_char('q'), Some(KeyCode::Q));
+        assert_eq!(KeyCode::from_char('7'), Some(KeyCode::Digit7));
     }
 }

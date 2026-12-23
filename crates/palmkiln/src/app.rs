@@ -1,9 +1,12 @@
 //! macOS dev host (winit). The mouse emulates one finger (shift+drag =
-//! long-press drag), the scroll wheel emulates pinch. iOS uses `ios.rs`.
+//! long-press drag), the scroll wheel and trackpad pinch emulate pinch, trackpad rotation
+//! and Alt+scroll emulate the two-finger twist. Every key, the wheel and the right button
+//! also reach the game raw (`Ctx::keyboard`, `Ctx::mouse`). `PK_DEVICE=WxH@S` draws at a
+//! device's resolution in a window scaled to fit. iOS uses `ios.rs`.
 
 use crate::core::{Core, Game, Insets, Key};
 use crate::gfx::Renderer;
-use crate::input::V2;
+use crate::input::{KeyCode as K, V2};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -13,6 +16,38 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const MOUSE_ID: u64 = u64::MAX;
+/// Points per wheel line in `Mouse::wheel` (macOS scrolls about this far per notch).
+const WHEEL_LINE_PT: f32 = 40.0;
+
+/// `PK_DEVICE=WxH@S`: draw as a device with a `W` x `H` pixel drawable at `S` pixels per
+/// point, with `PK_DEVICE_SAFE=left,top,right,bottom` insets in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Device {
+    w: u32,
+    h: u32,
+    ppp: f32,
+    safe: [f32; 4],
+}
+
+fn parse_device(spec: &str, safe: Option<&str>) -> Result<Device, String> {
+    let bad = || format!("PK_DEVICE={spec}: expected WIDTHxHEIGHT@SCALE, e.g. 2622x1206@3");
+    let (size, ppp) = spec.split_once('@').ok_or_else(bad)?;
+    let (w, h) = size.split_once('x').ok_or_else(bad)?;
+    let (w, h): (u32, u32) = (w.trim().parse().map_err(|_| bad())?, h.trim().parse().map_err(|_| bad())?);
+    let ppp: f32 = ppp.trim().parse().map_err(|_| bad())?;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || !(0.5..=4.0).contains(&ppp) {
+        return Err(bad());
+    }
+    let mut ins = [0.0f32; 4];
+    if let Some(safe) = safe {
+        let v: Vec<f32> = safe.split(',').map(|v| v.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| format!("PK_DEVICE_SAFE={safe}: expected left,top,right,bottom in points"))?;
+        if v.len() != 4 {
+            return Err(format!("PK_DEVICE_SAFE={safe}: expected four numbers"));
+        }
+        ins.copy_from_slice(&v);
+    }
+    Ok(Device { w, h, ppp, safe: ins })
+}
 /// Frame rate while the window is covered, minimised or on another Space. The game keeps
 /// running (slowly) instead of spinning a core: with the window hidden, presenting no longer
 /// waits for the display, so an unpaced host draws as fast as it can (100% of a core).
@@ -22,9 +57,14 @@ struct Host {
     core: Core,
     title: String,
     window: Option<Arc<Window>>,
+    /// Cursor in drawable pixels.
     mouse: V2,
     mouse_down: bool,
     mods: ModifiersState,
+    /// `PK_DEVICE` emulation: the drawable keeps the device's size whatever the window's.
+    device: Option<Device>,
+    /// Window size in physical pixels, to map the cursor onto an emulated drawable.
+    window_px: (u32, u32),
     capture_isolated: bool,
     /// macOS reports the window covered (`WindowEvent::Occluded`).
     occluded: bool,
@@ -63,23 +103,86 @@ fn map_key(k: KeyCode) -> Option<Key> {
     })
 }
 
+/// Physical key to `input::KeyCode` (US layout positions).
+fn map_code(k: KeyCode) -> Option<K> {
+    Some(match k {
+        KeyCode::KeyA => K::A, KeyCode::KeyB => K::B, KeyCode::KeyC => K::C, KeyCode::KeyD => K::D,
+        KeyCode::KeyE => K::E, KeyCode::KeyF => K::F, KeyCode::KeyG => K::G, KeyCode::KeyH => K::H,
+        KeyCode::KeyI => K::I, KeyCode::KeyJ => K::J, KeyCode::KeyK => K::K, KeyCode::KeyL => K::L,
+        KeyCode::KeyM => K::M, KeyCode::KeyN => K::N, KeyCode::KeyO => K::O, KeyCode::KeyP => K::P,
+        KeyCode::KeyQ => K::Q, KeyCode::KeyR => K::R, KeyCode::KeyS => K::S, KeyCode::KeyT => K::T,
+        KeyCode::KeyU => K::U, KeyCode::KeyV => K::V, KeyCode::KeyW => K::W, KeyCode::KeyX => K::X,
+        KeyCode::KeyY => K::Y, KeyCode::KeyZ => K::Z,
+        KeyCode::Digit0 | KeyCode::Numpad0 => K::Digit0, KeyCode::Digit1 | KeyCode::Numpad1 => K::Digit1,
+        KeyCode::Digit2 | KeyCode::Numpad2 => K::Digit2, KeyCode::Digit3 | KeyCode::Numpad3 => K::Digit3,
+        KeyCode::Digit4 | KeyCode::Numpad4 => K::Digit4, KeyCode::Digit5 | KeyCode::Numpad5 => K::Digit5,
+        KeyCode::Digit6 | KeyCode::Numpad6 => K::Digit6, KeyCode::Digit7 | KeyCode::Numpad7 => K::Digit7,
+        KeyCode::Digit8 | KeyCode::Numpad8 => K::Digit8, KeyCode::Digit9 | KeyCode::Numpad9 => K::Digit9,
+        KeyCode::ArrowLeft => K::Left, KeyCode::ArrowRight => K::Right, KeyCode::ArrowUp => K::Up, KeyCode::ArrowDown => K::Down,
+        KeyCode::Space => K::Space, KeyCode::Enter => K::Enter, KeyCode::Escape => K::Escape, KeyCode::Tab => K::Tab,
+        KeyCode::Backspace => K::Backspace, KeyCode::Delete => K::Delete, KeyCode::Home => K::Home, KeyCode::End => K::End,
+        KeyCode::PageUp => K::PageUp, KeyCode::PageDown => K::PageDown,
+        KeyCode::Minus => K::Minus, KeyCode::Equal => K::Equal, KeyCode::Comma => K::Comma, KeyCode::Period => K::Period,
+        KeyCode::Slash => K::Slash, KeyCode::Backslash => K::Backslash, KeyCode::Semicolon => K::Semicolon,
+        KeyCode::Quote => K::Quote, KeyCode::Backquote => K::Backquote,
+        KeyCode::BracketLeft => K::BracketLeft, KeyCode::BracketRight => K::BracketRight,
+        KeyCode::NumpadAdd => K::NumpadAdd, KeyCode::NumpadSubtract => K::NumpadSubtract, KeyCode::NumpadEnter => K::NumpadEnter,
+        KeyCode::F1 => K::F1, KeyCode::F2 => K::F2, KeyCode::F3 => K::F3, KeyCode::F4 => K::F4,
+        KeyCode::F5 => K::F5, KeyCode::F6 => K::F6, KeyCode::F7 => K::F7, KeyCode::F8 => K::F8,
+        KeyCode::F9 => K::F9, KeyCode::F10 => K::F10, KeyCode::F11 => K::F11, KeyCode::F12 => K::F12,
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => K::Shift,
+        KeyCode::ControlLeft | KeyCode::ControlRight => K::Control,
+        KeyCode::AltLeft | KeyCode::AltRight => K::Alt,
+        KeyCode::SuperLeft | KeyCode::SuperRight => K::Super,
+        _ => return None,
+    })
+}
+
+impl Host {
+    /// Window pixels to drawable pixels (they differ only under `PK_DEVICE`).
+    fn to_drawable(&self, x: f64, y: f64) -> V2 {
+        match self.device {
+            Some(d) if self.window_px.0 > 0 && self.window_px.1 > 0 => V2::new(
+                (x * d.w as f64 / self.window_px.0 as f64) as f32,
+                (y * d.h as f64 / self.window_px.1 as f64) as f32,
+            ),
+            _ => V2::new(x as f32, y as f32),
+        }
+    }
+}
+
 impl ApplicationHandler for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
         }
-        // Same point size as a 6.1" iPhone in landscape.
+        // Same point size as a 6.1" iPhone in landscape, or the emulated device's points
+        // scaled down to fit a laptop screen.
+        let (lw, lh) = match self.device {
+            Some(d) => {
+                let (pw, ph) = (d.w as f64 / d.ppp as f64, d.h as f64 / d.ppp as f64);
+                let fit = (1280.0 / pw).min(800.0 / ph).min(1.0);
+                (pw * fit, ph * fit)
+            }
+            None => (852.0, 393.0),
+        };
         let attrs = Window::default_attributes()
             .with_title(self.title.clone())
-            .with_inner_size(winit::dpi::LogicalSize::new(852.0, 393.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(lw, lh));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         let size = window.inner_size();
+        self.window_px = (size.width, size.height);
+        let (dw, dh) = self.device.map_or((size.width, size.height), |d| (d.w, d.h));
         let w2 = window.clone();
-        self.core.gfx = Some(Renderer::new(move |inst| inst.create_surface(w2).expect("surface"), size.width, size.height));
-        let s = window.scale_factor() as f32;
+        self.core.gfx = Some(Renderer::new(move |inst| inst.create_surface(w2).expect("surface"), dw, dh));
+        let s = self.device.map_or(window.scale_factor() as f32, |d| d.ppp);
         self.core.ppp = s;
         self.core.gestures = crate::input::GestureRecognizer::new(s);
-        if crate::platform::engine_env("FAKE_NOTCH").is_some() {
+        if let Some(d) = self.device {
+            let [l, t, r, b] = d.safe;
+            self.core.safe = Insets { left: l * s, top: t * s, right: r * s, bottom: b * s };
+            println!("[device] drawable={}x{} ppp={} safe={:?} window={}x{}", d.w, d.h, d.ppp, d.safe, size.width, size.height);
+        } else if crate::platform::engine_env("FAKE_NOTCH").is_some() {
             // Emulate iPhone landscape safe area for layout testing.
             self.core.safe = Insets { left: 59.0 * s, top: 0.0, right: 59.0 * s, bottom: 21.0 * s };
         }
@@ -121,6 +224,8 @@ impl ApplicationHandler for Host {
                 | WindowEvent::CursorMoved { .. }
                 | WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
+                | WindowEvent::PinchGesture { .. }
+                | WindowEvent::RotationGesture { .. }
                 | WindowEvent::KeyboardInput { .. } => return,
 
                 WindowEvent::CloseRequested => {
@@ -159,11 +264,21 @@ impl ApplicationHandler for Host {
                 event_loop.exit();
             }
             WindowEvent::Resized(s) => {
+                self.window_px = (s.width, s.height);
+                // Under PK_DEVICE the drawable keeps the device's size (configuring again
+                // resets the layer's drawable, which AppKit may have changed with the window).
+                let (w, h) = self.device.map_or((s.width, s.height), |d| (d.w, d.h));
                 if let Some(gfx) = self.core.gfx.as_mut() {
-                    gfx.resize(s.width, s.height);
+                    gfx.resize(w, h);
                 }
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.core.ppp = scale_factor as f32,
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if self.device.is_none() {
+                    self.core.ppp = scale_factor as f32;
+                }
+            }
+            WindowEvent::Focused(false) => self.core.keyboard.release_all(),
+            WindowEvent::CursorLeft { .. } => self.core.mouse.pos = None,
             WindowEvent::RedrawRequested => {
                 self.core.hover = if self.capture_isolated || self.mouse_down {
                     None
@@ -203,42 +318,100 @@ impl ApplicationHandler for Host {
                     TouchPhase::Cancelled => g.touch_up(t.id, p, true),
                 }
             }
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
-            WindowEvent::CursorMoved { position, .. } => {
-                self.mouse = V2::new(position.x as f32, position.y as f32);
-                if self.mouse_down {
-                    g.touch_move(MOUSE_ID, self.mouse);
-                }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                let km = &mut self.core.keyboard.mods;
+                km.shift = self.mods.shift_key();
+                km.ctrl = self.mods.control_key();
+                km.alt = self.mods.alt_key();
+                km.cmd = self.mods.super_key();
             }
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => match state {
-                ElementState::Pressed => {
-                    self.mouse_down = true;
-                    if self.mods.shift_key() {
-                        g.touch_down_long(MOUSE_ID, self.mouse);
-                    } else {
-                        g.touch_down(MOUSE_ID, self.mouse);
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = self.to_drawable(position.x, position.y);
+                let m = &mut self.core.mouse;
+                if m.right {
+                    if let Some(old) = m.pos {
+                        m.right_drag = m.right_drag + (p - old);
                     }
                 }
-                ElementState::Released => {
-                    self.mouse_down = false;
-                    g.touch_up(MOUSE_ID, self.mouse, false);
+                m.pos = Some(p);
+                self.mouse = p;
+                if self.mouse_down {
+                    self.core.gestures.touch_move(MOUSE_ID, p);
                 }
-            },
-            WindowEvent::MouseWheel { delta, .. } => {
-                let s = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => 1.12f32.powf(y),
-                    MouseScrollDelta::PixelDelta(p) => (p.y as f32 * 0.004).exp(),
-                };
-                g.wheel(self.mouse, s);
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat => {
-                    if let PhysicalKey::Code(code) = event.physical_key {
+            WindowEvent::MouseInput { state, button, .. } => {
+                let down = state == ElementState::Pressed;
+                let m = &mut self.core.mouse;
+                match button {
+                    MouseButton::Left => {
+                        m.left = down;
+                        self.mouse_down = down;
+                        if !down {
+                            g.touch_up(MOUSE_ID, self.mouse, false);
+                        } else if self.mods.shift_key() {
+                            g.touch_down_long(MOUSE_ID, self.mouse);
+                        } else {
+                            g.touch_down(MOUSE_ID, self.mouse);
+                        }
+                    }
+                    MouseButton::Right => {
+                        m.right = down;
+                        if down {
+                            m.right_pressed = true;
+                        } else {
+                            m.right_released = true;
+                        }
+                    }
+                    MouseButton::Middle => m.middle = down,
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let ppp = self.core.ppp;
+                let (wheel, s) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (V2::new(x, y) * (WHEEL_LINE_PT * ppp), 1.12f32.powf(y)),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let d = self.to_drawable(p.x, p.y);
+                        (d, (p.y as f32 * 0.004).exp())
+                    }
+                };
+                self.core.mouse.wheel = self.core.mouse.wheel + wheel;
+                if self.mods.alt_key() {
+                    // Alt+scroll: twist, 15 degrees a wheel line.
+                    self.core.gestures.twist_by(wheel.y / (WHEEL_LINE_PT * ppp) * 15f32.to_radians());
+                } else {
+                    self.core.gestures.wheel(self.mouse, s);
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } if delta.is_finite() => {
+                g.wheel(self.mouse, (1.0 + delta as f32).max(0.1));
+            }
+            WindowEvent::RotationGesture { delta, .. } if delta.is_finite() => {
+                // winit: degrees, counter-clockwise positive, as `Ctx::twist`.
+                g.twist_by(delta.to_radians());
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if down && !event.repeat {
                         if let Some(k) = map_key(code) {
                             self.core.keys.push(k);
                         }
                     }
+                    if let Some(k) = map_code(code) {
+                        self.core.keyboard.key(k, down, event.repeat);
+                    }
                 }
+                if down {
+                    if let Some(t) = &event.text {
+                        // Typed characters only; Cmd shortcuts are not text.
+                        if !self.mods.super_key() {
+                            self.core.keyboard.text.extend(t.chars().filter(|c| !c.is_control()));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -253,13 +426,21 @@ pub fn run<G: Game>(title: &str, game: G) {
         println!("[capture] isolated");
     }
 
+    let device = crate::platform::engine_env("DEVICE").map(|spec| {
+        parse_device(&spec, crate::platform::engine_env("DEVICE_SAFE").as_deref()).unwrap_or_else(|e| {
+            eprintln!("[device] {e}");
+            std::process::exit(2);
+        })
+    });
     let mut host = Host {
-        core: Core::new(Box::new(game), 2.0),
+        core: Core::new(Box::new(game), device.map_or(2.0, |d| d.ppp)),
         title: title.to_string(),
         window: None,
         mouse: V2::default(),
         mouse_down: false,
         mods: ModifiersState::empty(),
+        device,
+        window_px: (0, 0),
         capture_isolated,
         occluded: false,
         next_frame: None,
@@ -273,5 +454,20 @@ pub fn run<G: Game>(title: &str, game: G) {
         // A returned event loop therefore did not complete its contract.
         eprintln!("[capture] abort reason=event_loop_returned");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_spec_parses() {
+        let d = parse_device("2622x1206@3", Some("62, 0, 62, 21")).unwrap();
+        assert_eq!(d, Device { w: 2622, h: 1206, ppp: 3.0, safe: [62.0, 0.0, 62.0, 21.0] });
+        assert_eq!(parse_device("2732x2048@2", None).unwrap().safe, [0.0; 4]);
+        assert!(parse_device("2622x1206", None).is_err());
+        assert!(parse_device("0x10@2", None).is_err());
+        assert!(parse_device("10x10@2", Some("1,2,3")).is_err());
     }
 }
