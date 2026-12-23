@@ -8,9 +8,20 @@
 //!   once from turning into noise (and bounds CPU).
 //! - Procedural music runs inside the callback and follows an `intensity`
 //!   parameter the game sets from what's happening (calm, wave incoming, fight).
+//! - Sounds and music can also come from files ([`Clip`]: WAV, and FLAC with feature
+//!   `flac`), mono or stereo, at any sample rate. Clips are added at run time
+//!   (`Audio::add_clip`), and music tracks loop and crossfade (`Audio::play_music`).
+//!   The procedural score is one of the music sources, and the one playing at start.
+//!
+//! Music from files is decoded into memory (16-bit), not streamed. Measured on an M-series
+//! Mac with Hivebreakers' tracks (53 s and 38 s, 44.1 kHz stereo): 9.4 + 6.8 MB decoded
+//! (10.2 + 7.4 MB resampled to 48 kHz) against 1.6 + 1.8 MB as FLAC; decoding takes 33 and
+//! 24 ms, resampling 87 and 62 ms, once, on a worker thread. A game that keeps only the
+//! playing track loaded holds about 10 MB a minute of music. Streaming would save that but
+//! needs a decoder thread and a lock-free ring feeding the callback; not worth it at this size.
 
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 
 pub const BANK_RATE: u32 = 44_100;
 const MAX_VOICES: usize = 40;
@@ -26,8 +37,273 @@ pub struct Sound {
     pub base_gain: f32,
 }
 
+/// Clips the mixer can hold at once (its table is allocated up front).
+pub const MAX_CLIPS: usize = 1024;
+/// Music sources sounding at once (the new track and those still fading out).
+const MAX_TRACKS: usize = 4;
+
+/// A clip added with [`Audio::add_clip`] (or [`OfflineMix::add_clip`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClipId(pub u32);
+
+/// What the music bus plays (`Audio::play_music`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MusicSource {
+    /// The procedural score (`set_music` sets its intensity and mood). Plays at start.
+    Synth,
+    /// A clip, looped or once.
+    Clip { id: ClipId, looped: bool },
+    Silence,
+}
+
+/// Decoded audio: interleaved 16-bit samples, mono or stereo, at `rate`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clip {
+    /// 1 or 2.
+    pub channels: u8,
+    pub rate: u32,
+    pub samples: Vec<i16>,
+}
+
+impl Clip {
+    /// From interleaved float samples in -1..1 (clamped).
+    pub fn from_f32(channels: u8, rate: u32, samples: &[f32]) -> Clip {
+        assert!(channels == 1 || channels == 2, "mono or stereo");
+        Clip { channels, rate, samples: samples.iter().map(|&v| f32_to_i16(v)).collect() }
+    }
+
+    /// Frames (samples per channel).
+    pub fn frames(&self) -> usize {
+        self.samples.len() / self.channels.max(1) as usize
+    }
+
+    pub fn duration(&self) -> f32 {
+        self.frames() as f32 / self.rate.max(1) as f32
+    }
+
+    /// Bytes of sample data.
+    pub fn bytes(&self) -> usize {
+        self.samples.len() * 2
+    }
+
+    /// WAV or FLAC, by the file's first bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Clip, String> {
+        if bytes.starts_with(b"RIFF") || bytes.starts_with(b"RIFX") {
+            return Self::from_wav(bytes);
+        }
+        if bytes.starts_with(b"fLaC") {
+            #[cfg(feature = "flac")]
+            return Self::from_flac(bytes);
+            #[cfg(not(feature = "flac"))]
+            return Err("FLAC needs palmkiln's `flac` feature".into());
+        }
+        Err("not a WAV or FLAC file".into())
+    }
+
+    /// A RIFF WAVE file: PCM 8, 16, 24 or 32-bit, or float 32 or 64-bit, including
+    /// `WAVE_FORMAT_EXTENSIBLE`. Channels past the second are dropped; 24 and 32-bit samples are
+    /// rounded to 16 bits.
+    pub fn from_wav(bytes: &[u8]) -> Result<Clip, String> {
+        if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+            return Err("not a RIFF WAVE file".into());
+        }
+        let u16le = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let u32le = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let mut fmt: Option<(u16, u16, u32, u16, u16)> = None;
+        let mut data: Option<&[u8]> = None;
+        let mut o = 12;
+        while o + 8 <= bytes.len() {
+            let id = &bytes[o..o + 4];
+            // Streamed WAVs leave sizes at 0 or 0xFFFFFFFF; clamp to the file.
+            let size = (u32le(bytes, o + 4) as usize).min(bytes.len() - o - 8);
+            let body = &bytes[o + 8..o + 8 + size];
+            match id {
+                b"fmt " if size >= 16 => {
+                    let mut tag = u16le(body, 0);
+                    if tag == 0xFFFE && size >= 26 {
+                        tag = u16le(body, 24); // first two bytes of the subformat GUID
+                    }
+                    fmt = Some((tag, u16le(body, 2), u32le(body, 4), u16le(body, 12), u16le(body, 14)));
+                }
+                b"data" => data = Some(body),
+                _ => {}
+            }
+            o += 8 + size + (size & 1);
+        }
+        let (tag, channels, rate, align, bits) = fmt.ok_or("WAV without a fmt chunk")?;
+        let data = data.ok_or("WAV without a data chunk")?;
+        let ch = channels as usize;
+        let bps = (bits as usize).div_ceil(8);
+        if ch == 0 || rate == 0 || bps == 0 || (align as usize) < ch * bps {
+            return Err(format!("bad WAV format: {channels} channels, {rate} Hz, {bits} bits"));
+        }
+        let sample: fn(&[u8]) -> i16 = match (tag, bits) {
+            (1, 8) => |b| ((b[0] as i16) - 128) << 8,
+            (1, 16) => |b| i16::from_le_bytes([b[0], b[1]]),
+            (1, 24) => |b| round_to_i16(i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8, 24),
+            (1, 32) => |b| round_to_i16(i32::from_le_bytes([b[0], b[1], b[2], b[3]]), 32),
+            (3, 32) => |b| f32_to_i16(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            (3, 64) => |b| f32_to_i16(f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32),
+            _ => return Err(format!("unsupported WAV encoding: format {tag}, {bits} bits")),
+        };
+        let out_ch = ch.min(2);
+        let frames = data.len() / align as usize;
+        let mut samples = Vec::with_capacity(frames * out_ch);
+        for f in 0..frames {
+            let fr = &data[f * align as usize..];
+            for c in 0..out_ch {
+                samples.push(sample(&fr[c * bps..]));
+            }
+        }
+        Ok(Clip { channels: out_ch as u8, rate, samples })
+    }
+
+    /// A FLAC file (feature `flac`, decoded with claxon). Channels past the second are dropped.
+    #[cfg(feature = "flac")]
+    pub fn from_flac(bytes: &[u8]) -> Result<Clip, String> {
+        let mut r = claxon::FlacReader::new(std::io::Cursor::new(bytes)).map_err(|e| format!("FLAC: {e}"))?;
+        let info = r.streaminfo();
+        let (ch, bits) = (info.channels, info.bits_per_sample);
+        if ch == 0 || !(4..=32).contains(&bits) {
+            return Err(format!("FLAC: {ch} channels, {bits} bits"));
+        }
+        let out_ch = ch.min(2);
+        let mut samples = Vec::with_capacity(info.samples.unwrap_or(0) as usize * out_ch as usize);
+        let mut blocks = r.blocks();
+        let mut buf = Vec::new();
+        while let Some(block) = blocks.read_next_or_eof(buf).map_err(|e| format!("FLAC: {e}"))? {
+            let n = block.duration();
+            if out_ch == 2 {
+                let (l, rr) = (block.channel(0), block.channel(1));
+                for i in 0..n as usize {
+                    samples.push(round_to_i16(l[i], bits));
+                    samples.push(round_to_i16(rr[i], bits));
+                }
+            } else {
+                samples.extend(block.channel(0)[..n as usize].iter().map(|&v| round_to_i16(v, bits)));
+            }
+            buf = block.into_buffer();
+        }
+        Ok(Clip { channels: out_ch as u8, rate: info.sample_rate, samples })
+    }
+
+    /// The clip at another sample rate, through a windowed-sinc filter (32 taps, Blackman
+    /// window, 512 interpolated phases; cutoff just under the lower Nyquist rate). Use it
+    /// once, off the main thread, for music at another rate than `Audio::sample_rate`: the
+    /// mixer's own per-voice resampling is linear, which dulls the top octave (-3.4 dB at
+    /// 15 kHz from 44.1 kHz) and is meant for effects and pitch changes.
+    pub fn resampled(&self, rate: u32) -> Clip {
+        if rate == self.rate || self.samples.is_empty() || rate == 0 {
+            return Clip { rate: if rate == 0 { self.rate } else { rate }, ..self.clone() };
+        }
+        let ch = self.channels.max(1) as usize;
+        let frames = self.frames();
+        let ratio = rate as f64 / self.rate as f64;
+        let out_frames = ((frames as f64) * ratio).round() as usize;
+        let table = SincTable::new((ratio.min(1.0) * 0.95) as f32);
+        let step = 1.0 / ratio;
+        let mut out = Vec::with_capacity(out_frames * ch);
+        let half = (TAPS / 2) as isize;
+        for o in 0..out_frames {
+            let src = o as f64 * step;
+            let base = src.floor() as isize;
+            let frac = (src - base as f64) as f32;
+            let w = table.weights(frac);
+            for c in 0..ch {
+                let mut acc = 0.0f32;
+                for (t, &wt) in w.iter().enumerate() {
+                    let i = base + t as isize - half + 1;
+                    if i >= 0 && (i as usize) < frames {
+                        acc += self.samples[i as usize * ch + c] as f32 * wt;
+                    }
+                }
+                out.push(acc.round().clamp(-32768.0, 32767.0) as i16);
+            }
+        }
+        Clip { channels: self.channels, rate, samples: out }
+    }
+}
+
+const TAPS: usize = 32;
+const PHASES: usize = 512;
+
+/// Windowed-sinc weights for fractional positions 0..1 (`PHASES + 1` rows of `TAPS`).
+struct SincTable {
+    rows: Vec<[f32; TAPS]>,
+}
+
+impl SincTable {
+    /// `cutoff` as a fraction of the input's Nyquist rate.
+    fn new(cutoff: f32) -> SincTable {
+        let half = (TAPS / 2) as f32;
+        let rows = (0..=PHASES)
+            .map(|p| {
+                let frac = p as f32 / PHASES as f32;
+                let mut row = [0.0f32; TAPS];
+                let mut sum = 0.0;
+                for (t, w) in row.iter_mut().enumerate() {
+                    // Tap t sits at input sample base + t - half + 1; x is its distance.
+                    let x = t as f32 - half + 1.0 - frac;
+                    let sinc = if x.abs() < 1e-6 { 1.0 } else { (std::f32::consts::PI * cutoff * x).sin() / (std::f32::consts::PI * cutoff * x) };
+                    let n = (x + half) / (2.0 * half); // 0..1 across the window
+                    let win = if (0.0..=1.0).contains(&n) {
+                        0.42 - 0.5 * (std::f32::consts::TAU * n).cos() + 0.08 * (2.0 * std::f32::consts::TAU * n).cos()
+                    } else {
+                        0.0
+                    };
+                    *w = sinc * win;
+                    sum += *w;
+                }
+                // Unity gain at DC.
+                for w in &mut row {
+                    *w /= sum;
+                }
+                row
+            })
+            .collect();
+        SincTable { rows }
+    }
+
+    fn weights(&self, frac: f32) -> [f32; TAPS] {
+        let f = frac * PHASES as f32;
+        let i = (f as usize).min(PHASES - 1);
+        let t = f - i as f32;
+        let (a, b) = (&self.rows[i], &self.rows[i + 1]);
+        let mut w = [0.0; TAPS];
+        for k in 0..TAPS {
+            w[k] = a[k] + (b[k] - a[k]) * t;
+        }
+        w
+    }
+}
+
+#[inline]
+fn f32_to_i16(v: f32) -> i16 {
+    (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+/// A `bits`-bit integer sample to 16 bits, rounded.
+#[inline]
+fn round_to_i16(v: i32, bits: u32) -> i16 {
+    if bits <= 16 {
+        return (v << (16 - bits)) as i16;
+    }
+    let shift = bits - 16;
+    (((v as i64) + (1i64 << (shift - 1))) >> shift).clamp(-32768, 32767) as i16
+}
+
+struct ClipSlot {
+    clip: Arc<Clip>,
+    max_instances: u8,
+    base_gain: f32,
+}
+
 enum Cmd {
     Play { id: u16, gain: f32, pan: f32, pitch: f32 },
+    AddClip { id: u32, clip: Arc<Clip>, max_instances: u8, base_gain: f32 },
+    RemoveClip(u32),
+    PlayClip { id: u32, gain: f32, pan: f32, pitch: f32 },
+    PlayMusic { src: MusicSource, fade: f32, gain: f32 },
     Volumes { master: f32, sfx: f32, music: f32 },
     Music { intensity: f32, mood: u8 },
     /// Tools only: jump to an intensity at once (no glide).
@@ -37,18 +313,58 @@ enum Cmd {
     StopAll,
 }
 
+/// What a voice plays: a bank sound or a clip.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Src {
+    Bank(u16),
+    Clip(u32),
+}
+
 #[derive(Clone, Copy)]
 struct Voice {
-    id: u16,
+    src: Src,
     pos: f64,
-    rate: f64,
+    /// Source frames per output frame (pitch times the rate ratio).
+    inc: f64,
     gl: f32,
     gr: f32,
     age: u32,
 }
 
+/// A music source sounding on the music bus, fading towards `target`.
+#[derive(Clone, Copy)]
+struct Track {
+    src: MusicSource,
+    pos: f64,
+    /// Fade position 0..1 (equal-power gain `sin(fade * pi / 2)`) and change per output frame.
+    fade: f32,
+    target: f32,
+    speed: f32,
+    gain: f32,
+}
+
+/// Clip ids handed out on the game side, so adding a clip needs no reply from the callback.
+#[derive(Default)]
+struct ClipIds {
+    next: u32,
+    free: Vec<u32>,
+}
+
+impl ClipIds {
+    fn alloc(&mut self) -> Option<u32> {
+        self.free.pop().or_else(|| (self.next < MAX_CLIPS as u32).then(|| {
+            self.next += 1;
+            self.next - 1
+        }))
+    }
+}
+
 pub struct Audio {
     tx: Option<Sender<Cmd>>,
+    /// Clips the callback let go of, dropped here rather than freed on the audio thread.
+    freed: Option<Receiver<Arc<Clip>>>,
+    ids: Mutex<ClipIds>,
+    rate: u32,
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     stream: Option<cpal::Stream>,
     pub enabled: bool,
@@ -69,6 +385,9 @@ impl Audio {
                 eprintln!("[audio] disabled: {e}");
                 Audio {
                     tx: None,
+                    freed: None,
+                    ids: Mutex::new(ClipIds::default()),
+                    rate: 48_000,
                     #[cfg(any(target_os = "ios", target_os = "macos"))]
                     stream: None,
                     enabled: false,
@@ -88,7 +407,7 @@ impl Audio {
         let sr = config.sample_rate;
         let channels = config.channels as usize;
         let (tx, rx) = channel();
-        let mut mixer = Mixer::new(bank, rx, sr);
+        let (mut mixer, freed) = Mixer::new(bank, rx, sr);
         let err = |e| eprintln!("[audio] stream error: {e}");
         let stream = match format {
             cpal::SampleFormat::F32 => device
@@ -116,7 +435,7 @@ impl Audio {
             f => return Err(format!("unsupported sample format {f:?}")),
         };
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Audio { tx: Some(tx), stream: Some(stream), enabled: true })
+        Ok(Audio { tx: Some(tx), freed: Some(freed), ids: Mutex::new(ClipIds::default()), rate: sr, stream: Some(stream), enabled: true })
     }
 
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]
@@ -150,6 +469,55 @@ impl Audio {
         self.send(Cmd::StopAll);
     }
 
+    /// Output sample rate (48,000 when muted). Resample music to it with `Clip::resampled`.
+    pub fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Hand a clip to the mixer. `max_instances` caps how many play at once (the oldest is
+    /// stopped beyond it), `base_gain` scales every play. Returns `None` when `MAX_CLIPS`
+    /// are loaded. Decode (and resample) on a worker thread; this only sends a pointer.
+    pub fn add_clip(&self, clip: impl Into<Arc<Clip>>, max_instances: u8, base_gain: f32) -> Option<ClipId> {
+        self.collect_freed();
+        let id = self.ids.lock().ok()?.alloc()?;
+        self.send(Cmd::AddClip { id, clip: clip.into(), max_instances, base_gain });
+        Some(ClipId(id))
+    }
+
+    /// Stop a clip's voices (and its music track) and release it. Its memory is freed on the
+    /// game thread at a later `Audio` call, never on the audio thread.
+    pub fn remove_clip(&self, id: ClipId) {
+        self.collect_freed();
+        if let Ok(mut ids) = self.ids.lock() {
+            if id.0 < ids.next && !ids.free.contains(&id.0) {
+                ids.free.push(id.0);
+                self.send(Cmd::RemoveClip(id.0));
+            }
+        }
+    }
+
+    /// Play a clip on the effects bus. `pan` -1..1 (a stereo clip is balanced), `pitch`
+    /// multiplies the speed (1 = original; the clip's own rate is accounted for).
+    pub fn play_clip(&self, id: ClipId, gain: f32, pan: f32, pitch: f32) {
+        if gain > 0.002 {
+            self.send(Cmd::PlayClip { id: id.0, gain, pan, pitch });
+        }
+    }
+
+    /// Switch the music bus to `src`, crossfading over `fade` seconds (equal power; 0 cuts).
+    /// The current source fades out; asking for the source already playing keeps its place.
+    /// `gain` is the track's own level (1 = as recorded) on top of the music volume.
+    pub fn play_music(&self, src: MusicSource, fade: f32, gain: f32) {
+        self.collect_freed();
+        self.send(Cmd::PlayMusic { src, fade, gain });
+    }
+
+    fn collect_freed(&self) {
+        if let Some(rx) = &self.freed {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+
     /// Pause/resume the hardware stream (backgrounding, interruptions).
     pub fn set_active(&self, active: bool) {
         #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -166,12 +534,27 @@ impl Audio {
 pub struct OfflineMix {
     m: Mixer,
     tx: Sender<Cmd>,
+    ids: ClipIds,
+    _freed: Receiver<Arc<Clip>>,
 }
 
 impl OfflineMix {
     pub fn new(bank: Bank, sample_rate: u32) -> OfflineMix {
         let (tx, rx) = channel();
-        OfflineMix { m: Mixer::new(bank, rx, sample_rate), tx }
+        let (m, freed) = Mixer::new(bank, rx, sample_rate);
+        OfflineMix { m, tx, ids: ClipIds::default(), _freed: freed }
+    }
+    /// As `Audio::add_clip`.
+    pub fn add_clip(&mut self, clip: impl Into<Arc<Clip>>, max_instances: u8, base_gain: f32) -> Option<ClipId> {
+        let id = self.ids.alloc()?;
+        let _ = self.tx.send(Cmd::AddClip { id, clip: clip.into(), max_instances, base_gain });
+        Some(ClipId(id))
+    }
+    pub fn play_clip(&self, id: ClipId, gain: f32, pan: f32, pitch: f32) {
+        let _ = self.tx.send(Cmd::PlayClip { id: id.0, gain, pan, pitch });
+    }
+    pub fn play_music(&self, src: MusicSource, fade: f32, gain: f32) {
+        let _ = self.tx.send(Cmd::PlayMusic { src, fade, gain });
     }
     pub fn play(&self, id: u16, gain: f32, pan: f32, pitch: f32) {
         let _ = self.tx.send(Cmd::Play { id, gain, pan, pitch });
@@ -202,61 +585,122 @@ struct Mixer {
     rx: Receiver<Cmd>,
     voices: Vec<Voice>,
     step: f64,
+    sr: u32,
     master: f32,
     sfx: f32,
     music_vol: f32,
     music: Music,
     clock: u32,
+    /// Clip table, `MAX_CLIPS` long from the start so adding never allocates here.
+    clips: Vec<Option<ClipSlot>>,
+    /// Released clips go back to the game thread to be freed (bounded: `try_send` never
+    /// allocates); `held` keeps any that didn't fit until the next callback.
+    freed: SyncSender<Arc<Clip>>,
+    held: Vec<Arc<Clip>>,
+    tracks: [Option<Track>; MAX_TRACKS],
 }
 
 impl Mixer {
-    fn new(bank: Bank, rx: Receiver<Cmd>, sr: u32) -> Mixer {
-        Mixer {
+    fn new(bank: Bank, rx: Receiver<Cmd>, sr: u32) -> (Mixer, Receiver<Arc<Clip>>) {
+        let (freed, freed_rx) = sync_channel(64);
+        let synth = Track { src: MusicSource::Synth, pos: 0.0, fade: 1.0, target: 1.0, speed: 0.0, gain: 1.0 };
+        let m = Mixer {
             bank,
             rx,
             voices: Vec::with_capacity(MAX_VOICES),
             step: BANK_RATE as f64 / sr as f64,
+            sr,
             master: 0.9,
             sfx: 0.9,
             music_vol: 0.6,
             music: Music::new(sr as f32),
             clock: 0,
+            clips: (0..MAX_CLIPS).map(|_| None).collect(),
+            freed,
+            held: Vec::with_capacity(MAX_CLIPS),
+            tracks: [Some(synth), None, None, None],
+        };
+        (m, freed_rx)
+    }
+
+    /// Give a clip back to the game thread without freeing it here.
+    fn release(&mut self, clip: Arc<Clip>) {
+        if let Err(std::sync::mpsc::TrySendError::Full(c) | std::sync::mpsc::TrySendError::Disconnected(c)) = self.freed.try_send(clip) {
+            if self.held.len() < self.held.capacity() {
+                self.held.push(c);
+            } else {
+                // Unreachable in practice (more than MAX_CLIPS released between two callbacks).
+                std::mem::forget(c);
+            }
         }
+    }
+
+    fn start_voice(&mut self, src: Src, gain: f32, pan: f32, inc: f64, max_instances: u8, stereo: bool) {
+        // Count this sound's voices and find its oldest in one pass (no allocation:
+        // this runs in the audio callback).
+        let (mut same, mut oldest) = (0usize, None::<(u32, usize)>);
+        for (i, v) in self.voices.iter().enumerate() {
+            if v.src == src {
+                same += 1;
+                // Last of equal ages wins, as `max_by_key` did.
+                if oldest.is_none_or(|(age, _)| v.age >= age) {
+                    oldest = Some((v.age, i));
+                }
+            }
+        }
+        if same >= max_instances.max(1) as usize {
+            // Steal the oldest instance of this sound.
+            if let Some((_, i)) = oldest {
+                self.voices.swap_remove(i);
+            }
+        }
+        if self.voices.len() >= MAX_VOICES {
+            if let Some(i) = (0..self.voices.len()).max_by_key(|&i| self.voices[i].age) {
+                self.voices.swap_remove(i);
+            }
+        }
+        let p = pan.clamp(-1.0, 1.0);
+        // Equal-power pan; a stereo clip is balanced instead (both sides full at centre).
+        let a = (p + 1.0) * std::f32::consts::FRAC_PI_4;
+        let (gl, gr) = if stereo {
+            ((a.cos() * std::f32::consts::SQRT_2).min(1.0), (a.sin() * std::f32::consts::SQRT_2).min(1.0))
+        } else {
+            (a.cos(), a.sin())
+        };
+        self.voices.push(Voice { src, pos: 0.0, inc, gl: gain * gl, gr: gain * gr, age: 0 });
     }
 
     fn command(&mut self, c: Cmd) {
         match c {
             Cmd::Play { id, gain, pan, pitch } => {
                 let Some(snd) = self.bank.get(id as usize) else { return };
-                // Count this sound's voices and find its oldest in one pass (no allocation:
-                // this runs in the audio callback).
-                let (mut same, mut oldest) = (0usize, None::<(u32, usize)>);
-                for (i, v) in self.voices.iter().enumerate() {
-                    if v.id == id {
-                        same += 1;
-                        // Last of equal ages wins, as `max_by_key` did.
-                        if oldest.is_none_or(|(age, _)| v.age >= age) {
-                            oldest = Some((v.age, i));
-                        }
-                    }
-                }
-                if same >= snd.max_instances.max(1) as usize {
-                    // Steal the oldest instance of this sound.
-                    if let Some((_, i)) = oldest {
-                        self.voices.swap_remove(i);
-                    }
-                }
-                if self.voices.len() >= MAX_VOICES {
-                    if let Some(i) = (0..self.voices.len()).max_by_key(|&i| self.voices[i].age) {
-                        self.voices.swap_remove(i);
-                    }
-                }
-                let g = gain * snd.base_gain;
-                let p = pan.clamp(-1.0, 1.0);
-                // Equal-power pan.
-                let a = (p + 1.0) * std::f32::consts::FRAC_PI_4;
-                self.voices.push(Voice { id, pos: 0.0, rate: pitch.max(0.1) as f64, gl: g * a.cos(), gr: g * a.sin(), age: 0 });
+                let (g, max) = (gain * snd.base_gain, snd.max_instances);
+                self.start_voice(Src::Bank(id), g, pan, pitch.max(0.1) as f64 * self.step, max, false);
             }
+            Cmd::PlayClip { id, gain, pan, pitch } => {
+                let Some(Some(slot)) = self.clips.get(id as usize) else { return };
+                let inc = pitch.max(0.1) as f64 * slot.clip.rate as f64 / self.sr as f64;
+                let (g, max, stereo) = (gain * slot.base_gain, slot.max_instances, slot.clip.channels == 2);
+                self.start_voice(Src::Clip(id), g, pan, inc, max, stereo);
+            }
+            Cmd::AddClip { id, clip, max_instances, base_gain } => {
+                let Some(slot) = self.clips.get_mut(id as usize) else { return self.release(clip) };
+                if let Some(old) = slot.replace(ClipSlot { clip, max_instances, base_gain }) {
+                    self.release(old.clip);
+                }
+            }
+            Cmd::RemoveClip(id) => {
+                self.voices.retain(|v| v.src != Src::Clip(id));
+                for t in &mut self.tracks {
+                    if matches!(t, Some(Track { src: MusicSource::Clip { id: c, .. }, .. }) if c.0 == id) {
+                        *t = None;
+                    }
+                }
+                if let Some(old) = self.clips.get_mut(id as usize).and_then(|s| s.take()) {
+                    self.release(old.clip);
+                }
+            }
+            Cmd::PlayMusic { src, fade, gain } => self.play_music(src, fade, gain),
             Cmd::Volumes { master, sfx, music } => {
                 self.master = master;
                 self.sfx = sfx;
@@ -274,6 +718,119 @@ impl Mixer {
             Cmd::Tempo(bpm) => self.music.tempo = bpm,
             Cmd::StopAll => self.voices.clear(),
         }
+    }
+
+    fn play_music(&mut self, src: MusicSource, fade: f32, gain: f32) {
+        let speed = if fade > 0.0 { 1.0 / (fade * self.sr as f32) } else { f32::INFINITY };
+        let same = |a: MusicSource, b: MusicSource| match (a, b) {
+            (MusicSource::Clip { id: x, .. }, MusicSource::Clip { id: y, .. }) => x == y,
+            _ => a == b,
+        };
+        let mut found = false;
+        for t in self.tracks.iter_mut().flatten() {
+            if same(t.src, src) {
+                t.src = src;
+                t.target = 1.0;
+                t.gain = gain;
+                found = true;
+            } else {
+                t.target = 0.0;
+            }
+            t.speed = speed;
+        }
+        if found || src == MusicSource::Silence {
+            return;
+        }
+        if let MusicSource::Clip { id, .. } = src {
+            if !matches!(self.clips.get(id.0 as usize), Some(Some(_))) {
+                return;
+            }
+        }
+        let track = Track { src, pos: 0.0, fade: 0.0, target: 1.0, speed, gain };
+        // A free slot, or the quietest of those fading out.
+        let slot = self.tracks.iter().position(|t| t.is_none()).unwrap_or_else(|| {
+            (0..MAX_TRACKS).filter(|&i| self.tracks[i].is_some_and(|t| t.target == 0.0)).min_by(|&a, &b| {
+                let (fa, fb) = (self.tracks[a].map_or(0.0, |t| t.fade), self.tracks[b].map_or(0.0, |t| t.fade));
+                fa.total_cmp(&fb)
+            }).unwrap_or(0)
+        });
+        // The procedural score keeps its state while silent, so `set_music` still applies.
+        self.tracks[slot] = Some(track);
+    }
+
+    /// Add clip music tracks into `bl`/`br` for `n` frames at the music volume; returns the
+    /// procedural score's gain for this block (0 when it isn't playing).
+    fn mix_tracks(&mut self, bl: &mut [f32; MIX_BLOCK], br: &mut [f32; MIX_BLOCK], n: usize, mus: f32) -> (f32, f32) {
+        let mut synth = (0.0, 0.0);
+        for ti in 0..MAX_TRACKS {
+            let Some(mut t) = self.tracks[ti] else { continue };
+            // Fade over the block: equal-power gains at its start and end, ramped linearly.
+            let f0 = t.fade;
+            let f1 = if t.speed.is_infinite() {
+                t.target
+            } else if t.target > f0 {
+                (f0 + t.speed * n as f32).min(t.target)
+            } else {
+                (f0 - t.speed * n as f32).max(t.target)
+            };
+            t.fade = f1;
+            let g = |f: f32| (f * std::f32::consts::FRAC_PI_2).sin() * t.gain;
+            let (g0, g1) = (g(f0), g(f1));
+            match t.src {
+                MusicSource::Synth => synth = (g0, g1),
+                MusicSource::Clip { id, looped } => {
+                    let Some(Some(slot)) = self.clips.get(id.0 as usize) else {
+                        self.tracks[ti] = None;
+                        continue;
+                    };
+                    let clip = &slot.clip;
+                    let data = &clip.samples[..];
+                    let ch = clip.channels.max(1) as usize;
+                    let frames = data.len() / ch;
+                    let inc = clip.rate as f64 / self.sr as f64;
+                    let mut ended = frames < 2;
+                    let mut pos = t.pos;
+                    let k = 1.0 / 32768.0 * mus;
+                    for f in 0..n {
+                        if ended {
+                            break;
+                        }
+                        let mut p = pos as usize;
+                        if p + 1 >= frames {
+                            if looped {
+                                pos -= (frames - 1) as f64;
+                                p = pos as usize;
+                            } else {
+                                ended = true;
+                                break;
+                            }
+                        }
+                        let fr = (pos - p as f64) as f32;
+                        let gain = (g0 + (g1 - g0) * (f as f32 / n as f32)) * k;
+                        let (l, r) = if ch == 2 {
+                            let (a, b) = (data[p * 2] as f32, data[p * 2 + 2] as f32);
+                            let (c, d) = (data[p * 2 + 1] as f32, data[p * 2 + 3] as f32);
+                            (a + (b - a) * fr, c + (d - c) * fr)
+                        } else {
+                            let (a, b) = (data[p] as f32, data[p + 1] as f32);
+                            let v = a + (b - a) * fr;
+                            (v, v)
+                        };
+                        bl[f] += l * gain;
+                        br[f] += r * gain;
+                        pos += inc;
+                    }
+                    t.pos = pos;
+                    if ended {
+                        self.tracks[ti] = None;
+                        continue;
+                    }
+                }
+                MusicSource::Silence => {}
+            }
+            self.tracks[ti] = if t.target == 0.0 && t.fade <= 0.0 { None } else { Some(t) };
+        }
+        synth
     }
 
     fn render(&mut self, out: &mut [f32], channels: usize) {
@@ -295,21 +852,29 @@ impl Mixer {
             let mut i = 0;
             while i < self.voices.len() {
                 let v = &mut self.voices[i];
-                let data = &self.bank[v.id as usize].data[..];
-                let (gl, gr, inc) = (v.gl, v.gr, v.rate * self.step);
+                let (gl, gr, inc) = (v.gl, v.gr, v.inc);
                 let mut pos = v.pos;
                 let mut ended = false;
-                for (l, r) in bl[..n].iter_mut().zip(&mut br[..n]) {
-                    let p = pos as usize;
-                    if p + 1 >= data.len() {
-                        ended = true;
-                        break;
+                match v.src {
+                    Src::Bank(id) => {
+                        let data = &self.bank[id as usize].data[..];
+                        for (l, r) in bl[..n].iter_mut().zip(&mut br[..n]) {
+                            let p = pos as usize;
+                            if p + 1 >= data.len() {
+                                ended = true;
+                                break;
+                            }
+                            let t = (pos - p as f64) as f32;
+                            let s = data[p] + (data[p + 1] - data[p]) * t;
+                            *l += s * gl;
+                            *r += s * gr;
+                            pos += inc;
+                        }
                     }
-                    let t = (pos - p as f64) as f32;
-                    let s = data[p] + (data[p + 1] - data[p]) * t;
-                    *l += s * gl;
-                    *r += s * gr;
-                    pos += inc;
+                    Src::Clip(id) => match &self.clips[id as usize] {
+                        Some(slot) => ended = mix_clip(&slot.clip, &mut pos, inc, gl, gr, &mut bl[..n], &mut br[..n]),
+                        None => ended = true,
+                    },
                 }
                 v.pos = pos;
                 if ended {
@@ -318,12 +883,21 @@ impl Mixer {
                     i += 1;
                 }
             }
+            // Clip music goes straight into the block at the music volume; the procedural
+            // score (when it is the source) is added per sample below, as before.
+            let mut ms = [0.0f32; MIX_BLOCK];
+            let mut mr_ = [0.0f32; MIX_BLOCK];
+            let (s0, s1) = if mus > 0.001 { self.mix_tracks(&mut ms, &mut mr_, n, mus) } else { (0.0, 0.0) };
+            let synth_on = mus > 0.001 && (s0 > 0.0 || s1 > 0.0);
+            let synth_flat = s0 == 1.0 && s1 == 1.0;
             for f in 0..n {
-                let (mut l, mut r) = (bl[f] * sfx, br[f] * sfx);
-                if mus > 0.001 {
+                let (mut l, mut r) = (bl[f] * sfx + ms[f], br[f] * sfx + mr_[f]);
+                if synth_on {
                     let (ml, mr) = self.music.sample();
-                    l += ml * mus;
-                    r += mr * mus;
+                    // At full level the score mixes exactly as before.
+                    let m = if synth_flat { mus } else { mus * (s0 + (s1 - s0) * (f as f32 / n as f32)) };
+                    l += ml * m;
+                    r += mr * m;
                 }
                 let (l, r) = (soft_clip(l), soft_clip(r));
                 let o = (done + f) * channels;
@@ -345,6 +919,46 @@ impl Mixer {
         }
         self.clock = self.clock.wrapping_add(1);
     }
+}
+
+/// Mix a clip voice into a block; returns true when the clip ended.
+#[inline]
+fn mix_clip(clip: &Clip, pos: &mut f64, inc: f64, gl: f32, gr: f32, bl: &mut [f32], br: &mut [f32]) -> bool {
+    let data = &clip.samples[..];
+    let (gl, gr) = (gl / 32768.0, gr / 32768.0);
+    let mut p0 = *pos;
+    let mut ended = false;
+    if clip.channels == 2 {
+        let frames = data.len() / 2;
+        for (l, r) in bl.iter_mut().zip(br.iter_mut()) {
+            let p = p0 as usize;
+            if p + 1 >= frames {
+                ended = true;
+                break;
+            }
+            let t = (p0 - p as f64) as f32;
+            let (a, b) = (data[p * 2] as f32, data[p * 2 + 2] as f32);
+            let (c, d) = (data[p * 2 + 1] as f32, data[p * 2 + 3] as f32);
+            *l += (a + (b - a) * t) * gl;
+            *r += (c + (d - c) * t) * gr;
+            p0 += inc;
+        }
+    } else {
+        for (l, r) in bl.iter_mut().zip(br.iter_mut()) {
+            let p = p0 as usize;
+            if p + 1 >= data.len() {
+                ended = true;
+                break;
+            }
+            let t = (p0 - p as f64) as f32;
+            let s = data[p] as f32 + (data[p + 1] as f32 - data[p] as f32) * t;
+            *l += s * gl;
+            *r += s * gr;
+            p0 += inc;
+        }
+    }
+    *pos = p0;
+    ended
 }
 
 #[inline]
@@ -553,7 +1167,7 @@ mod tests {
     #[test]
     fn mixer_renders_sound_and_music_without_nan() {
         let (tx, rx) = channel();
-        let mut m = Mixer::new(bank(), rx, 48_000);
+        let (mut m, _freed) = Mixer::new(bank(), rx, 48_000);
         tx.send(Cmd::Music { intensity: 1.0, mood: 1 }).unwrap();
         for _ in 0..10 {
             tx.send(Cmd::Play { id: 0, gain: 1.0, pan: 0.3, pitch: 1.0 }).unwrap();
@@ -564,14 +1178,14 @@ mod tests {
         let rms = (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
         assert!(rms > 0.01, "audible output, rms {rms}");
         // Instance cap: only 2 voices of sound 0 survive.
-        assert!(m.voices.iter().filter(|v| v.id == 0).count() <= 2);
+        assert!(m.voices.iter().filter(|v| v.src == Src::Bank(0)).count() <= 2);
     }
 
     #[test]
     fn music_keeps_time_after_an_hour() {
         // The clock once was f32: it ran fast after ~4 minutes and stopped at ~8.5, so the drums went quiet.
         let (tx, rx) = channel();
-        let mut m = Mixer::new(bank(), rx, 48_000);
+        let (mut m, _freed) = Mixer::new(bank(), rx, 48_000);
         tx.send(Cmd::Tempo(Some(100.0))).unwrap();
         tx.send(Cmd::MusicNow { intensity: 1.0, mood: 0 }).unwrap();
         m.music.t = 3600.0;
@@ -587,7 +1201,7 @@ mod tests {
         let tone: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
         let bank: Bank = Arc::new((0..8).map(|_| Sound { data: tone.clone(), max_instances: 8, base_gain: 1.0 }).collect());
         let (tx, rx) = channel();
-        let mut m = Mixer::new(bank, rx, 48_000);
+        let (mut m, _freed) = Mixer::new(bank, rx, 48_000);
         tx.send(Cmd::MusicNow { intensity: 1.0, mood: 1 }).unwrap();
         let mut buf = vec![0.0f32; 512 * 2];
         let t = std::time::Instant::now();
@@ -604,10 +1218,221 @@ mod tests {
         eprintln!("mixer, 40 voices + music: 10s audio in {:.1} ms ({:.2}% of one core)", secs * 1000.0, secs * 10.0);
     }
 
+    /// Counts allocations made on threads that opted in, to prove the callback allocates nothing.
+    struct Counting;
+    static ALLOCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local!(static WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+            if WATCH.with(|w| w.get()) {
+                ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            unsafe { std::alloc::System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+            if WATCH.with(|w| w.get()) {
+                ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            unsafe { std::alloc::System.dealloc(p, l) }
+        }
+    }
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    fn watched<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = ALLOCS.load(std::sync::atomic::Ordering::Relaxed);
+        WATCH.with(|w| w.set(true));
+        let r = f();
+        WATCH.with(|w| w.set(false));
+        (r, ALLOCS.load(std::sync::atomic::Ordering::Relaxed) - before)
+    }
+
+    fn wav(tag: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+        let align = channels * bits / 8;
+        let mut v = b"RIFF".to_vec();
+        v.extend((36 + data.len() as u32).to_le_bytes());
+        v.extend(b"WAVEfmt ");
+        v.extend(16u32.to_le_bytes());
+        for x in [tag, channels] {
+            v.extend(x.to_le_bytes());
+        }
+        v.extend(rate.to_le_bytes());
+        v.extend((rate * align as u32).to_le_bytes());
+        for x in [align, bits] {
+            v.extend(x.to_le_bytes());
+        }
+        // An odd-sized chunk before the data, which must be skipped with its pad byte.
+        v.extend(b"LIST");
+        v.extend(3u32.to_le_bytes());
+        v.extend([1, 2, 3, 0]);
+        v.extend(b"data");
+        v.extend((data.len() as u32).to_le_bytes());
+        v.extend(data);
+        v
+    }
+
+    #[test]
+    fn wav_formats_decode() {
+        let pcm16: Vec<u8> = [1000i16, -1000, 32767, -32768].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let c = Clip::from_wav(&wav(1, 2, 44_100, 16, &pcm16)).unwrap();
+        assert_eq!((c.channels, c.rate, c.frames()), (2, 44_100, 2));
+        assert_eq!(c.samples, vec![1000, -1000, 32767, -32768]);
+        let pcm24: Vec<u8> = [0x123456i32, -0x123456].iter().flat_map(|v| v.to_le_bytes()[..3].to_vec()).collect();
+        let c = Clip::from_wav(&wav(1, 1, 48_000, 24, &pcm24)).unwrap();
+        assert_eq!(c.samples, vec![0x1234, -0x1234]);
+        let f32s: Vec<u8> = [0.5f32, -1.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let c = Clip::from_wav(&wav(3, 1, 22_050, 32, &f32s)).unwrap();
+        assert_eq!(c.samples, vec![16384, -32767]);
+        let u8s = [128u8, 255, 0];
+        assert_eq!(Clip::from_wav(&wav(1, 1, 8000, 8, &u8s)).unwrap().samples, vec![0, 127 << 8, -128 << 8]);
+        // Four channels keep the first two.
+        let quad: Vec<u8> = [1i16, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(Clip::from_wav(&wav(1, 4, 8000, 16, &quad)).unwrap().samples, vec![1, 2]);
+        assert!(Clip::from_wav(b"RIFF....WAVE").is_err());
+        assert!(Clip::decode(b"OggS....").is_err());
+    }
+
+    #[cfg(feature = "flac")]
+    #[test]
+    fn flac_decodes_like_the_wav() {
+        // testdata/tone*.flac: 0.1 s of 441 Hz left, 882 Hz right, 44.1 kHz (made for this test).
+        let tone = |i: usize| ((12000.0 * (std::f64::consts::TAU * 441.0 * i as f64 / 44_100.0).sin()) as i16, (-8000.0 * (std::f64::consts::TAU * 882.0 * i as f64 / 44_100.0).sin()) as i16);
+        for bytes in [&include_bytes!("../testdata/tone16.flac")[..], &include_bytes!("../testdata/tone24.flac")[..]] {
+            let c = Clip::decode(bytes).unwrap();
+            assert_eq!((c.channels, c.rate, c.frames()), (2, 44_100, 4410));
+            for i in [0, 1, 100, 4409] {
+                let (l, r) = tone(i);
+                assert!((c.samples[i * 2] - l).abs() <= 1 && (c.samples[i * 2 + 1] - r).abs() <= 1, "frame {i}");
+            }
+        }
+        let m = Clip::decode(include_bytes!("../testdata/tone_mono.flac")).unwrap();
+        assert_eq!((m.channels, m.frames()), (1, 4410));
+    }
+
+    #[test]
+    fn resampling_keeps_pitch_and_level() {
+        let src: Vec<f32> = (0..44_100).map(|i| (std::f32::consts::TAU * 1000.0 * i as f32 / 44_100.0).sin() * 0.5).collect();
+        let c = Clip::from_f32(1, 44_100, &src);
+        let t = std::time::Instant::now();
+        let r = c.resampled(48_000);
+        eprintln!("resample 1 s mono 44.1 -> 48 kHz: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!((r.rate, r.frames()), (48_000, 48_000));
+        // Against the ideal 1 kHz sine at 48 kHz, away from the edges: error under -60 dB.
+        let mut err = 0.0f64;
+        for i in 1000..47_000 {
+            let ideal = (std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin() * 0.5 * 32767.0;
+            err = err.max((r.samples[i] as f64 - ideal).abs());
+        }
+        assert!(err < 16.4, "max error {err} of 16384");
+        // Downsampling halves the length.
+        assert_eq!(c.resampled(22_050).frames(), 22_050);
+    }
+
+    fn clip_bank() -> (Mixer, Sender<Cmd>, Receiver<Arc<Clip>>) {
+        let (tx, rx) = channel();
+        let (m, freed) = Mixer::new(bank(), rx, 48_000);
+        (m, tx, freed)
+    }
+
+    #[test]
+    fn stereo_clips_play_balanced_at_their_own_rate() {
+        let (mut m, tx, _freed) = clip_bank();
+        // Left +0.5, right -0.25, at 24 kHz: plays for twice its length in frames at 48 kHz.
+        let data: Vec<f32> = (0..2400).flat_map(|_| [0.5, -0.25]).collect();
+        tx.send(Cmd::AddClip { id: 3, clip: Arc::new(Clip::from_f32(2, 24_000, &data)), max_instances: 4, base_gain: 1.0 }).unwrap();
+        tx.send(Cmd::Volumes { master: 1.0, sfx: 1.0, music: 0.0 }).unwrap();
+        tx.send(Cmd::PlayClip { id: 3, gain: 1.0, pan: 0.0, pitch: 1.0 }).unwrap();
+        let mut buf = vec![0.0f32; 2 * 4000];
+        m.render(&mut buf, 2);
+        assert!((buf[200] - soft_clip(0.5)).abs() < 1e-3 && (buf[201] - soft_clip(-0.25)).abs() < 1e-3, "{} {}", buf[200], buf[201]);
+        assert_eq!(m.voices.len(), 1, "still playing after 4000 frames (4798 long)");
+        // Hard right: left side silent, right side full.
+        tx.send(Cmd::StopAll).unwrap();
+        tx.send(Cmd::PlayClip { id: 3, gain: 1.0, pan: 1.0, pitch: 1.0 }).unwrap();
+        m.render(&mut buf, 2);
+        assert!(buf[200].abs() < 1e-3 && (buf[201] - soft_clip(-0.25)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn music_crossfades_loops_and_frees_off_the_audio_thread() {
+        let (mut m, tx, freed) = clip_bank();
+        let a: Vec<f32> = vec![0.4; 2 * 4800];
+        let b: Vec<f32> = vec![-0.4; 2 * 4800];
+        tx.send(Cmd::AddClip { id: 0, clip: Arc::new(Clip::from_f32(2, 48_000, &a)), max_instances: 1, base_gain: 1.0 }).unwrap();
+        tx.send(Cmd::AddClip { id: 1, clip: Arc::new(Clip::from_f32(2, 48_000, &b)), max_instances: 1, base_gain: 1.0 }).unwrap();
+        tx.send(Cmd::Volumes { master: 1.0, sfx: 1.0, music: 1.0 }).unwrap();
+        tx.send(Cmd::PlayMusic { src: MusicSource::Clip { id: ClipId(0), looped: true }, fade: 0.0, gain: 1.0 }).unwrap();
+        let mut buf = vec![0.0f32; 2 * 48_000];
+        // One second of a 0.1 s loop: still playing, at full level, no synth underneath once
+        // the first block's declick ramp (a cut still fades over one 256-frame block) is over.
+        let ((), allocs) = watched(|| m.render(&mut buf, 2));
+        assert_eq!(allocs, 0, "the callback allocated");
+        assert!(buf.iter().skip(2 * MIX_BLOCK).all(|&v| (v - soft_clip(0.4)).abs() < 2e-3), "{:?}", &buf[2 * MIX_BLOCK..2 * MIX_BLOCK + 8]);
+        // Crossfade to B over 0.5 s: halfway, both at sin(45deg); after, only B.
+        tx.send(Cmd::PlayMusic { src: MusicSource::Clip { id: ClipId(1), looped: true }, fade: 0.5, gain: 1.0 }).unwrap();
+        let mut half = vec![0.0f32; 2 * 12_000];
+        m.render(&mut half, 2);
+        let mid = half[half.len() - 2];
+        assert!(mid.abs() < 0.02, "equal-power midpoint of +0.4 and -0.4 is ~0: {mid}");
+        let ((), allocs) = watched(|| m.render(&mut buf, 2));
+        assert_eq!(allocs, 0);
+        assert!((buf[buf.len() - 2] - soft_clip(-0.4)).abs() < 2e-3);
+        assert_eq!(m.tracks.iter().flatten().count(), 1, "faded-out tracks are dropped");
+        // Removing a clip hands it back instead of freeing it in the callback.
+        tx.send(Cmd::RemoveClip(1)).unwrap();
+        let ((), allocs) = watched(|| m.render(&mut buf, 2));
+        assert_eq!(allocs, 0);
+        assert!(freed.try_recv().is_ok());
+        assert!(buf.iter().all(|&v| v == 0.0), "silence once the track's clip is gone");
+        // Back to the procedural score.
+        tx.send(Cmd::PlayMusic { src: MusicSource::Synth, fade: 0.0, gain: 1.0 }).unwrap();
+        tx.send(Cmd::MusicNow { intensity: 1.0, mood: 1 }).unwrap();
+        m.render(&mut buf, 2);
+        assert!(buf.iter().any(|&v| v.abs() > 0.01));
+    }
+
+    #[test]
+    fn music_once_ends_and_clips_cap_instances() {
+        let (mut m, tx, _freed) = clip_bank();
+        let a: Vec<f32> = vec![0.3; 1000];
+        tx.send(Cmd::AddClip { id: 5, clip: Arc::new(Clip::from_f32(1, 48_000, &a)), max_instances: 2, base_gain: 1.0 }).unwrap();
+        tx.send(Cmd::PlayMusic { src: MusicSource::Clip { id: ClipId(5), looped: false }, fade: 0.0, gain: 1.0 }).unwrap();
+        for _ in 0..5 {
+            tx.send(Cmd::PlayClip { id: 5, gain: 1.0, pan: 0.0, pitch: 1.0 }).unwrap();
+        }
+        let mut buf = vec![0.0f32; 2 * 512];
+        m.render(&mut buf, 2);
+        assert_eq!(m.voices.len(), 2);
+        m.render(&mut buf, 2);
+        m.render(&mut buf, 2);
+        assert!(m.tracks.iter().flatten().all(|t| t.src == MusicSource::Synth) || m.tracks.iter().flatten().count() == 0);
+        assert!(m.voices.is_empty());
+    }
+
+    #[test]
+    fn hivebreakers_music_memory_and_decode_time() {
+        // Local only: Hivebreakers' music (WAV, and FLAC from its iOS asset build).
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = std::path::Path::new(&home).join("Desktop/Hivebreakers");
+        for rel in ["assets/audio/music_camp.wav", "ios/build/assets/audio/music_camp.flac", "assets/audio/music_battle.wav", "ios/build/assets/audio/music_battle.flac"] {
+            let Ok(bytes) = std::fs::read(dir.join(rel)) else { continue };
+            if rel.ends_with(".flac") && cfg!(not(feature = "flac")) {
+                continue;
+            }
+            let t = std::time::Instant::now();
+            let c = Clip::decode(&bytes).unwrap();
+            let dec = t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            let r = c.resampled(48_000);
+            let res = t.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("{rel}: file {:.1} MB, {:.1} s, decoded {:.1} MB in {dec:.0} ms, resampled to 48 kHz ({:.1} MB) in {res:.0} ms", bytes.len() as f64 / 1e6, c.duration(), c.bytes() as f64 / 1e6, r.bytes() as f64 / 1e6);
+        }
+    }
+
     #[test]
     fn mixer_is_cheap() {
         let (tx, rx) = channel();
-        let mut m = Mixer::new(bank(), rx, 48_000);
+        let (mut m, _freed) = Mixer::new(bank(), rx, 48_000);
         tx.send(Cmd::Music { intensity: 1.0, mood: 1 }).unwrap();
         let mut buf = vec![0.0f32; 512 * 2];
         let t = std::time::Instant::now();
