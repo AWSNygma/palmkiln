@@ -13,6 +13,22 @@ Nothing a game has to change. Captures of Deadwall's `laststand`, `battle` and `
 - The capture flags are read once at start instead of every frame. The `[audio] disabled` message names the game's flag prefix.
 - Tests validate the WGSL shaders with naga (dev-dependency only). CI also runs clippy for the iOS host.
 
+### Text, audio and input (for Hivebreakers)
+
+Nothing a game has to change: `Gesture`, `Key`, `Ctx::keys`, `Sound`, `Bank`, `Audio::play`/`set_volumes`/`set_music` and `OfflineMix` work as before. The mixer's output for bank sounds and the procedural score is bit-identical to before (compared over 6 s of plays, pans, pitches and a volume change), and `hello` captures are pixel-identical.
+
+- `text` feature: `palmkiln::text::{Text, Style, FontId, Align, TextBox, LineMetrics}`. TrueType/OpenType fonts through fontdue, kerning from `GPOS` (ttf-parser) or `kern`, a shared paged glyph atlas rasterized at drawable-pixel sizes, word wrap, newlines, alignment, line height, tracking, drop shadow, outline, UI or world camera.
+- `Frame::set_clip(Option<[f32; 4]>)`, `Frame::layer_clipped` and `Batch::clip`: scissor rectangles in drawable pixels for the layers that follow. `Batch` has a new public field (`clip`); code that only reads batches is unaffected.
+- `Renderer::update_texture_region` uploads part of a texture (same signature as Dustline's).
+- Audio clips: `audio::Clip` (`decode`, `from_wav` for PCM 8/16/24/32-bit and float 32/64, `from_flac` with the new `flac` feature, `from_f32`, `resampled`), `Audio::add_clip`/`remove_clip`/`play_clip`/`sample_rate`, and the same on `OfflineMix`. Stereo clips are balanced by `pan`.
+- Music from files: `Audio::play_music(MusicSource, fade, gain)` with `MusicSource::{Synth, Clip { id, looped }, Silence}` crossfades with equal power. The procedural score is `Synth` and plays at start, as before. A cut (`fade` 0) still ramps over one 256-frame block.
+- Released clips are handed back to the game thread to be freed; a test counts allocations in the callback (none).
+- `Ctx::twist`: two-finger rotation per frame in radians, counter-clockwise positive (`GestureRecognizer::twist`, `take_twist`, `twist_by`). Not a `Gesture` variant, so exhaustive matches keep compiling.
+- `Ctx::keyboard` (`input::Keyboard`, `KeyCode`, `Mods`, `KeyPress`): every key on the Mac host, held keys, modifiers, auto-repeat and typed text. `KeyCode` is `#[non_exhaustive]`.
+- `Ctx::mouse` (`input::Mouse`): cursor, wheel in pixels, buttons, right-drag on the Mac host.
+- Mac host: trackpad pinch zooms, trackpad rotation and Alt+scroll twist (Alt+scroll no longer zooms). `PK_DEVICE=WxH@S` and `PK_DEVICE_SAFE=l,t,r,b` draw at a device's resolution, pixels per point and safe area in a window scaled to fit; captures are at the device size.
+- New example `text_audio` (features `text`, `flac`).
+
 ### 3D, from Dustline
 
 - New optional features: `3d` (modules `gfx3d` and `mesh`, `Frame::scene`, `palmkiln::glam`), `png` (`Image::from_png`) and `gltf` (`mesh::load_glb`). Without them nothing changes.

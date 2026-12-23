@@ -7,6 +7,8 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 - `crates/palmkiln/`: the engine. All source is in `src/`, one file per module.
 - `crates/palmkiln/examples/minimal.rs`: the README's example. Keep it identical to the README.
 - `crates/palmkiln/examples/scene3d.rs`: the 3D example (feature `3d`). `scene.wgsl` and `finish.wgsl` are the default 3D shaders.
+- `crates/palmkiln/examples/text_audio.rs`: TrueType text, clipping, file audio and twist (features `text`, `flac`).
+- `crates/palmkiln/testdata/`: small audio files made for the tests. Palmkiln is public: commit no fonts, art or audio from games.
 - `examples/hello/`: a complete game plus its iOS project (`ios/`), the template for new games.
 - `scripts/ios_sim.sh`: build, install and launch an example on a simulator.
 - `scripts/check_deadwall.sh`: Deadwall's tests and iOS build against this engine (needs `~/swarmfall`).
@@ -31,6 +33,8 @@ Use `PK_MUTE=1` for every automated run, so nothing opens an audio device.
 A change isn't done until you have seen it work.
 
 - **3D:** `PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=60 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p palmkiln --features 3d --example scene3d`, and `EXAMPLE=scene3d scripts/ios_sim.sh` for iPhone and iPad. The HUD shows how many instances survived culling. A culling change must leave the picture unchanged.
+- **Text and audio:** `PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=90 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p palmkiln --features text,flac --example text_audio`. Text tests use macOS's Arial (or `PK_TEST_FONT`); tests that use a game's fonts or music skip when the files are absent. The audio tests count allocations in the mixer: keep them at zero. A simulator app can't read `~/Desktop` or `~/Documents` (macOS asks for permission and the app hangs at the prompt), so copy test files to `/tmp` before passing their paths in `PK_*` flags.
+- **Phone or iPad layouts on the Mac:** `PK_DEVICE=2622x1206@3 PK_DEVICE_SAFE=62,0,62,21` (pixels@scale, insets in points) makes `ctx.screen`, `ppp`, `safe` and captures match a device.
 - **Anything visible:** capture a frame and look at the PNG.
   `PK_CAPTURE=/tmp/x.png PK_CAPTURE_FRAME=30 PK_CAPTURE_ISOLATE=1 PK_MUTE=1 cargo run --release -p hello`
   Frames are on a fixed 1/60 s clock, so the same frame number gives the same picture. Capture before and after a renderer change and compare pixels; a refactor should change none.
