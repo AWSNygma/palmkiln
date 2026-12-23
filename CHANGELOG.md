@@ -29,6 +29,16 @@ Nothing a game has to change: `Gesture`, `Key`, `Ctx::keys`, `Sound`, `Bank`, `A
 - Mac host: trackpad pinch zooms, trackpad rotation and Alt+scroll twist (Alt+scroll no longer zooms). `PK_DEVICE=WxH@S` and `PK_DEVICE_SAFE=l,t,r,b` draw at a device's resolution, pixels per point and safe area in a window scaled to fit; captures are at the device size.
 - New example `text_audio` (features `text`, `flac`).
 
+### Benchmarks and large 3D scenes
+
+Nothing a game has to change. Captures of `hello` and `scene3d` are pixel-identical; Deadwall passes `scripts/check_deadwall.sh`.
+
+- `PK_BENCH=secs` (and `PK_BENCH_WARMUP`, `PK_BENCH_OFFSCREEN=1`): real-time frame statistics, then exit. `PK_WINDOW=WxH` sets the Mac window's physical size. Examples `bench2d` and `bench3d` reproduce Bevy's `bevymark` and `many_cubes`; `benches/godot/` and `scripts/compare_engines.sh` compare Palmkiln, Bevy and Godot (`docs/BENCHMARKS.md`).
+- 3D culling runs on up to 4 threads above 16,384 instances, and groups instances by mesh with a counting sort instead of sorting them. Within a mesh, instances now keep the order they were drawn in (before, the order was unspecified). 1.6 million cubes: 13.4 → 5.1 ms of culling and upload a frame on an M5 Max.
+- Static instance groups: `Renderer::create_instance_group(mesh, &[Instance]) -> GroupId`, `destroy_instance_group`, `Scene::draw_group`. Kept on the GPU in clusters of 64, culled per cluster. `scene_drawn()` counts them.
+- `Renderer::set_mesh_lods(mesh, &[(screen_size, Option<MeshId>)])`: simpler meshes, or none, by screen size.
+- `Renderer::set_scene_gpu_budget(Option<(ms, min_scale)>)` and `scene_scale()`: dynamic resolution for the 3D scene. With feature `3d` the device now requests timestamp queries when the GPU has them, so this can be turned on at any time.
+
 ### 3D, from Dustline
 
 - New optional features: `3d` (modules `gfx3d` and `mesh`, `Frame::scene`, `palmkiln::glam`), `png` (`Image::from_png`) and `gltf` (`mesh::load_glb`). Without them nothing changes.

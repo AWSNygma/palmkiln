@@ -67,7 +67,7 @@ pub use input::{Gesture, KeyCode, Keyboard, Mods, Mouse, V2};
 pub use platform::{configure, Config};
 pub use sprite::{Cam, Frame, Rgba, Sprite, TerrainDraw, TexId, Uv};
 #[cfg(feature = "3d")]
-pub use gfx3d::{Fx, Hdr, Instance, MeshId, Scene, Scene3DConfig};
+pub use gfx3d::{Fx, GroupId, Hdr, Instance, MeshId, Scene, Scene3DConfig};
 #[cfg(feature = "pbr")]
 pub use model::{Material, ModelData, ModelInfo, Primitive, TextureData};
 #[cfg(feature = "pbr")]

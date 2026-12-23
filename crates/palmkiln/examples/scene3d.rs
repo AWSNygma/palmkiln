@@ -3,6 +3,8 @@
 //!
 //! `cargo run --release -p palmkiln --features 3d --example scene3d`
 //! `SCENE3D_COUNT=4000` sets how many crates stand on the field (default 400).
+//! `SCENE3D_LOD=1` gives the crate a level of detail: a plain red box below 6% of the
+//! screen height, nothing below 2.5%.
 
 use palmkiln::font::Font;
 use palmkiln::gfx3d::PLAIN;
@@ -28,6 +30,7 @@ struct Scene3d {
     pitch: f32,
     dist: f32,
     count: usize,
+    lod: bool,
 }
 
 impl Game for Scene3d {
@@ -51,6 +54,12 @@ impl Game for Scene3d {
             b.cube(Vec3::new(0.0, y, 0.0), Vec3::new(0.52, 0.06, 0.52), shade(wood, 0.7));
         }
         let crate_ = ctx.gfx.upload_mesh(&b.finish());
+        if self.lod {
+            let mut b = MeshBuilder::new();
+            b.box_lohi(Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 1.0, 0.5), rgb(0xc03020), rgb(0xe04030));
+            let far = ctx.gfx.upload_mesh(&b.finish());
+            ctx.gfx.set_mesh_lods(crate_, &[(0.06, Some(far)), (0.025, None)]);
+        }
 
         let mut b = MeshBuilder::new();
         let stone = rgb(0x9a968c);
@@ -147,5 +156,6 @@ impl Game for Scene3d {
 fn main() {
     palmkiln::configure(Config { data_dir_name: "Scene3D", env_prefix: "PK" });
     let count = std::env::var("SCENE3D_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
-    palmkiln::run("Palmkiln 3D", Scene3d { art: None, t: 0.0, yaw: 0.9, pitch: 0.55, dist: 34.0, count });
+    let lod = std::env::var("SCENE3D_LOD").is_ok_and(|v| v == "1");
+    palmkiln::run("Palmkiln 3D", Scene3d { art: None, t: 0.0, yaw: 0.9, pitch: 0.55, dist: 34.0, count, lod });
 }
