@@ -34,6 +34,7 @@ A change isn't done until you have seen it work.
 
 ## Rules
 
+- **Games pull `main`.** Deadwall depends on this repository's `main` branch through git (its `Cargo.lock` pins a commit; it updates with `scripts/engine.sh update`). The `deadwall` CI job builds and tests Deadwall against every commit here; a red `deadwall` job means the change would break a shipped game. Fix the engine, or keep the old API next to the new one; never leave `main` red.
 - **Games depend on this API.** Deadwall is on the App Store. Don't rename or remove a public item, or change what a flag does, without a note in `CHANGELOG.md` saying how a game updates. Prefer adding.
 - **Saves must keep loading.** Don't change `platform::data_dir`, `write_atomic` or the cloud key and file layout in a way that loses a player's data. `Config::data_dir_name` must stay what a shipped game set.
 - **Objective-C class names** (`PKAppDelegate`, `PKSceneDelegate`, ...) are referenced from each game's `Info.plist`. Renaming one breaks every game's launch.

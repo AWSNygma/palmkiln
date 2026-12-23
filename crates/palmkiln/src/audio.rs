@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 pub const BANK_RATE: u32 = 44_100;
 const MAX_VOICES: usize = 40;
+/// Frames mixed per voice pass (stack buffers in the callback).
+const MIX_BLOCK: usize = 256;
 
 pub type Bank = Arc<Vec<Sound>>;
 
@@ -93,7 +95,9 @@ impl Audio {
                 .build_output_stream(config, move |out: &mut [f32], _| mixer.render(out, channels), err, None)
                 .map_err(|e| e.to_string())?,
             cpal::SampleFormat::I16 => {
-                let mut scratch = Vec::new();
+                // Sized up front so the callback never allocates (CoreAudio asks for a few
+                // hundred to a few thousand frames at a time).
+                let mut scratch = Vec::with_capacity(16_384 * channels);
                 device
                     .build_output_stream(
                         config,
@@ -224,10 +228,21 @@ impl Mixer {
         match c {
             Cmd::Play { id, gain, pan, pitch } => {
                 let Some(snd) = self.bank.get(id as usize) else { return };
-                let same: Vec<usize> = self.voices.iter().enumerate().filter(|(_, v)| v.id == id).map(|(i, _)| i).collect();
-                if same.len() >= snd.max_instances.max(1) as usize {
+                // Count this sound's voices and find its oldest in one pass (no allocation:
+                // this runs in the audio callback).
+                let (mut same, mut oldest) = (0usize, None::<(u32, usize)>);
+                for (i, v) in self.voices.iter().enumerate() {
+                    if v.id == id {
+                        same += 1;
+                        // Last of equal ages wins, as `max_by_key` did.
+                        if oldest.is_none_or(|(age, _)| v.age >= age) {
+                            oldest = Some((v.age, i));
+                        }
+                    }
+                }
+                if same >= snd.max_instances.max(1) as usize {
                     // Steal the oldest instance of this sound.
-                    if let Some(&i) = same.iter().max_by_key(|&&i| self.voices[i].age) {
+                    if let Some((_, i)) = oldest {
                         self.voices.swap_remove(i);
                     }
                 }
@@ -265,46 +280,65 @@ impl Mixer {
         while let Ok(c) = self.rx.try_recv() {
             self.command(c);
         }
-        let frames = out.len() / channels.max(1);
+        let channels = channels.max(1);
+        let frames = out.len() / channels;
         let sfx = self.sfx * self.master;
         let mus = self.music_vol * self.master;
-        for f in 0..frames {
-            let (mut l, mut r) = (0.0f32, 0.0f32);
+        // Mix voice by voice over short blocks on the stack: each voice's sample data,
+        // gains and position stay in registers for the whole block instead of being
+        // reloaded for every output sample.
+        let mut done = 0;
+        while done < frames {
+            let n = (frames - done).min(MIX_BLOCK);
+            let mut bl = [0.0f32; MIX_BLOCK];
+            let mut br = [0.0f32; MIX_BLOCK];
             let mut i = 0;
             while i < self.voices.len() {
                 let v = &mut self.voices[i];
-                let data = &self.bank[v.id as usize].data;
-                let p = v.pos as usize;
-                if p + 1 >= data.len() {
-                    self.voices.swap_remove(i);
-                    continue;
+                let data = &self.bank[v.id as usize].data[..];
+                let (gl, gr, inc) = (v.gl, v.gr, v.rate * self.step);
+                let mut pos = v.pos;
+                let mut ended = false;
+                for (l, r) in bl[..n].iter_mut().zip(&mut br[..n]) {
+                    let p = pos as usize;
+                    if p + 1 >= data.len() {
+                        ended = true;
+                        break;
+                    }
+                    let t = (pos - p as f64) as f32;
+                    let s = data[p] + (data[p + 1] - data[p]) * t;
+                    *l += s * gl;
+                    *r += s * gr;
+                    pos += inc;
                 }
-                let t = (v.pos - p as f64) as f32;
-                let s = data[p] + (data[p + 1] - data[p]) * t;
-                l += s * v.gl;
-                r += s * v.gr;
-                v.pos += v.rate * self.step;
-                i += 1;
+                v.pos = pos;
+                if ended {
+                    self.voices.swap_remove(i);
+                } else {
+                    i += 1;
+                }
             }
-            l *= sfx;
-            r *= sfx;
-            if mus > 0.001 {
-                let (ml, mr) = self.music.sample();
-                l += ml * mus;
-                r += mr * mus;
-            }
-            let (l, r) = (soft_clip(l), soft_clip(r));
-            let o = f * channels;
-            match channels {
-                1 => out[o] = (l + r) * 0.5,
-                _ => {
-                    out[o] = l;
-                    out[o + 1] = r;
-                    for c in 2..channels {
-                        out[o + c] = 0.0;
+            for f in 0..n {
+                let (mut l, mut r) = (bl[f] * sfx, br[f] * sfx);
+                if mus > 0.001 {
+                    let (ml, mr) = self.music.sample();
+                    l += ml * mus;
+                    r += mr * mus;
+                }
+                let (l, r) = (soft_clip(l), soft_clip(r));
+                let o = (done + f) * channels;
+                match channels {
+                    1 => out[o] = (l + r) * 0.5,
+                    _ => {
+                        out[o] = l;
+                        out[o + 1] = r;
+                        for c in 2..channels {
+                            out[o + c] = 0.0;
+                        }
                     }
                 }
             }
+            done += n;
         }
         for v in &mut self.voices {
             v.age += 1;
@@ -350,6 +384,11 @@ struct Music {
     chord: usize,
     /// Fixed tempo for tools (the game leaves it `None`: tempo follows intensity).
     tempo: Option<f32>,
+    /// Pad oscillator targets and bass frequency for `tones_for` (chord, mood); they only
+    /// change with the chord, so the `powf`s run once per chord, not every sample.
+    tones_for: Option<(usize, u8)>,
+    targets: [f32; 8],
+    bass_f: f32,
 }
 
 /// i - VI - III - V in A minor (semitones from A).
@@ -379,6 +418,9 @@ impl Music {
             beat: 0,
             chord: 0,
             tempo: None,
+            tones_for: None,
+            targets: [0.0; 8],
+            bass_f: 0.0,
         }
     }
 
@@ -418,16 +460,20 @@ impl Music {
             }
         }
         // Pad: 3 chord tones x 2 detuned oscillators, plus root an octave down.
-        let ch = CHORDS[self.chord];
-        let base = if self.mood == 0 { 110.0 } else { 98.0 };
-        let mut targets = [0.0f32; 8];
-        for (i, &semi) in ch.iter().enumerate() {
-            let f = base * 2f32.powf(semi as f32 / 12.0);
-            targets[i * 2] = f * 1.003;
-            targets[i * 2 + 1] = f * 0.997;
+        if self.tones_for != Some((self.chord, self.mood)) {
+            self.tones_for = Some((self.chord, self.mood));
+            let ch = CHORDS[self.chord];
+            let base = if self.mood == 0 { 110.0 } else { 98.0 };
+            for (i, &semi) in ch.iter().enumerate() {
+                let f = base * 2f32.powf(semi as f32 / 12.0);
+                self.targets[i * 2] = f * 1.003;
+                self.targets[i * 2 + 1] = f * 0.997;
+            }
+            self.targets[6] = base * 2f32.powf(ch[0] as f32 / 12.0) * 0.5;
+            self.targets[7] = self.targets[6] * 1.5;
+            self.bass_f = base * 2f32.powf(ch[0] as f32 / 12.0) * 0.5;
         }
-        targets[6] = base * 2f32.powf(ch[0] as f32 / 12.0) * 0.5;
-        targets[7] = targets[6] * 1.5;
+        let targets = self.targets;
         let (mut l, mut r) = (0.0, 0.0);
         for i in 0..8 {
             // Glide between chords.
@@ -451,7 +497,7 @@ impl Music {
 
         // Bass pulse.
         if k > 0.25 {
-            let bf = base * 2f32.powf(ch[0] as f32 / 12.0) * 0.5;
+            let bf = self.bass_f;
             self.bass_phase = (self.bass_phase + bf * dt).fract();
             let env = 1.0 - (self.t / (beat_len as f64 * 0.5)).fract() as f32;
             let b = (self.bass_phase * std::f32::consts::TAU).sin() * env * env * 0.12 * ((k - 0.25) / 0.75);
@@ -536,6 +582,29 @@ mod tests {
     }
 
     #[test]
+    fn mixer_full_load_is_cheap() {
+        // 40 voices of 1 s sounds, 4 new plays per block, music at full intensity.
+        let tone: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let bank: Bank = Arc::new((0..8).map(|_| Sound { data: tone.clone(), max_instances: 8, base_gain: 1.0 }).collect());
+        let (tx, rx) = channel();
+        let mut m = Mixer::new(bank, rx, 48_000);
+        tx.send(Cmd::MusicNow { intensity: 1.0, mood: 1 }).unwrap();
+        let mut buf = vec![0.0f32; 512 * 2];
+        let t = std::time::Instant::now();
+        for b in 0..48_000 * 10 / 512 {
+            for k in 0..4 {
+                tx.send(Cmd::Play { id: ((b + k) % 8) as u16, gain: 0.5, pan: 0.2, pitch: 1.0 + k as f32 * 0.1 }).unwrap();
+            }
+            m.render(&mut buf, 2);
+            assert!(buf.iter().all(|s| s.is_finite()));
+        }
+        let secs = t.elapsed().as_secs_f64();
+        assert_eq!(m.voices.len(), MAX_VOICES);
+        assert!(secs < 1.0, "10s of audio took {secs:.3}s");
+        eprintln!("mixer, 40 voices + music: 10s audio in {:.1} ms ({:.2}% of one core)", secs * 1000.0, secs * 10.0);
+    }
+
+    #[test]
     fn mixer_is_cheap() {
         let (tx, rx) = channel();
         let mut m = Mixer::new(bank(), rx, 48_000);
@@ -555,3 +624,4 @@ mod tests {
         eprintln!("mixer: 10s audio in {:.1} ms ({:.2}% of one core)", secs * 1000.0, secs * 10.0);
     }
 }
+

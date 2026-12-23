@@ -87,6 +87,117 @@ pub struct Renderer {
         Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     terrain_extension_source: Option<&'static str>,
     terrains: Vec<Option<Terrain>>,
+    /// `PK_GPU_TIMING=1`: GPU time of the main pass, from timestamp queries.
+    timer: Option<GpuTimer>,
+}
+
+/// Measures the GPU time of the main pass with two timestamps per frame, read back a few
+/// frames later through a small ring of buffers so the CPU never waits for the GPU.
+struct GpuTimer {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    /// Readback buffers; `Some(flag)` while mapping, the flag set once the data is there.
+    ring: Vec<(wgpu::Buffer, Option<Arc<std::sync::atomic::AtomicBool>>)>,
+    /// Ring slot this frame's timestamps go to (none free: this frame isn't timed).
+    slot: Option<usize>,
+    /// Nanoseconds per timestamp tick.
+    period: f64,
+    /// Main-pass milliseconds of the frames since the last log line.
+    window: Vec<f32>,
+    last_ms: Option<f32>,
+    since: std::time::Instant,
+}
+
+impl GpuTimer {
+    const RING: usize = 4;
+
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuTimer {
+        let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("gpu timing"), ty: wgpu::QueryType::Timestamp, count: 2 });
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu timing resolve"),
+            size: 16,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let ring = (0..Self::RING)
+            .map(|_| {
+                let b = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("gpu timing read"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                (b, None)
+            })
+            .collect();
+        GpuTimer {
+            set,
+            resolve,
+            ring,
+            slot: None,
+            period: queue.get_timestamp_period() as f64,
+            window: Vec::with_capacity(256),
+            last_ms: None,
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// Collect finished readbacks and pick a free slot for this frame.
+    fn begin(&mut self, device: &wgpu::Device) {
+        let _ = device.poll(wgpu::PollType::Poll);
+        for (buf, pending) in &mut self.ring {
+            if pending.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire)) {
+                let t = {
+                    let data = buf.slice(..).get_mapped_range().expect("gpu timing map");
+                    let t: [u64; 2] = bytemuck::pod_read_unaligned(&data[..16]);
+                    t
+                };
+                buf.unmap();
+                *pending = None;
+                if t[1] > t[0] {
+                    let ms = ((t[1] - t[0]) as f64 * self.period / 1.0e6) as f32;
+                    self.last_ms = Some(ms);
+                    self.window.push(ms);
+                }
+            }
+        }
+        self.slot = self.ring.iter().position(|(_, p)| p.is_none());
+        if self.since.elapsed().as_secs_f32() >= 2.0 && !self.window.is_empty() {
+            let w = &mut self.window;
+            w.sort_by(|a, b| a.total_cmp(b));
+            let avg = w.iter().sum::<f32>() / w.len() as f32;
+            let p95 = w[(w.len() * 95 / 100).min(w.len() - 1)];
+            println!("[gpu] frames={} pass avg={avg:.3}ms p95={p95:.3}ms max={:.3}ms", w.len(), w[w.len() - 1]);
+            w.clear();
+            self.since = std::time::Instant::now();
+        }
+    }
+
+    fn writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        self.slot?;
+        Some(wgpu::RenderPassTimestampWrites { query_set: &self.set, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) })
+    }
+
+    fn resolve(&self, enc: &mut wgpu::CommandEncoder) {
+        if let Some(i) = self.slot {
+            enc.resolve_query_set(&self.set, 0..2, &self.resolve, 0);
+            enc.copy_buffer_to_buffer(&self.resolve, 0, &self.ring[i].0, 0, 16);
+        }
+    }
+
+    /// After submit: start reading this frame's timestamps back.
+    fn submitted(&mut self) {
+        if let Some(i) = self.slot.take() {
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let f = flag.clone();
+            self.ring[i].0.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                if r.is_ok() {
+                    f.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+            self.ring[i].1 = Some(flag);
+        }
+    }
 }
 
 struct Terrain {
@@ -114,9 +225,11 @@ impl Renderer {
         }))
         .expect("no GPU adapter");
         let adapter_name = adapter.get_info().name;
+        let timing = crate::platform::engine_env("GPU_TIMING").is_some();
+        let timing = timing && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("palmkiln"),
-            required_features: wgpu::Features::empty(),
+            required_features: if timing { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             ..Default::default()
         }))
@@ -255,7 +368,12 @@ impl Renderer {
         });
 
         let belt = wgpu::util::StagingBelt::new(device.clone(), 1 << 20);
+        let timer = timing.then(|| GpuTimer::new(&device, &queue));
+        if crate::platform::engine_env("GPU_TIMING").is_some() && timer.is_none() {
+            eprintln!("[gpu] timing unavailable: the adapter has no timestamp queries");
+        }
         Renderer {
+            timer,
             belt,
             device,
             queue,
@@ -899,19 +1017,37 @@ impl Renderer {
 
     /// Draw the frame. Returns false if the surface wasn't available (skip frame).
     pub fn render(&mut self, frame: &Frame) -> bool {
+        if let Some(t) = self.timer.as_mut() {
+            t.begin(&self.device);
+        }
+        // Record the uploads first and take the drawable as late as possible: iOS has only a
+        // few, and holding one while the CPU copies sprites can make the next frame wait.
+        let mut enc = self.upload(frame);
         let surface_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+            other => {
+                if matches!(other, wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) {
+                    self.surface.configure(&self.device, &self.config);
+                }
+                // Submit the uploads anyway so the staging belt gets its chunks back.
+                self.queue.submit([enc.finish()]);
                 return false;
             }
-            _ => return false,
         };
         let view = surface_tex.texture.create_view(&Default::default());
-        let enc = self.encode(frame, &view);
+        self.draw(frame, &view, &mut enc, true);
         self.queue.submit([enc.finish()]);
+        if let Some(t) = self.timer.as_mut() {
+            t.submitted();
+        }
         self.queue.present(surface_tex);
         true
+    }
+
+    /// GPU milliseconds of the main pass for a recent frame (`PK_GPU_TIMING=1` only), for
+    /// a game's own performance overlay.
+    pub fn gpu_ms(&self) -> Option<f32> {
+        self.timer.as_ref().and_then(|t| t.last_ms)
     }
 
     /// Development capture: draw `frame` into an offscreen target the size
@@ -930,7 +1066,8 @@ impl Renderer {
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
-        let mut enc = self.encode(frame, &view);
+        let mut enc = self.upload(frame);
+        self.draw(frame, &view, &mut enc, false);
         let row = (w * 4).div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("capture read"),
@@ -964,7 +1101,8 @@ impl Renderer {
         std::fs::write(path, im.to_png_rgb())
     }
 
-    fn encode(&mut self, frame: &Frame, view: &wgpu::TextureView) -> wgpu::CommandEncoder {
+    /// A new encoder holding this frame's uploads: sprites, cameras, terrain uniform.
+    fn upload(&mut self, frame: &Frame) -> wgpu::CommandEncoder {
         let n = frame.sprites.len() as u64;
         let render_world = frame.world;
         if n > self.capacity {
@@ -989,6 +1127,13 @@ impl Renderer {
             }
         }
         self.belt.finish_and_recall_on_submit(&enc);
+        enc
+    }
+
+    /// Record the main pass (terrain, then the sprite layers) into `view`.
+    fn draw(&self, frame: &Frame, view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder, timed: bool) {
+        let n = (frame.sprites.len() as u64).min(self.capacity);
+        let timer = if timed { self.timer.as_ref() } else { None };
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
@@ -1007,7 +1152,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timer.and_then(|t| t.writes()),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1055,6 +1200,8 @@ impl Renderer {
                 pass.draw(0..4, b.start..end);
             }
         }
-        enc
+        if let Some(t) = timer {
+            t.resolve(enc);
+        }
     }
 }

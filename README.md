@@ -19,6 +19,24 @@ Games draw their art in code at launch (the SDF painter and atlas packer are par
 |---|---|---|
 | **Deadwall**: colony-survival RTS, thousands of infected on screen | iPhone, iPad | [App Store](https://apps.apple.com/us/app/deadwall/id6845838249) · [Website](https://skullchest.com/deadwall) |
 
+### Using Palmkiln in a game
+
+Depend on the `main` branch through git; your `Cargo.lock` pins the exact commit, so nothing changes until you run `cargo update -p palmkiln`:
+
+```toml
+[dependencies]
+palmkiln = { git = "https://github.com/AWSNygma/palmkiln", branch = "main" }
+```
+
+To try engine changes in a game before pushing them, point Cargo at a local checkout in the game's (uncommitted) `.cargo/config.toml`:
+
+```toml
+[patch."https://github.com/AWSNygma/palmkiln"]
+palmkiln = { path = "../palmkiln/crates/palmkiln" }
+```
+
+CI here also builds and tests Deadwall against every engine commit, so `main` stays safe to pull. `CHANGELOG.md` says what a game must change when the API moves.
+
 Palmkiln 0.1 is Deadwall's engine, taken out of the game so other games can share it. In the iPhone 18 Pro Max simulator Deadwall holds 60 fps with 15,000 awake infected attacking at once (23,000 to 28,000 sprites a frame).
 
 ## Quick start
