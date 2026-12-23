@@ -2,8 +2,9 @@
 //!
 //! - Sounds are mono f32 buffers at `BANK_RATE`, generated procedurally at
 //!   startup by the game (no asset files).
-//! - The game thread sends commands over a channel; the audio callback drains
-//!   them, so the callback never blocks on a lock.
+//! - The game thread sends commands over a bounded, preallocated channel; the audio
+//!   callback drains them, so the callback never blocks on a lock, allocates or frees.
+//!   (An unbounded `mpsc` channel frees a block every 31 messages on the receiving side.)
 //! - Voice stealing with a per-sound instance cap keeps 20 rifles firing at
 //!   once from turning into noise (and bounds CPU).
 //! - Procedural music runs inside the callback and follows an `intensity`
@@ -12,6 +13,10 @@
 //!   `flac`), mono or stereo, at any sample rate. Clips are added at run time
 //!   (`Audio::add_clip`), and music tracks loop and crossfade (`Audio::play_music`).
 //!   The procedural score is one of the music sources, and the one playing at start.
+//! - One dialogue line plays at a time on its own bus (`Audio::say`); its loudness is
+//!   published for lip-sync and the music ducks under it.
+//! - Games can write their own sound in code ([`Source`]: engine drones, adaptive scores)
+//!   and loop clips with gliding gain and pitch ([`Looper`]); both run in the callback.
 //!
 //! Music from files is decoded into memory (16-bit), not streamed. Measured on an M-series
 //! Mac with Hivebreakers' tracks (53 s and 38 s, 44.1 kHz stereo): 9.4 + 6.8 MB decoded
@@ -20,7 +25,8 @@
 //! playing track loaded holds about 10 MB a minute of music. Streaming would save that but
 //! needs a decoder thread and a lock-free ring feeding the callback; not worth it at this size.
 
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
 pub const BANK_RATE: u32 = 44_100;
@@ -41,6 +47,132 @@ pub struct Sound {
 pub const MAX_CLIPS: usize = 1024;
 /// Music sources sounding at once (the new track and those still fading out).
 const MAX_TRACKS: usize = 4;
+
+/// Sources playing at once (`Audio::add_source`; the table is allocated up front).
+pub const MAX_SOURCES: usize = 32;
+
+/// Sound made in code, mixed on the audio thread: engine drones, a game's own adaptive
+/// score, synthesized ambience. Add one with [`Audio::add_source`] and steer it with
+/// [`Audio::set_param`].
+///
+/// `render` runs in the audio callback: it must not allocate, lock, do I/O or block.
+/// Allocate everything in the constructor; the box is dropped on the game thread.
+pub trait Source: Send + 'static {
+    /// Add `l.len()` frames into `l` and `r` (they already hold other sound), at `rate` Hz.
+    fn render(&mut self, l: &mut [f32], r: &mut [f32], rate: u32);
+    /// A value sent with [`Audio::set_param`]. What `param` means is up to the source.
+    fn set_param(&mut self, param: u16, value: f32) {
+        let _ = (param, value);
+    }
+}
+
+/// Where a [`Source`] plays: the effects bus (effects volume) or the music bus (music
+/// volume, ducked under dialogue).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bus {
+    Sfx,
+    Music,
+}
+
+/// A source added with [`Audio::add_source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SourceId(pub u32);
+
+/// A clip looped forever whose gain, pitch and pan glide to the values set with
+/// [`Audio::set_param`]: engines, wind, rain, crowds. Starts silent (gain 0).
+pub struct Looper {
+    clip: Arc<Clip>,
+    pos: f64,
+    gain: [f32; 2],
+    pitch: [f32; 2],
+    pan: [f32; 2],
+    glide: f32,
+}
+
+impl Looper {
+    /// Param: loudness 0.. (glides).
+    pub const GAIN: u16 = 0;
+    /// Param: speed multiplier, 1 = as recorded (glides).
+    pub const PITCH: u16 = 1;
+    /// Param: -1 (left) to 1 (right) (glides).
+    pub const PAN: u16 = 2;
+
+    pub fn new(clip: impl Into<Arc<Clip>>) -> Looper {
+        Looper { clip: clip.into(), pos: 0.0, gain: [0.0; 2], pitch: [1.0; 2], pan: [0.0; 2], glide: 0.08 }
+    }
+
+    /// Seconds for gain, pitch and pan to get most of the way (63%) to a new value
+    /// (default 0.08).
+    pub fn glide(mut self, secs: f32) -> Looper {
+        self.glide = secs.max(0.0);
+        self
+    }
+
+    /// Start at this gain instead of silent.
+    pub fn gain(mut self, gain: f32) -> Looper {
+        self.gain = [gain.max(0.0); 2];
+        self
+    }
+}
+
+impl Source for Looper {
+    fn render(&mut self, l: &mut [f32], r: &mut [f32], rate: u32) {
+        let data = &self.clip.samples[..];
+        let ch = self.clip.channels.max(1) as usize;
+        let frames = data.len() / ch;
+        if frames < 2 {
+            return;
+        }
+        let k = if self.glide > 0.0 { 1.0 - (-1.0 / (self.glide * rate as f32)).exp() } else { 1.0 };
+        let step = self.clip.rate as f64 / rate.max(1) as f64;
+        let mut pos = self.pos;
+        for (lo, ro) in l.iter_mut().zip(r.iter_mut()) {
+            self.gain[0] += (self.gain[1] - self.gain[0]) * k;
+            self.pitch[0] += (self.pitch[1] - self.pitch[0]) * k;
+            self.pan[0] += (self.pan[1] - self.pan[0]) * k;
+            if self.gain[0] < 1e-5 && self.gain[1] == 0.0 {
+                continue;
+            }
+            let p = pos as usize % (frames - 1);
+            let t = (pos - pos.floor()) as f32;
+            let (a, b) = if ch == 2 {
+                let m = |i: usize| (data[i * 2] as f32 + data[i * 2 + 1] as f32) * 0.5;
+                (m(p), m(p + 1))
+            } else {
+                (data[p] as f32, data[p + 1] as f32)
+            };
+            let v = (a + (b - a) * t) / 32768.0 * self.gain[0];
+            let ang = (self.pan[0].clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+            *lo += v * ang.cos() * std::f32::consts::SQRT_2;
+            *ro += v * ang.sin() * std::f32::consts::SQRT_2;
+            pos += step * self.pitch[0].max(0.01) as f64;
+            if pos >= (frames - 1) as f64 {
+                pos -= (frames - 1) as f64;
+            }
+        }
+        self.pos = pos;
+    }
+
+    fn set_param(&mut self, param: u16, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        match param {
+            Self::GAIN => self.gain[1] = value.max(0.0),
+            Self::PITCH => self.pitch[1] = value.max(0.01),
+            Self::PAN => self.pan[1] = value.clamp(-1.0, 1.0),
+            _ => {}
+        }
+    }
+}
+
+/// Published by the audio thread: is a dialogue line playing, and how loud is it now.
+#[derive(Default)]
+struct Meter {
+    playing: AtomicBool,
+    /// f32 bits, 0..1.
+    level: AtomicU32,
+}
 
 /// A clip added with [`Audio::add_clip`] (or [`OfflineMix::add_clip`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -311,6 +443,13 @@ enum Cmd {
     /// Tools only: hold the tempo, so beats fall on a known grid.
     Tempo(Option<f32>),
     StopAll,
+    Say { id: u32, gain: f32 },
+    StopVoice,
+    VoiceVolume(f32),
+    Duck(f32),
+    AddSource { id: u32, src: Box<dyn Source>, bus: Bus },
+    RemoveSource(u32),
+    Param { id: u32, param: u16, value: f32 },
 }
 
 /// What a voice plays: a bank sound or a clip.
@@ -352,18 +491,51 @@ struct ClipIds {
 
 impl ClipIds {
     fn alloc(&mut self) -> Option<u32> {
-        self.free.pop().or_else(|| (self.next < MAX_CLIPS as u32).then(|| {
+        self.alloc_below(MAX_CLIPS as u32)
+    }
+
+    fn alloc_below(&mut self, max: u32) -> Option<u32> {
+        self.free.pop().or_else(|| (self.next < max).then(|| {
             self.next += 1;
             self.next - 1
         }))
     }
+
+    fn release(&mut self, id: u32) -> bool {
+        if id < self.next && !self.free.contains(&id) {
+            self.free.push(id);
+            true
+        } else {
+            false
+        }
+    }
 }
 
+/// What the audio thread hands back to the game thread to free.
+struct Freed {
+    clips: Receiver<Arc<Clip>>,
+    sources: Receiver<Box<dyn Source>>,
+}
+
+impl Freed {
+    fn collect(&self) {
+        while self.clips.try_recv().is_ok() {}
+        while self.sources.try_recv().is_ok() {}
+    }
+}
+
+/// Commands the channel holds before the game thread keeps the rest in `overflow`.
+const CMD_QUEUE: usize = 4096;
+
 pub struct Audio {
-    tx: Option<Sender<Cmd>>,
-    /// Clips the callback let go of, dropped here rather than freed on the audio thread.
-    freed: Option<Receiver<Arc<Clip>>>,
+    tx: Option<SyncSender<Cmd>>,
+    /// Commands that didn't fit in the channel, sent first by the next `send`, in order.
+    overflow: Mutex<std::collections::VecDeque<Cmd>>,
+    /// Clips and sources the callback let go of, dropped here rather than on the audio thread.
+    freed: Option<Freed>,
     ids: Mutex<ClipIds>,
+    source_ids: Mutex<ClipIds>,
+    meter: Arc<Meter>,
     rate: u32,
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     stream: Option<cpal::Stream>,
@@ -374,10 +546,18 @@ impl Audio {
     /// Start output. Falls back to a silent no-op if there's no device, or when
     /// `PK_MUTE` is set (automated captures and tests).
     pub fn new(bank: Bank) -> Audio {
+        Self::with_music(bank, MusicSource::Synth)
+    }
+
+    /// Start output with `music` on the music bus from the first sample:
+    /// `MusicSource::Silence` for a game with its own score (a `Source` on `Bus::Music`
+    /// or clips), so the built-in score never sounds. A `Clip` source starts silent (no
+    /// clip is loaded yet); call `play_music` once it is added.
+    pub fn with_music(bank: Bank, music: MusicSource) -> Audio {
         let started = if crate::platform::engine_env("MUTE").is_some() {
             Err(format!("{}_MUTE is set", crate::platform::config().env_prefix))
         } else {
-            Self::start(bank)
+            Self::start(bank, music)
         };
         match started {
             Ok(a) => a,
@@ -385,8 +565,11 @@ impl Audio {
                 eprintln!("[audio] disabled: {e}");
                 Audio {
                     tx: None,
+                    overflow: Mutex::new(std::collections::VecDeque::new()),
                     freed: None,
                     ids: Mutex::new(ClipIds::default()),
+                    source_ids: Mutex::new(ClipIds::default()),
+                    meter: Arc::new(Meter::default()),
                     rate: 48_000,
                     #[cfg(any(target_os = "ios", target_os = "macos"))]
                     stream: None,
@@ -397,7 +580,7 @@ impl Audio {
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos"))]
-    fn start(bank: Bank) -> Result<Audio, String> {
+    fn start(bank: Bank, music: MusicSource) -> Result<Audio, String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("no output device")?;
@@ -406,8 +589,10 @@ impl Audio {
         let config = supported.config();
         let sr = config.sample_rate;
         let channels = config.channels as usize;
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(CMD_QUEUE);
         let (mut mixer, freed) = Mixer::new(bank, rx, sr);
+        mixer.start_music(music);
+        let meter = mixer.meter.clone();
         let err = |e| eprintln!("[audio] stream error: {e}");
         let stream = match format {
             cpal::SampleFormat::F32 => device
@@ -435,17 +620,43 @@ impl Audio {
             f => return Err(format!("unsupported sample format {f:?}")),
         };
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Audio { tx: Some(tx), freed: Some(freed), ids: Mutex::new(ClipIds::default()), rate: sr, stream: Some(stream), enabled: true })
+        Ok(Audio {
+            tx: Some(tx),
+            overflow: Mutex::new(std::collections::VecDeque::new()),
+            freed: Some(freed),
+            ids: Mutex::new(ClipIds::default()),
+            source_ids: Mutex::new(ClipIds::default()),
+            meter,
+            rate: sr,
+            stream: Some(stream),
+            enabled: true,
+        })
     }
 
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]
-    fn start(_bank: Bank) -> Result<Audio, String> {
+    fn start(_bank: Bank, _music: MusicSource) -> Result<Audio, String> {
         Err("unsupported platform".into())
     }
 
+    /// Queue a command without blocking. If the channel is full (the audio thread has
+    /// stalled), keep it here and send it, in order, with the next one.
     fn send(&self, c: Cmd) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(c);
+        use std::sync::mpsc::TrySendError;
+        let Some(tx) = &self.tx else { return };
+        let Ok(mut over) = self.overflow.lock() else { return };
+        over.push_back(c);
+        while let Some(c) = over.pop_front() {
+            match tx.try_send(c) {
+                Ok(()) => {}
+                Err(TrySendError::Full(c)) => {
+                    over.push_front(c);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    over.clear();
+                    break;
+                }
+            }
         }
     }
 
@@ -466,6 +677,7 @@ impl Audio {
     }
 
     pub fn stop_all(&self) {
+        self.meter.playing.store(false, Ordering::Release);
         self.send(Cmd::StopAll);
     }
 
@@ -489,9 +701,65 @@ impl Audio {
     pub fn remove_clip(&self, id: ClipId) {
         self.collect_freed();
         if let Ok(mut ids) = self.ids.lock() {
-            if id.0 < ids.next && !ids.free.contains(&id.0) {
-                ids.free.push(id.0);
+            if ids.release(id.0) {
                 self.send(Cmd::RemoveClip(id.0));
+            }
+        }
+    }
+
+    /// Play a clip as a line of dialogue on the voice bus, replacing any line playing.
+    /// The music ducks under it (`set_duck`) and `voice_level` follows its loudness.
+    pub fn say(&self, id: ClipId, gain: f32) {
+        // Playing from now, so the game sees no gap before the audio thread starts the line.
+        self.meter.playing.store(self.tx.is_some(), Ordering::Release);
+        self.send(Cmd::Say { id: id.0, gain });
+    }
+
+    pub fn stop_voice(&self) {
+        self.meter.playing.store(false, Ordering::Release);
+        self.send(Cmd::StopVoice);
+    }
+
+    /// A dialogue line is playing.
+    pub fn voice_playing(&self) -> bool {
+        self.meter.playing.load(Ordering::Acquire)
+    }
+
+    /// The dialogue's loudness now, 0..1 (about 30 ms attack, 120 ms release), for mouths.
+    pub fn voice_level(&self) -> f32 {
+        f32::from_bits(self.meter.level.load(Ordering::Relaxed))
+    }
+
+    /// Dialogue volume (default 1), on top of the master volume.
+    pub fn set_voice_volume(&self, v: f32) {
+        self.send(Cmd::VoiceVolume(v.max(0.0)));
+    }
+
+    /// How far music drops while dialogue plays: 1 = not at all, default 0.45.
+    pub fn set_duck(&self, level: f32) {
+        self.send(Cmd::Duck(level.clamp(0.0, 1.0)));
+    }
+
+    /// Start a sound source made in code on `bus`. `None` when `MAX_SOURCES` are playing.
+    pub fn add_source(&self, src: impl Source, bus: Bus) -> Option<SourceId> {
+        self.collect_freed();
+        let id = self.source_ids.lock().ok()?.alloc_below(MAX_SOURCES as u32)?;
+        self.send(Cmd::AddSource { id, src: Box::new(src), bus });
+        Some(SourceId(id))
+    }
+
+    /// Send a value to a source (`Source::set_param`); for a [`Looper`], `Looper::GAIN`,
+    /// `PITCH` or `PAN`.
+    pub fn set_param(&self, id: SourceId, param: u16, value: f32) {
+        self.send(Cmd::Param { id: id.0, param, value });
+    }
+
+    /// Stop a source. It is dropped on the game thread at a later `Audio` call.
+    pub fn remove_source(&self, id: SourceId) {
+        self.collect_freed();
+        if let Ok(mut ids) = self.source_ids.lock() {
+            if ids.release(id.0) {
+                self.send(Cmd::RemoveSource(id.0));
             }
         }
     }
@@ -513,8 +781,8 @@ impl Audio {
     }
 
     fn collect_freed(&self) {
-        if let Some(rx) = &self.freed {
-            while rx.try_recv().is_ok() {}
+        if let Some(f) = &self.freed {
+            f.collect();
         }
     }
 
@@ -533,49 +801,89 @@ impl Audio {
 /// soundtrack): queue commands, then pull interleaved samples.
 pub struct OfflineMix {
     m: Mixer,
-    tx: Sender<Cmd>,
+    /// Commands waiting for the next `render`, applied in order at its start. A queue the
+    /// caller fills rather than a channel, so `render` never frees (an `mpsc` channel's
+    /// receiver frees a block every 31 messages), as with the live callback.
+    queue: std::cell::RefCell<std::collections::VecDeque<Cmd>>,
+    /// Keeps the mixer's (always empty) command channel connected.
+    _tx: SyncSender<Cmd>,
     ids: ClipIds,
-    _freed: Receiver<Arc<Clip>>,
+    source_ids: ClipIds,
+    freed: Freed,
 }
 
 impl OfflineMix {
     pub fn new(bank: Bank, sample_rate: u32) -> OfflineMix {
-        let (tx, rx) = channel();
-        let (m, freed) = Mixer::new(bank, rx, sample_rate);
-        OfflineMix { m, tx, ids: ClipIds::default(), _freed: freed }
+        Self::with_music(bank, sample_rate, MusicSource::Synth)
+    }
+    /// As `Audio::with_music`.
+    pub fn with_music(bank: Bank, sample_rate: u32, music: MusicSource) -> OfflineMix {
+        let (tx, rx) = sync_channel(1);
+        let (mut m, freed) = Mixer::new(bank, rx, sample_rate);
+        m.start_music(music);
+        let queue = std::cell::RefCell::new(std::collections::VecDeque::with_capacity(256));
+        OfflineMix { m, queue, _tx: tx, ids: ClipIds::default(), source_ids: ClipIds::default(), freed }
+    }
+    fn send(&self, c: Cmd) {
+        self.queue.borrow_mut().push_back(c);
+    }
+    /// As `Audio::say`.
+    pub fn say(&self, id: ClipId, gain: f32) {
+        self.send(Cmd::Say { id: id.0, gain });
+    }
+    /// As `Audio::add_source`.
+    pub fn add_source(&mut self, src: impl Source, bus: Bus) -> Option<SourceId> {
+        self.freed.collect();
+        let id = self.source_ids.alloc_below(MAX_SOURCES as u32)?;
+        self.send(Cmd::AddSource { id, src: Box::new(src), bus });
+        Some(SourceId(id))
+    }
+    /// As `Audio::set_param`.
+    pub fn set_param(&self, id: SourceId, param: u16, value: f32) {
+        self.send(Cmd::Param { id: id.0, param, value });
+    }
+    /// As `Audio::remove_source`.
+    pub fn remove_source(&mut self, id: SourceId) {
+        if self.source_ids.release(id.0) {
+            self.send(Cmd::RemoveSource(id.0));
+        }
+        self.freed.collect();
     }
     /// As `Audio::add_clip`.
     pub fn add_clip(&mut self, clip: impl Into<Arc<Clip>>, max_instances: u8, base_gain: f32) -> Option<ClipId> {
         let id = self.ids.alloc()?;
-        let _ = self.tx.send(Cmd::AddClip { id, clip: clip.into(), max_instances, base_gain });
+        self.send(Cmd::AddClip { id, clip: clip.into(), max_instances, base_gain });
         Some(ClipId(id))
     }
     pub fn play_clip(&self, id: ClipId, gain: f32, pan: f32, pitch: f32) {
-        let _ = self.tx.send(Cmd::PlayClip { id: id.0, gain, pan, pitch });
+        self.send(Cmd::PlayClip { id: id.0, gain, pan, pitch });
     }
     pub fn play_music(&self, src: MusicSource, fade: f32, gain: f32) {
-        let _ = self.tx.send(Cmd::PlayMusic { src, fade, gain });
+        self.send(Cmd::PlayMusic { src, fade, gain });
     }
     pub fn play(&self, id: u16, gain: f32, pan: f32, pitch: f32) {
-        let _ = self.tx.send(Cmd::Play { id, gain, pan, pitch });
+        self.send(Cmd::Play { id, gain, pan, pitch });
     }
     pub fn set_music(&self, intensity: f32, mood: u8) {
-        let _ = self.tx.send(Cmd::Music { intensity, mood });
+        self.send(Cmd::Music { intensity, mood });
     }
     pub fn set_volumes(&self, master: f32, sfx: f32, music: f32) {
-        let _ = self.tx.send(Cmd::Volumes { master, sfx, music });
+        self.send(Cmd::Volumes { master, sfx, music });
     }
     /// Jump to an intensity at once, so drums can come in exactly on a bar.
     pub fn set_music_now(&self, intensity: f32, mood: u8) {
-        let _ = self.tx.send(Cmd::MusicNow { intensity, mood });
+        self.send(Cmd::MusicNow { intensity, mood });
     }
     /// Hold the tempo (beats per minute), or let it follow intensity again (`None`).
     /// Held, beat n starts exactly at n * 60 / bpm seconds.
     pub fn lock_tempo(&self, bpm: Option<f32>) {
-        let _ = self.tx.send(Cmd::Tempo(bpm));
+        self.send(Cmd::Tempo(bpm));
     }
     /// Fill `out` (interleaved, `channels` per frame).
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
+        while let Some(c) = self.queue.get_mut().pop_front() {
+            self.m.command(c);
+        }
         self.m.render(out, channels);
     }
 }
@@ -598,11 +906,25 @@ struct Mixer {
     freed: SyncSender<Arc<Clip>>,
     held: Vec<Arc<Clip>>,
     tracks: [Option<Track>; MAX_TRACKS],
+    /// The dialogue line: clip, position in its frames, gain.
+    dialogue: Option<(u32, f64, f32)>,
+    voice_vol: f32,
+    /// Music gain under dialogue, gliding to `duck_level` (or back to 1).
+    duck: f32,
+    duck_level: f32,
+    /// Smoothed dialogue peak for the meter.
+    level: f32,
+    meter: Arc<Meter>,
+    /// Sources by id, `MAX_SOURCES` long from the start.
+    sources: Vec<Option<(Box<dyn Source>, Bus)>>,
+    freed_sources: SyncSender<Box<dyn Source>>,
+    held_sources: Vec<Box<dyn Source>>,
 }
 
 impl Mixer {
-    fn new(bank: Bank, rx: Receiver<Cmd>, sr: u32) -> (Mixer, Receiver<Arc<Clip>>) {
+    fn new(bank: Bank, rx: Receiver<Cmd>, sr: u32) -> (Mixer, Freed) {
         let (freed, freed_rx) = sync_channel(64);
+        let (freed_sources, sources_rx) = sync_channel(MAX_SOURCES);
         let synth = Track { src: MusicSource::Synth, pos: 0.0, fade: 1.0, target: 1.0, speed: 0.0, gain: 1.0 };
         let m = Mixer {
             bank,
@@ -619,8 +941,36 @@ impl Mixer {
             freed,
             held: Vec::with_capacity(MAX_CLIPS),
             tracks: [Some(synth), None, None, None],
+            dialogue: None,
+            voice_vol: 1.0,
+            duck: 1.0,
+            duck_level: 0.45,
+            level: 0.0,
+            meter: Arc::new(Meter::default()),
+            sources: (0..MAX_SOURCES).map(|_| None).collect(),
+            freed_sources,
+            held_sources: Vec::with_capacity(MAX_SOURCES),
         };
-        (m, freed_rx)
+        (m, Freed { clips: freed_rx, sources: sources_rx })
+    }
+
+    /// What the music bus plays from the first sample (before any command).
+    fn start_music(&mut self, music: MusicSource) {
+        if music != MusicSource::Synth {
+            // The score keeps its state, so `set_music` still applies if it comes back.
+            self.tracks[0] = None;
+        }
+    }
+
+    /// Give a source back to the game thread without dropping it here.
+    fn release_source(&mut self, src: Box<dyn Source>) {
+        if let Err(std::sync::mpsc::TrySendError::Full(b) | std::sync::mpsc::TrySendError::Disconnected(b)) = self.freed_sources.try_send(src) {
+            if self.held_sources.len() < self.held_sources.capacity() {
+                self.held_sources.push(b);
+            } else {
+                std::mem::forget(b);
+            }
+        }
     }
 
     /// Give a clip back to the game thread without freeing it here.
@@ -691,6 +1041,10 @@ impl Mixer {
             }
             Cmd::RemoveClip(id) => {
                 self.voices.retain(|v| v.src != Src::Clip(id));
+                if self.dialogue.is_some_and(|d| d.0 == id) {
+                    self.dialogue = None;
+                    self.meter.playing.store(false, Ordering::Release);
+                }
                 for t in &mut self.tracks {
                     if matches!(t, Some(Track { src: MusicSource::Clip { id: c, .. }, .. }) if c.0 == id) {
                         *t = None;
@@ -716,8 +1070,92 @@ impl Mixer {
                 self.music.mood = mood;
             }
             Cmd::Tempo(bpm) => self.music.tempo = bpm,
-            Cmd::StopAll => self.voices.clear(),
+            Cmd::StopAll => {
+                self.voices.clear();
+                self.dialogue = None;
+                self.meter.playing.store(false, Ordering::Release);
+            }
+            Cmd::Say { id, gain } => {
+                let ok = matches!(self.clips.get(id as usize), Some(Some(_)));
+                self.dialogue = ok.then_some((id, 0.0, gain));
+                self.meter.playing.store(ok, Ordering::Release);
+            }
+            Cmd::StopVoice => {
+                self.dialogue = None;
+                self.meter.playing.store(false, Ordering::Release);
+            }
+            Cmd::VoiceVolume(v) => self.voice_vol = v,
+            Cmd::Duck(d) => self.duck_level = d,
+            Cmd::AddSource { id, src, bus } => match self.sources.get_mut(id as usize) {
+                Some(slot) => {
+                    if let Some((old, _)) = slot.replace((src, bus)) {
+                        self.release_source(old);
+                    }
+                }
+                None => self.release_source(src),
+            },
+            Cmd::RemoveSource(id) => {
+                if let Some((old, _)) = self.sources.get_mut(id as usize).and_then(|s| s.take()) {
+                    self.release_source(old);
+                }
+            }
+            Cmd::Param { id, param, value } => {
+                if let Some(Some((src, _))) = self.sources.get_mut(id as usize) {
+                    src.set_param(param, value);
+                }
+            }
         }
+    }
+
+    /// Mix the dialogue line into `vl`/`vr` for `n` frames; updates the meter level.
+    fn mix_dialogue(&mut self, vl: &mut [f32], vr: &mut [f32]) {
+        let dt = 1.0 / self.sr as f32;
+        // ~30 ms attack, ~120 ms release.
+        let (att, rel) = (1.0 - (-dt / 0.03).exp(), 1.0 - (-dt / 0.12).exp());
+        let mut end = false;
+        if let Some((id, pos, gain)) = &mut self.dialogue {
+            match self.clips.get(*id as usize) {
+                Some(Some(slot)) => {
+                    let c = &slot.clip;
+                    let ch = c.channels.max(1) as usize;
+                    let frames = c.samples.len() / ch;
+                    let inc = c.rate as f64 / self.sr as f64;
+                    let k = *gain / 32768.0;
+                    for (l, r) in vl.iter_mut().zip(vr.iter_mut()) {
+                        let p = *pos as usize;
+                        let mut a = 0.0;
+                        if p + 1 < frames {
+                            let t = (*pos - p as f64) as f32;
+                            let (x, y) = if ch == 2 {
+                                ((c.samples[p * 2] as f32 + c.samples[p * 2 + 1] as f32) * 0.5, (c.samples[p * 2 + 2] as f32 + c.samples[p * 2 + 3] as f32) * 0.5)
+                            } else {
+                                (c.samples[p] as f32, c.samples[p + 1] as f32)
+                            };
+                            let v = (x + (y - x) * t) * k;
+                            *l += v;
+                            *r += v;
+                            a = v.abs();
+                            *pos += inc;
+                        } else {
+                            end = true;
+                        }
+                        self.level += (a - self.level) * if a > self.level { att } else { rel };
+                    }
+                }
+                _ => end = true,
+            }
+        } else if self.level > 0.0 {
+            // Let the meter fall after the line ends.
+            self.level *= (1.0 - rel).powi(vl.len() as i32);
+            if self.level < 1e-5 {
+                self.level = 0.0;
+            }
+        }
+        if end {
+            self.dialogue = None;
+            self.meter.playing.store(false, Ordering::Release);
+        }
+        self.meter.level.store((self.level * 3.0).min(1.0).to_bits(), Ordering::Relaxed);
     }
 
     fn play_music(&mut self, src: MusicSource, fade: f32, gain: f32) {
@@ -883,11 +1321,49 @@ impl Mixer {
                     i += 1;
                 }
             }
+            // Dialogue on its own bus; the music glides down under it (about 250 ms).
+            let mut vl = [0.0f32; MIX_BLOCK];
+            let mut vr = [0.0f32; MIX_BLOCK];
+            self.mix_dialogue(&mut vl[..n], &mut vr[..n]);
+            let duck_to = if self.dialogue.is_some() { self.duck_level } else { 1.0 };
+            if self.duck != duck_to {
+                self.duck += (duck_to - self.duck) * (1.0 - (-(n as f32) / (0.25 * self.sr as f32)).exp());
+                if (self.duck - duck_to).abs() < 1e-4 {
+                    self.duck = duck_to;
+                }
+            }
+            let mus = mus * self.duck;
+            // Sources made in code: effects into the effects block, music at the music volume.
+            let mut ml_src = [0.0f32; MIX_BLOCK];
+            let mut mr_src = [0.0f32; MIX_BLOCK];
+            let mut any_music_src = false;
+            for slot in self.sources.iter_mut().flatten() {
+                match slot.1 {
+                    Bus::Sfx => slot.0.render(&mut bl[..n], &mut br[..n], self.sr),
+                    Bus::Music => {
+                        slot.0.render(&mut ml_src[..n], &mut mr_src[..n], self.sr);
+                        any_music_src = true;
+                    }
+                }
+            }
             // Clip music goes straight into the block at the music volume; the procedural
             // score (when it is the source) is added per sample below, as before.
             let mut ms = [0.0f32; MIX_BLOCK];
             let mut mr_ = [0.0f32; MIX_BLOCK];
             let (s0, s1) = if mus > 0.001 { self.mix_tracks(&mut ms, &mut mr_, n, mus) } else { (0.0, 0.0) };
+            if any_music_src {
+                for f in 0..n {
+                    ms[f] += ml_src[f] * mus;
+                    mr_[f] += mr_src[f] * mus;
+                }
+            }
+            let vox = self.voice_vol * self.master;
+            if self.dialogue.is_some() || vl[..n].iter().any(|&v| v != 0.0) {
+                for f in 0..n {
+                    ms[f] += vl[f] * vox;
+                    mr_[f] += vr[f] * vox;
+                }
+            }
             let synth_on = mus > 0.001 && (s0 > 0.0 || s1 > 0.0);
             let synth_flat = s0 == 1.0 && s1 == 1.0;
             for f in 0..n {
@@ -1155,6 +1631,7 @@ impl Music {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{channel, Sender};
 
     fn bank() -> Bank {
         let mut tone = vec![0.0f32; 4410];
@@ -1328,7 +1805,7 @@ mod tests {
         assert_eq!(c.resampled(22_050).frames(), 22_050);
     }
 
-    fn clip_bank() -> (Mixer, Sender<Cmd>, Receiver<Arc<Clip>>) {
+    fn clip_bank() -> (Mixer, Sender<Cmd>, Freed) {
         let (tx, rx) = channel();
         let (m, freed) = Mixer::new(bank(), rx, 48_000);
         (m, tx, freed)
@@ -1382,13 +1859,229 @@ mod tests {
         tx.send(Cmd::RemoveClip(1)).unwrap();
         let ((), allocs) = watched(|| m.render(&mut buf, 2));
         assert_eq!(allocs, 0);
-        assert!(freed.try_recv().is_ok());
+        assert!(freed.clips.try_recv().is_ok());
         assert!(buf.iter().all(|&v| v == 0.0), "silence once the track's clip is gone");
         // Back to the procedural score.
         tx.send(Cmd::PlayMusic { src: MusicSource::Synth, fade: 0.0, gain: 1.0 }).unwrap();
         tx.send(Cmd::MusicNow { intensity: 1.0, mood: 1 }).unwrap();
         m.render(&mut buf, 2);
         assert!(buf.iter().any(|&v| v.abs() > 0.01));
+    }
+
+    /// A source that adds a constant, counts its params and records where it was dropped.
+    struct Dc {
+        level: f32,
+        params: Arc<AtomicU32>,
+        dropped_on: Arc<Mutex<Option<std::thread::ThreadId>>>,
+    }
+    impl Source for Dc {
+        fn render(&mut self, l: &mut [f32], r: &mut [f32], _rate: u32) {
+            for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                *a += self.level;
+                *b -= self.level;
+            }
+        }
+        fn set_param(&mut self, param: u16, value: f32) {
+            if param == 7 {
+                self.level = value;
+            }
+            self.params.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    impl Drop for Dc {
+        fn drop(&mut self) {
+            *self.dropped_on.lock().unwrap() = Some(std::thread::current().id());
+        }
+    }
+
+    #[test]
+    fn sources_mix_on_their_bus_take_params_and_drop_off_the_audio_thread() {
+        let (mut m, tx, freed) = clip_bank();
+        tx.send(Cmd::Volumes { master: 1.0, sfx: 0.5, music: 0.25 }).unwrap();
+        tx.send(Cmd::PlayMusic { src: MusicSource::Silence, fade: 0.0, gain: 1.0 }).unwrap();
+        let params = Arc::new(AtomicU32::new(0));
+        let dropped = Arc::new(Mutex::new(None));
+        let dc = |level| Box::new(Dc { level, params: params.clone(), dropped_on: dropped.clone() });
+        tx.send(Cmd::AddSource { id: 0, src: dc(0.2), bus: Bus::Sfx }).unwrap();
+        tx.send(Cmd::AddSource { id: 1, src: dc(0.2), bus: Bus::Music }).unwrap();
+        let mut buf = vec![0.0f32; 2 * 4800];
+        // Let the old score track fade (one block), then: 0.2 * 0.5 + 0.2 * 0.25 = 0.15.
+        m.render(&mut buf, 2);
+        let ((), allocs) = watched(|| m.render(&mut buf, 2));
+        assert_eq!(allocs, 0, "the callback allocated");
+        assert!((buf[100] - soft_clip(0.15)).abs() < 1e-4 && (buf[101] - soft_clip(-0.15)).abs() < 1e-4, "{} {}", buf[100], buf[101]);
+        tx.send(Cmd::Param { id: 0, param: 7, value: 0.0 }).unwrap();
+        tx.send(Cmd::Param { id: 9, param: 7, value: 1.0 }).unwrap();
+        m.render(&mut buf, 2);
+        assert_eq!(params.load(Ordering::Relaxed), 1, "unknown ids are ignored");
+        assert!((buf[100] - soft_clip(0.05)).abs() < 1e-4);
+        tx.send(Cmd::RemoveSource(1)).unwrap();
+        let ((), allocs) = watched(|| m.render(&mut buf, 2));
+        assert_eq!(allocs, 0, "removing a source must not free it in the callback");
+        assert!(buf[100].abs() < 1e-6);
+        assert!(dropped.lock().unwrap().is_none());
+        freed.collect();
+        assert_eq!(*dropped.lock().unwrap(), Some(std::thread::current().id()));
+    }
+
+    #[test]
+    fn a_full_command_queue_never_frees_in_the_callback() {
+        // The game thread can send dozens of commands a frame; the bounded channel the
+        // audio thread drains must not free anything as it does (an unbounded `mpsc`
+        // channel freed a block every 31 messages here: 2,000 frees in 1,000 callbacks).
+        let (tx, rx) = sync_channel(CMD_QUEUE);
+        let (mut m, _freed) = Mixer::new(bank(), rx, 48_000);
+        let mut buf = vec![0.0f32; 512 * 2];
+        let mut total = 0;
+        for b in 0..1000 {
+            for k in 0..62 {
+                let c = if k % 2 == 0 { Cmd::Play { id: 0, gain: 0.3, pan: 0.0, pitch: 1.0 } } else { Cmd::Param { id: 0, param: 0, value: b as f32 } };
+                assert!(tx.try_send(c).is_ok(), "queue has room");
+            }
+            let ((), n) = watched(|| m.render(&mut buf, 2));
+            total += n;
+        }
+        assert_eq!(total, 0, "allocations or frees in the callback");
+    }
+
+    #[test]
+    fn audio_keeps_commands_in_order_when_the_queue_is_full() {
+        // A stalled audio thread: everything past the channel's room waits on the game
+        // side and goes through in order once there is room.
+        let (tx, rx) = sync_channel(4);
+        let a = Audio {
+            tx: Some(tx),
+            overflow: Mutex::new(std::collections::VecDeque::new()),
+            freed: None,
+            ids: Mutex::new(ClipIds::default()),
+            source_ids: Mutex::new(ClipIds::default()),
+            meter: Arc::new(Meter::default()),
+            rate: 48_000,
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            stream: None,
+            enabled: true,
+        };
+        for v in 0..10 {
+            a.set_voice_volume(v as f32);
+        }
+        let got: Vec<f32> = rx.try_iter().map(|c| if let Cmd::VoiceVolume(v) = c { v } else { -1.0 }).collect();
+        assert_eq!(got, [0.0, 1.0, 2.0, 3.0]);
+        a.set_voice_volume(10.0);
+        let got: Vec<f32> = rx.try_iter().map(|c| if let Cmd::VoiceVolume(v) = c { v } else { -1.0 }).collect();
+        assert_eq!(got, [4.0, 5.0, 6.0, 7.0]);
+        a.set_voice_volume(11.0);
+        a.set_voice_volume(12.0);
+        let got: Vec<f32> = rx.try_iter().map(|c| if let Cmd::VoiceVolume(v) = c { v } else { -1.0 }).collect();
+        assert_eq!(got, [8.0, 9.0, 10.0, 11.0]);
+    }
+
+    #[test]
+    fn offline_render_never_frees_either() {
+        let mut m = OfflineMix::new(bank(), 48_000);
+        let mut buf = vec![0.0f32; 512 * 2];
+        let mut total = 0;
+        for b in 0..300 {
+            for k in 0..62 {
+                if k % 2 == 0 {
+                    m.play(0, 0.3, 0.0, 1.0);
+                } else {
+                    m.set_music(b as f32 / 300.0, 1);
+                }
+            }
+            let ((), n) = watched(|| m.render(&mut buf, 2));
+            total += n;
+        }
+        assert_eq!(total, 0, "allocations or frees in OfflineMix::render");
+    }
+
+    #[test]
+    fn starting_silent_never_plays_the_score() {
+        let mut m = OfflineMix::with_music(bank(), 48_000, MusicSource::Silence);
+        m.set_volumes(1.0, 1.0, 1.0);
+        let mut buf = vec![0.0f32; 2 * 4800];
+        m.render(&mut buf, 2);
+        assert!(buf.iter().all(|&v| v == 0.0), "the first samples are silent");
+        // The score can still be brought in later.
+        m.play_music(MusicSource::Synth, 0.0, 1.0);
+        m.set_music_now(1.0, 1);
+        m.render(&mut buf, 2);
+        assert!(buf.iter().any(|&v| v.abs() > 0.01));
+        // The default still starts with the score.
+        let mut m = OfflineMix::new(bank(), 48_000);
+        m.render(&mut buf, 2);
+        assert!(buf.iter().any(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn dialogue_meters_ducks_music_and_ends() {
+        // Two mixers playing the score: one says a silent line, so only the duck differs.
+        let run = |say: bool| {
+            let (mut m, tx, _freed) = clip_bank();
+            tx.send(Cmd::Volumes { master: 1.0, sfx: 1.0, music: 1.0 }).unwrap();
+            tx.send(Cmd::MusicNow { intensity: 0.6, mood: 0 }).unwrap();
+            tx.send(Cmd::AddClip { id: 0, clip: Arc::new(Clip::from_f32(1, 48_000, &vec![0.0; 96_000])), max_instances: 1, base_gain: 1.0 }).unwrap();
+            if say {
+                tx.send(Cmd::Say { id: 0, gain: 1.0 }).unwrap();
+            }
+            // Measure from 1 s in, once the duck (250 ms glide) has settled.
+            let mut buf = vec![0.0f32; 2 * 60_000];
+            m.render(&mut buf, 2);
+            let playing = m.meter.playing.load(Ordering::Acquire);
+            let rms = (buf[96_000..].iter().map(|v| v * v).sum::<f32>() / 24_000.0).sqrt();
+            (rms, playing, m)
+        };
+        let (plain, playing, _) = run(false);
+        let (ducked, still, mut m) = run(true);
+        assert!(!playing && still);
+        let ratio = ducked / plain;
+        assert!((ratio - 0.45).abs() < 0.05, "music under dialogue at {ratio:.3} of full");
+        // The 2 s line ends during the next second and the music comes back up.
+        let mut buf = vec![0.0f32; 2 * 96_000];
+        m.render(&mut buf, 2);
+        assert!(!m.meter.playing.load(Ordering::Acquire));
+        assert!(m.duck > 0.99);
+
+        // A loud line moves the meter; it falls back after the line.
+        let (mut m, tx, _freed) = clip_bank();
+        let tone: Vec<f32> = (0..9600).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+        tx.send(Cmd::AddClip { id: 2, clip: Arc::new(Clip::from_f32(1, 48_000, &tone)), max_instances: 1, base_gain: 1.0 }).unwrap();
+        tx.send(Cmd::Say { id: 2, gain: 1.0 }).unwrap();
+        let mut buf = vec![0.0f32; 2 * 4800];
+        let ((), allocs) = watched(|| m.render(&mut buf, 2));
+        assert_eq!(allocs, 0);
+        let level = f32::from_bits(m.meter.level.load(Ordering::Relaxed));
+        assert!(level > 0.5, "meter {level}");
+        // 120 ms release: under 1% within a second of the line ending.
+        for _ in 0..12 {
+            m.render(&mut buf, 2);
+        }
+        assert!(!m.meter.playing.load(Ordering::Acquire));
+        assert!(f32::from_bits(m.meter.level.load(Ordering::Relaxed)) < 0.01);
+    }
+
+    #[test]
+    fn looper_glides_and_loops() {
+        let tone: Vec<f32> = (0..480).map(|i| (i as f32 / 480.0 * std::f32::consts::TAU).sin() * 0.5).collect();
+        let mut lp = Looper::new(Clip::from_f32(1, 48_000, &tone)).glide(0.0);
+        let (mut l, mut r) = (vec![0.0f32; 4800], vec![0.0f32; 4800]);
+        lp.render(&mut l, &mut r, 48_000);
+        assert!(l.iter().all(|&v| v == 0.0), "starts silent");
+        lp.set_param(Looper::GAIN, 1.0);
+        lp.set_param(Looper::PITCH, f32::NAN);
+        lp.render(&mut l, &mut r, 48_000);
+        // Ten times through a 10 ms loop, still sounding at the end, centred.
+        assert!(l[4700..].iter().any(|&v| v.abs() > 0.3));
+        assert!((l[4790] - r[4790]).abs() < 1e-6);
+        lp.set_param(Looper::PAN, 1.0);
+        let (mut l, mut r) = (vec![0.0f32; 4800], vec![0.0f32; 4800]);
+        lp.render(&mut l, &mut r, 48_000);
+        assert!(l.iter().all(|v| v.abs() < 1e-6) && r.iter().any(|&v| v.abs() > 0.5));
+        // With a glide, gain ramps instead of jumping.
+        let mut lp = Looper::new(Clip::from_f32(1, 48_000, &tone)).glide(0.1);
+        lp.set_param(Looper::GAIN, 1.0);
+        let (mut l, mut r) = (vec![0.0f32; 480], vec![0.0f32; 480]);
+        lp.render(&mut l, &mut r, 48_000);
+        assert!(l.iter().map(|v| v.abs()).fold(0.0, f32::max) < 0.1);
     }
 
     #[test]
@@ -1449,4 +2142,5 @@ mod tests {
         eprintln!("mixer: 10s audio in {:.1} ms ({:.2}% of one core)", secs * 1000.0, secs * 10.0);
     }
 }
+
 

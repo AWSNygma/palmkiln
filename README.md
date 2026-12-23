@@ -8,6 +8,7 @@ It is built to be worked on by coding agents as well as people:
 
 - **An agent can check its own work.** `PK_CAPTURE` renders a chosen frame offscreen to a PNG and exits, on a fixed 60 Hz clock so the same frame number always shows the same picture. Agents look at the image instead of guessing.
 - **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen).
+- **Captures need no window.** `PK_HEADLESS=1` with `PK_CAPTURE` runs the game with no window, display or event loop and writes the same PNG a windowed capture would, so agents can capture while the Mac is in use or locked.
 - **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
 - **One small codebase to read.** About 14,400 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
 
@@ -102,7 +103,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 
 | Module | What it does |
 |---|---|
-| `core` | `Game` trait (`init`, `frame`, `suspend`, `resume`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, twist, keys, keyboard and mouse (Mac) |
+| `core` | `Game` trait (`init`, `frame`, `suspend`, `resume`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, raw touches (every finger down), twist, keys, keyboard and mouse (Mac) |
 | `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture, camera (`Cam::World` or `Cam::Ui`) and optional clip rectangle (`set_clip`) |
 | `gfx` | wgpu renderer (Metal only), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
 | `terrain` | Height-blended splat terrain drawn under the sprite layers |
@@ -117,11 +118,11 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text) and `Mouse` for the Mac host |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion |
-| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV and FLAC (feature `flac`) clips in mono or stereo, looping music tracks with crossfades, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
+| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV and FLAC (feature `flac`) clips in mono or stereo, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
-| `platform` | `configure`, data directory, atomic writes, haptics, preferred frame rate, render scale, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
+| `platform` | `configure`, data directory, atomic writes, haptics (with an on/off setting), preferred frame rate, screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions |
-| `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), 10 fps while the window is covered, timer pacing below 60 fps |
+| `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), headless captures (`PK_HEADLESS`), 10 fps while the window is covered, timer pacing below 60 fps |
 
 ### A frame
 
@@ -130,9 +131,9 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 3. The renderer uploads every instance once and draws each layer with one instanced call.
 4. Audio runs on its own thread; the game sends it commands over a channel. The callback never allocates.
 
-### Fill rate and render scale
+### Fill rate and screen scale
 
-On phones the GPU's cost is mostly pixels: the terrain and blended sprites are shaded at the screen's full density (3x on most iPhones). `platform::set_render_scale(0.67)` draws a 3x iPhone at 2x, 56% fewer pixels, and Core Animation scales the image up to the screen at no cost. `ctx.screen`, `ctx.ppp`, touch positions and the safe area all follow, so a layout written in `ppp` units doesn't change. It's a good response to `platform::power_constrained()`. iOS only; the Mac host always draws at 1.
+On phones the GPU's cost is mostly pixels: the terrain and blended sprites are shaded at the screen's full density (3x on most iPhones). `platform::set_screen_scale(0.67)` draws a 3x iPhone at 2x, 56% fewer pixels, and Core Animation scales the image up to the screen at no cost. `ctx.screen`, `ctx.ppp`, touch positions and the safe area all follow, so a layout written in `ppp` units doesn't change. It's a good response to `platform::power_constrained()`. iOS only; the Mac host always draws at 1.
 
 Keep simulation and drawing apart in your game: a fixed-step simulation with interpolated drawing keeps it deterministic and testable without a GPU. Deadwall steps at 30 Hz and draws at 60.
 
@@ -195,6 +196,36 @@ audio.play_clip(click, 1.0, 0.0, 1.0);
 ```
 
 Glyphs are rasterized on first use at the size they're drawn, into 1024-pixel atlas pages (up to 8 by default, the least recently used is reused after that), and only the new rows are uploaded. `Text::draw` leaves the frame on the layer it was on, so the game's sprites can follow. Kerning is read from the font's `GPOS` table (Google Fonts have no `kern` table, which is all fontdue reads). No shaping: ligatures and complex scripts aren't supported.
+
+Dialogue, engines and a game's own score:
+
+```rust
+// A line of dialogue: the music ducks to 45% under it; `voice_level` drives a mouth.
+audio.say(line, 1.0);
+let open = audio.voice_level();                       // 0..1, every frame
+
+// A looping engine whose loudness and pitch follow the throttle.
+let engine = audio.add_source(Looper::new(Clip::decode(&engine_wav)?), Bus::Sfx).unwrap();
+audio.set_param(engine, Looper::GAIN, 0.2 + 0.6 * throttle);
+audio.set_param(engine, Looper::PITCH, 0.8 + 0.7 * rpm);
+
+// Sound written in code runs in the callback (no allocation there): implement `Source`.
+struct Drone { phase: f32, hz: f32 }
+impl Source for Drone {
+    fn render(&mut self, l: &mut [f32], r: &mut [f32], rate: u32) {
+        for (a, b) in l.iter_mut().zip(r) {
+            self.phase = (self.phase + self.hz / rate as f32).fract();
+            let v = (self.phase * 2.0 - 1.0) * 0.1;
+            *a += v;
+            *b += v;
+        }
+    }
+    fn set_param(&mut self, _p: u16, hz: f32) { self.hz = hz; }
+}
+let drone = audio.add_source(Drone { phase: 0.0, hz: 40.0 }, Bus::Sfx).unwrap();
+```
+
+A source on `Bus::Music` follows the music volume and ducks under dialogue; a game with its own score plays it as a source and starts with `Audio::with_music(bank, MusicSource::Silence)`, so the built-in score never sounds. Up to 32 sources at once; removed ones are dropped on the game thread.
 
 Clips are 16-bit in memory, mono or stereo, at any rate; the mixer resamples linearly per voice (for pitch), and `Clip::resampled` does a windowed-sinc conversion once for music. A minute of 48 kHz stereo is 11 MB. `play_music` crossfades with equal power; `MusicSource::Synth` is the procedural score, which plays at start, so a game that never calls `play_music` sounds as before. The audio callback still never allocates or frees: released clips go back to the game thread.
 
@@ -264,12 +295,13 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_CAPTURE_FRAME=n` | Capture frame n (from 1) on a fixed 1/60 s clock; Mac only |
 | `PK_CAPTURE_AT=secs` | Capture after this many seconds of real time (default 20) |
 | `PK_CAPTURE_ISOLATE=1` | During a capture, ignore mouse and keyboard input to the window (Mac) |
+| `PK_HEADLESS=1` | With `PK_CAPTURE`: no window, display or event loop (Mac). Runs `PK_CAPTURE_FRAME` frames, or `PK_CAPTURE_AT` seconds' worth, on the fixed 1/60 s clock, drawing each offscreen; the PNG matches a windowed capture. `PK_HEADLESS=last` draws only the captured frame (faster; the renderer's read-backs, such as `scene_drawn`, then lag). Size from `PK_DEVICE`, else `PK_WINDOW`, else the game's window size, at 2 pixels per point |
 | `PK_MUTE=1` | Don't open an audio device |
 | `PK_BENCH=secs` | Run in real time for this long after `PK_BENCH_WARMUP` seconds (default 2), print one `[bench] frames=… fps=… \| frame ms … \| game ms … \| render-cpu ms … \| gpu ms …` line and exit. On the Mac, presents without vsync |
 | `PK_BENCH_OFFSCREEN=1` | With `PK_BENCH`, draw into an offscreen texture instead of the window (works with the screen locked) |
-| `PK_WINDOW=WxH` | Mac window of this many physical pixels (default 852x393 points) |
+| `PK_WINDOW=WxH` or `WxHpt` | Mac window of this many physical pixels, or points (default `platform::set_window_size`, else 852x393 points) |
 | `PK_GPU_TIMING=1` | Log the GPU time of the main pass every 2 s (`[gpu] frames=… pass avg=… p95=… max=…`); `Renderer::gpu_ms()` returns the latest. With `PK_CAPTURE`, also draws the captured frame 60 times offscreen and logs the time to record it and to finish it on the GPU (works with the display locked) |
-| `PK_RENDER_SCALE=0.25..1` | Starting value of `platform::set_render_scale` (iOS) |
+| `PK_SCREEN_SCALE=0.25..1` | Starting value of `platform::set_screen_scale` (iOS) |
 | `PK_DATA_DIR=dir` | Use this folder for saves instead of Application Support (Mac) |
 | `PK_CLOUD_DIR=dir` | Use this folder as iCloud (Mac), so two hosts with different `PK_DATA_DIR`s sync through it |
 | `PK_FAKE_NOTCH=1` | Simulate an iPhone safe area on the Mac |

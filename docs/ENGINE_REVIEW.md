@@ -50,7 +50,7 @@ System Trace before taking it back.
 | 16-bit output path: scratch buffer sized up front | `resize` could allocate in the callback | Code review |
 | Renderer records uploads before taking the drawable | Apple: hold a drawable as briefly as possible ([Metal Best Practices](https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/Drawables.html)) | Frames identical (Deadwall scenes and hello) |
 | iOS frame `dt` from `CADisplayLink.targetTimestamp` | `Instant::now()` at callback time jitters with main-thread scheduling; display times are steady, so motion is smoother | Simulator runs (iPhone 17, iPad Pro 13) |
-| `platform::set_render_scale` and `PK_RENDER_SCALE` (iOS) | Fill rate is the main GPU cost on phones; drawing at 2x on a 3x iPhone fills 56% fewer pixels and Core Animation scales up for free | Simulator screenshots at 1.0 and 0.34 |
+| `platform::set_screen_scale` and `PK_SCREEN_SCALE` (iOS; named `set_render_scale` at first) | Fill rate is the main GPU cost on phones; drawing at 2x on a 3x iPhone fills 56% fewer pixels and Core Animation scales up for free | Simulator screenshots at 1.0 and 0.34 |
 | `PK_GPU_TIMING=1`, `Renderer::gpu_ms()` | Agents and games can read GPU time without Instruments | Mac runs above |
 | Capture flags read once | `Core` read and formatted two environment variables every frame | Code review |
 | `configure` warns when it comes too late | Building the game value before `run` reads the config; a late `configure` was silently ignored, which would have put Deadwall's saves in the wrong folder | Found while moving Deadwall onto Palmkiln for the benchmark |
@@ -87,7 +87,7 @@ Dustline's shaders, so that change needs its agent.
 |---|---|---|
 | [Godot 4](https://docs.godotengine.org/en/latest/engine_details/architecture/internal_rendering_architecture.html) | A separate "Mobile" renderer: single-pass forward lighting shaped for tile-based GPUs and their bandwidth limits | Matches the plan for 3D: forward, one pass, few targets |
 | [Filament](https://github.com/google/filament) | Built to be small and efficient on phones; dynamic resolution; careful render-target load/store | Render scale (done for iOS); load/store discipline for 3D |
-| Unity, Filament users | Lower the drawable size and let the OS scale it ([Filament discussion](https://github.com/google/filament/discussions/7803)) | Done: `set_render_scale` |
+| Unity, Filament users | Lower the drawable size and let the OS scale it ([Filament discussion](https://github.com/google/filament/discussions/7803)) | Done: `set_screen_scale` |
 | [Bevy](https://github.com/bevyengine/bevy) | Frame pacing work ([discussion](https://github.com/bevyengine/bevy/discussions/21807)); open iOS issues on idle CPU use and GPU work that runs on iOS but not Android ([#16734](https://github.com/bevyengine/bevy/issues/16734), [#25198](https://github.com/bevyengine/bevy/issues/25198)) | Palmkiln already owns its iOS loop (CADisplayLink, 60 Hz cap); keep it lean |
 | [Defold](https://defold.com/manuals/optimization-size/) | Small binaries; texture compression in the build pipeline | ASTC for shipped art (Deadwall's 1.3 photographs) would cut GPU memory and bandwidth 4-8x |
 | [macroquad](https://github.com/not-fl3/macroquad) | Immediate-mode API, automatic batching of draws from one atlas | Palmkiln's `Frame` layers already do this |

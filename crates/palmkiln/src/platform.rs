@@ -91,7 +91,11 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     std::fs::rename(&tmp, path)
 }
 
+/// Play a haptic (iPhone; nothing elsewhere, or after `set_haptics(false)`).
 pub fn haptic(h: Haptic) {
+    if !haptics() {
+        return;
+    }
     #[cfg(target_os = "ios")]
     crate::ios::haptic(h);
     let _ = h;
@@ -115,27 +119,63 @@ pub fn preferred_fps() -> u32 {
     PREFERRED_FPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `render_scale` as f32 bits; 0 until first read (then `<prefix>_RENDER_SCALE` or 1).
-static RENDER_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// `screen_scale` as f32 bits; 0 until first read (then `<prefix>_SCREEN_SCALE` or 1).
+static SCREEN_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Draw at a fraction (0.25 to 1) of the screen's native pixel density; iOS scales the
 /// image up to the screen. 0.67 on a 3x iPhone draws at 2x: 56% fewer pixels to fill,
 /// for a slightly softer picture. Takes effect on the next frame; `Ctx::screen`, `ppp`,
 /// touch positions and the safe area all follow, so layouts in `ppp` units are unchanged.
-/// Starts at `<prefix>_RENDER_SCALE` if set. iOS only; the Mac host always draws at 1.
-pub fn set_render_scale(scale: f32) {
+/// Starts at `<prefix>_SCREEN_SCALE` if set. iOS only; the Mac host always draws at 1.
+/// (`Renderer::set_scene_scale` scales only the 3D scene.)
+pub fn set_screen_scale(scale: f32) {
     let s = if scale.is_finite() { scale.clamp(0.25, 1.0) } else { 1.0 };
-    RENDER_SCALE.store(s.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    SCREEN_SCALE.store(s.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The scale set by [`set_render_scale`] (1 by default).
-pub fn render_scale() -> f32 {
-    let bits = RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+/// The scale set by [`set_screen_scale`] (1 by default).
+pub fn screen_scale() -> f32 {
+    let bits = SCREEN_SCALE.load(std::sync::atomic::Ordering::Relaxed);
     if bits != 0 {
         return f32::from_bits(bits);
     }
-    set_render_scale(engine_env("RENDER_SCALE").and_then(|v| v.parse().ok()).unwrap_or(1.0));
-    f32::from_bits(RENDER_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+    set_screen_scale(engine_env("SCREEN_SCALE").and_then(|v| v.parse().ok()).unwrap_or(1.0));
+    f32::from_bits(SCREEN_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The Mac window's size in points, as f32 bits (0: not set).
+static WINDOW_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WINDOW_H: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The Mac host's window size in points (default 852 x 393, a 6.1" iPhone in landscape).
+/// Call before `run`; `<prefix>_WINDOW` overrides it. Headless captures use it too (at 2x).
+pub fn set_window_size(w: f32, h: f32) {
+    if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 {
+        WINDOW_W.store(w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        WINDOW_H.store(h.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The size set by [`set_window_size`], in points.
+pub fn window_size() -> (f32, f32) {
+    let (w, h) = (WINDOW_W.load(std::sync::atomic::Ordering::Relaxed), WINDOW_H.load(std::sync::atomic::Ordering::Relaxed));
+    if w == 0 || h == 0 {
+        (852.0, 393.0)
+    } else {
+        (f32::from_bits(w), f32::from_bits(h))
+    }
+}
+
+static HAPTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turn every `haptic` call on or off (a player setting). On by default.
+pub fn set_haptics(on: bool) {
+    HAPTICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether haptics are on (see [`set_haptics`]).
+pub fn haptics() -> bool {
+    HAPTICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// iOS Low Power Mode is on (or the device is thermally stressed).
@@ -246,14 +286,24 @@ mod tests {
     }
 
     #[test]
-    fn render_scale_is_clamped() {
-        set_render_scale(0.1);
-        assert_eq!(render_scale(), 0.25);
-        set_render_scale(f32::NAN);
-        assert_eq!(render_scale(), 1.0);
-        set_render_scale(0.67);
-        assert_eq!(render_scale(), 0.67);
-        set_render_scale(1.0);
+    fn screen_scale_is_clamped() {
+        set_screen_scale(0.1);
+        assert_eq!(screen_scale(), 0.25);
+        set_screen_scale(f32::NAN);
+        assert_eq!(screen_scale(), 1.0);
+        set_screen_scale(0.67);
+        assert_eq!(screen_scale(), 0.67);
+        set_screen_scale(1.0);
+    }
+
+    #[test]
+    fn window_size_ignores_nonsense() {
+        assert_eq!(window_size(), (852.0, 393.0));
+        set_window_size(0.0, 100.0);
+        set_window_size(f32::NAN, 100.0);
+        assert_eq!(window_size(), (852.0, 393.0));
+        set_window_size(1180.0, 545.0);
+        assert_eq!(window_size(), (1180.0, 545.0));
     }
 
     #[test]

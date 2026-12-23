@@ -61,7 +61,8 @@ struct Tex {
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    surface: wgpu::Surface<'static>,
+    /// `None` for an offscreen renderer (`Renderer::offscreen`).
+    surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     tex_layout: wgpu::BindGroupLayout,
@@ -339,15 +340,27 @@ impl Renderer {
     /// `make_surface` builds the platform surface (winit window on macOS,
     /// CAMetalLayer on iOS) from the instance.
     pub fn new(make_surface: impl FnOnce(&wgpu::Instance) -> wgpu::Surface<'static>, width: u32, height: u32) -> Renderer {
+        Self::build(Some(Box::new(make_surface)), width, height)
+    }
+
+    /// A renderer with no window or display: frames draw into an offscreen texture, and
+    /// `capture`, `capture_image` and `render_image` read them back. For headless captures
+    /// (`PK_HEADLESS`), tools that bake images, and tests that need a GPU. The same
+    /// pipelines and pixel format as a window on the Mac, so captures match.
+    pub fn offscreen(width: u32, height: u32) -> Renderer {
+        Self::build(None, width, height)
+    }
+
+    fn build(make_surface: Option<Box<dyn FnOnce(&wgpu::Instance) -> wgpu::Surface<'static> + '_>>, width: u32, height: u32) -> Renderer {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let surface = make_surface(&instance);
+        let surface = make_surface.map(|f| f(&instance));
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
+            compatible_surface: surface.as_ref(),
             ..Default::default()
         }))
         .expect("no GPU adapter");
@@ -395,19 +408,39 @@ impl Renderer {
         }))
         .expect("request device");
 
-        let caps = surface.get_capabilities(&adapter);
-        // Non-sRGB target: colours are authored in gamma space, as is usual for 2D.
-        let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
-        let mut config = surface.get_default_config(&adapter, width.max(1), height.max(1)).expect("surface config");
-        config.format = format;
-        config.present_mode = wgpu::PresentMode::Fifo;
-        // Benchmarks on the Mac measure throughput: present without waiting for the display.
-        if bench && cfg!(target_os = "macos") {
-            config.present_mode = wgpu::PresentMode::AutoNoVsync;
-            println!("[bench] present {:?} of {:?}", config.present_mode, caps.present_modes);
-        }
+        let mut config = match &surface {
+            Some(surface) => {
+                let caps = surface.get_capabilities(&adapter);
+                // Non-sRGB target: colours are authored in gamma space, as is usual for 2D.
+                let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+                let mut config = surface.get_default_config(&adapter, width.max(1), height.max(1)).expect("surface config");
+                config.format = format;
+                config.present_mode = wgpu::PresentMode::Fifo;
+                // Benchmarks on the Mac measure throughput: present without waiting for the display.
+                if bench && cfg!(target_os = "macos") {
+                    config.present_mode = wgpu::PresentMode::AutoNoVsync;
+                    println!("[bench] present {:?} of {:?}", config.present_mode, caps.present_modes);
+                }
+                config
+            }
+            // What a CAMetalLayer gives on Apple GPUs, so offscreen captures match a window's.
+            None => wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                width: width.max(1),
+                height: height.max(1),
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: vec![],
+                color_space: Default::default(),
+            },
+        };
+        let format = config.format;
         config.desired_maximum_frame_latency = 2;
-        surface.configure(&device, &config);
+        if let Some(surface) = &surface {
+            surface.configure(&device, &config);
+        }
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprite"),
@@ -553,7 +586,7 @@ impl Renderer {
             });
             (Self::make_instances(&device, 8), 8, bind)
         };
-        let offscreen = (bench && crate::platform::engine_env("BENCH_OFFSCREEN").as_deref() == Some("1")).then(|| Offscreen { view: None, prev: None });
+        let offscreen = (surface.is_none() || bench && crate::platform::engine_env("BENCH_OFFSCREEN").as_deref() == Some("1")).then(|| Offscreen { view: None, prev: None });
         Renderer {
             #[cfg(feature = "pbr")]
             pbr: None,
@@ -617,7 +650,9 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(s) = &self.surface {
+            s.configure(&self.device, &self.config);
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1505,15 +1540,15 @@ impl Renderer {
         }
         #[cfg(feature = "3d")]
         self.follow_gpu_budget();
-        if self.offscreen.is_some() {
+        let Some(surface) = self.surface.as_ref().filter(|_| self.offscreen.is_none()) else {
             self.render_offscreen(frame, enc);
             return true;
-        }
-        let surface_tex = match self.surface.get_current_texture() {
+        };
+        let surface_tex = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             other => {
                 if matches!(other, wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) {
-                    self.surface.configure(&self.device, &self.config);
+                    surface.configure(&self.device, &self.config);
                 }
                 // Render targets don't need the drawable: draw them anyway, or a scene drawn
                 // into one only while the screen is unavailable would never reach it.
@@ -1585,7 +1620,31 @@ impl Renderer {
     /// of the surface (works with the display asleep or locked) and write it
     /// as a PNG.
     pub fn capture(&mut self, frame: &Frame, path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::write(path, self.capture_image(frame).to_png_rgb())
+    }
+
+    /// Draw `frame` offscreen at the drawable's size and return it as an opaque image.
+    pub fn capture_image(&mut self, frame: &Frame) -> crate::image::Image {
         let (w, h) = (self.config.width, self.config.height);
+        self.read_back(frame, w, h)
+    }
+
+    /// Draw `frame` offscreen at `w` x `h` pixels and return it as an opaque image, for
+    /// contact sheets, thumbnails and close-ups. The frame's cameras are used as they are,
+    /// so set them up for this size (`camera::ui_uniform`, `Scene::look` with its aspect).
+    /// The 3D targets follow the size and go back at the next frame.
+    pub fn render_image(&mut self, frame: &Frame, w: u32, h: u32) -> crate::image::Image {
+        let (w, h) = (w.max(1), h.max(1));
+        let old = (self.config.width, self.config.height);
+        // The drawable size drives the scissor and 3D target sizes; the surface itself
+        // isn't reconfigured.
+        (self.config.width, self.config.height) = (w, h);
+        let im = self.read_back(frame, w, h);
+        (self.config.width, self.config.height) = old;
+        im
+    }
+
+    fn read_back(&mut self, frame: &Frame, w: u32, h: u32) -> crate::image::Image {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("capture"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -1632,7 +1691,7 @@ impl Renderer {
         }
         drop(data);
         buf.unmap();
-        std::fs::write(path, im.to_png_rgb())
+        im
     }
 
     /// `PK_GPU_TIMING` with a capture: draw the captured frame offscreen 60 times, each
@@ -1918,6 +1977,51 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    /// True when a Metal adapter exists (GPU tests skip without one).
+    fn gpu() -> bool {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::METAL, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+        let ok = pollster::block_on(instance.request_adapter(&Default::default())).is_ok();
+        if !ok {
+            eprintln!("no Metal adapter: GPU test skipped");
+        }
+        ok
+    }
+
+    #[test]
+    fn offscreen_renderer_draws_and_reads_back_at_any_size() {
+        use crate::sprite::{Cam, Frame, Rgba, Uv};
+        if !gpu() {
+            return;
+        }
+        let mut r = super::Renderer::offscreen(64, 32);
+        assert_eq!(r.size(), (64, 32));
+        let tex = r.create_texture(1, 1, &[255, 255, 255, 255], super::Filter::Nearest);
+        let draw = |w: f32, h: f32| {
+            let mut f = Frame::default();
+            f.clear = [0.0, 0.0, 1.0, 1.0];
+            f.ui = crate::camera::ui_uniform(crate::input::V2::new(w, h));
+            f.layer(tex, Cam::Ui);
+            // Red left half.
+            f.rect(0.0, 0.0, w / 2.0, h, Uv::FULL, Rgba::rgb(255, 0, 0));
+            f
+        };
+        // Drawing a frame with no window or display must work (headless runs).
+        assert!(r.render(&draw(64.0, 32.0)));
+        let full = r.capture_image(&draw(64.0, 32.0));
+        assert_eq!((full.w, full.h), (64, 32));
+        let px = |im: &crate::image::Image, x: u32, y: u32| im.data[((y * im.w + x) * 4) as usize..][..4].to_vec();
+        assert_eq!(px(&full, 5, 5), [255, 0, 0, 255]);
+        assert_eq!(px(&full, 50, 20), [0, 0, 255, 255]);
+        let small = r.render_image(&draw(20.0, 10.0), 20, 10);
+        assert_eq!((small.w, small.h), (20, 10));
+        assert_eq!(px(&small, 2, 2), [255, 0, 0, 255]);
+        assert_eq!(px(&small, 15, 8), [0, 0, 255, 255]);
+        // The drawable keeps its size.
+        assert_eq!(r.size(), (64, 32));
+        r.resize(30, 20);
+        assert_eq!(r.capture_image(&draw(30.0, 20.0)).w, 30);
+    }
+
     #[cfg(feature = "3d")]
     #[test]
     fn dynamic_scale_follows_budget() {

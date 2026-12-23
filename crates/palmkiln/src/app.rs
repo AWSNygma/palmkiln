@@ -2,7 +2,8 @@
 //! long-press drag), the scroll wheel and trackpad pinch emulate pinch, trackpad rotation
 //! and Alt+scroll emulate the two-finger twist. Every key, the wheel and the right button
 //! also reach the game raw (`Ctx::keyboard`, `Ctx::mouse`). `PK_DEVICE=WxH@S` draws at a
-//! device's resolution in a window scaled to fit. iOS uses `ios.rs`.
+//! device's resolution in a window scaled to fit. `PK_HEADLESS=1` with `PK_CAPTURE` runs a
+//! capture with no window at all. iOS uses `ios.rs`.
 
 use crate::core::{Core, Game, Insets, Key};
 use crate::gfx::Renderer;
@@ -48,6 +49,85 @@ fn parse_device(spec: &str, safe: Option<&str>) -> Result<Device, String> {
     }
     Ok(Device { w, h, ppp, safe: ins })
 }
+/// `PK_WINDOW`: `1920x1080` is physical pixels, `1180x545pt` is points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WindowSize {
+    Pixels(u32, u32),
+    Points(f64, f64),
+}
+
+fn parse_window(spec: &str) -> Option<WindowSize> {
+    let (pt, spec) = match spec.trim().strip_suffix("pt") {
+        Some(s) => (true, s),
+        None => (false, spec.trim()),
+    };
+    let (w, h) = spec.split_once('x')?;
+    if pt {
+        let (w, h): (f64, f64) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+        ((1.0..=8192.0).contains(&w) && (1.0..=8192.0).contains(&h)).then_some(WindowSize::Points(w, h))
+    } else {
+        let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+        ((1..=16384).contains(&w) && (1..=16384).contains(&h)).then_some(WindowSize::Pixels(w, h))
+    }
+}
+
+/// The window size asked for: `PK_WINDOW`, else `platform::set_window_size`, else a 6.1"
+/// iPhone in landscape (852 x 393 points).
+fn window_size() -> WindowSize {
+    if let Some(spec) = crate::platform::engine_env("WINDOW") {
+        match parse_window(&spec) {
+            Some(s) => return s,
+            None => eprintln!("[window] PK_WINDOW={spec}: expected WIDTHxHEIGHT (pixels) or WIDTHxHEIGHTpt (points)"),
+        }
+    }
+    let (w, h) = crate::platform::window_size();
+    WindowSize::Points(w as f64, h as f64)
+}
+
+/// Pixels per point of headless captures without `PK_DEVICE` (a Retina Mac).
+const HEADLESS_PPP: f32 = 2.0;
+
+/// `PK_HEADLESS=1` with `PK_CAPTURE`: no window, no display, no event loop. The game runs
+/// `PK_CAPTURE_FRAME` frames (or `PK_CAPTURE_AT` seconds' worth) on the fixed 1/60 s clock,
+/// every frame is drawn offscreen (`PK_HEADLESS=last`: only the captured one, faster, but
+/// renderer read-backs such as `scene_drawn` then lag), and the last is written. The
+/// drawable is `PK_DEVICE`'s, or `PK_WINDOW` (points at 2x, or pixels), as a window on a
+/// Retina Mac would have, so the PNG matches a windowed capture.
+fn run_headless<G: Game>(game: G) -> ! {
+    let draw_all = crate::platform::engine_env("HEADLESS").as_deref() != Some("last");
+    let device = crate::platform::engine_env("DEVICE").map(|spec| {
+        parse_device(&spec, crate::platform::engine_env("DEVICE_SAFE").as_deref()).unwrap_or_else(|e| {
+            eprintln!("[device] {e}");
+            std::process::exit(2);
+        })
+    });
+    let (w, h, ppp) = match (device, window_size()) {
+        (Some(d), _) => (d.w, d.h, d.ppp),
+        (None, WindowSize::Pixels(w, h)) => (w, h, HEADLESS_PPP),
+        (None, WindowSize::Points(w, h)) => ((w * HEADLESS_PPP as f64).round() as u32, (h * HEADLESS_PPP as f64).round() as u32, HEADLESS_PPP),
+    };
+    let frames = match crate::platform::engine_env("CAPTURE_FRAME") {
+        Some(v) => v.parse::<u64>().ok().filter(|&f| f > 0).unwrap_or_else(|| {
+            eprintln!("[capture] PK_CAPTURE_FRAME={v}: expected a frame number from 1");
+            std::process::exit(2);
+        }),
+        None => {
+            let at: f64 = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).filter(|s: &f64| (0.0..=3600.0).contains(s)).unwrap_or(20.0);
+            ((at * 60.0).ceil() as u64).max(1)
+        }
+    };
+    let mut core = Core::new(Box::new(game), ppp);
+    if let Some(d) = device {
+        let [l, t, r, b] = d.safe;
+        core.safe = Insets { left: l * ppp, top: t * ppp, right: r * ppp, bottom: b * ppp };
+    } else if crate::platform::engine_env("FAKE_NOTCH").is_some() {
+        core.safe = Insets { left: 59.0 * ppp, top: 0.0, right: 59.0 * ppp, bottom: 21.0 * ppp };
+    }
+    core.gfx = Some(Renderer::offscreen(w, h));
+    println!("[capture] headless {w}x{h} ppp={ppp} frames={frames} draw={}", if draw_all { "all" } else { "last" });
+    core.run_headless(frames, draw_all)
+}
+
 /// Frame rate while the window is covered, minimised or on another Space. The game keeps
 /// running (slowly) instead of spinning a core: with the window hidden, presenting no longer
 /// waits for the display, so an unpaced host draws as fast as it can (100% of a core).
@@ -162,19 +242,16 @@ impl ApplicationHandler for Host {
         // Same point size as a 6.1" iPhone in landscape, or the emulated device's points
         // scaled down to fit a laptop screen.
         let attrs = Window::default_attributes().with_title(self.title.clone());
-        // `PK_WINDOW=1920x1080`: that many physical pixels (benchmarks against other engines).
-        let fixed = crate::platform::engine_env("WINDOW").and_then(|v| {
-            let (w, h) = v.split_once('x')?;
-            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
-        });
-        let attrs = match (self.device, fixed) {
+        // `PK_WINDOW=1920x1080` (physical pixels, for benchmarks) or `1180x545pt` (points),
+        // else the game's `platform::set_window_size`, else 852 x 393 points.
+        let attrs = match (self.device, window_size()) {
             (Some(d), _) => {
                 let (pw, ph) = (d.w as f64 / d.ppp as f64, d.h as f64 / d.ppp as f64);
                 let fit = (1280.0 / pw).min(800.0 / ph).min(1.0);
                 attrs.with_inner_size(winit::dpi::LogicalSize::new(pw * fit, ph * fit))
             }
-            (None, Some((w, h))) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)),
-            (None, None) => attrs.with_inner_size(winit::dpi::LogicalSize::new(852.0, 393.0)),
+            (None, WindowSize::Pixels(w, h)) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h)),
+            (None, WindowSize::Points(w, h)) => attrs.with_inner_size(winit::dpi::LogicalSize::new(w, h)),
         };
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         let size = window.inner_size();
@@ -432,6 +509,13 @@ impl ApplicationHandler for Host {
 }
 
 pub fn run<G: Game>(title: &str, game: G) {
+    if crate::platform::engine_env("HEADLESS").is_some() {
+        if crate::platform::engine_env("CAPTURE").is_none() {
+            eprintln!("[capture] {0}_HEADLESS needs {0}_CAPTURE=path.png", crate::platform::config().env_prefix);
+            std::process::exit(2);
+        }
+        run_headless(game);
+    }
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     let capture_isolated = isolated_capture();
@@ -475,6 +559,16 @@ pub fn run<G: Game>(title: &str, game: G) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_spec_parses() {
+        assert_eq!(parse_window("1920x1080"), Some(WindowSize::Pixels(1920, 1080)));
+        assert_eq!(parse_window("1180x545pt"), Some(WindowSize::Points(1180.0, 545.0)));
+        assert_eq!(parse_window(" 512.5x300pt "), Some(WindowSize::Points(512.5, 300.0)));
+        for bad in ["", "1920", "0x10", "10x0pt", "axb", "99999x10"] {
+            assert_eq!(parse_window(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn device_spec_parses() {
