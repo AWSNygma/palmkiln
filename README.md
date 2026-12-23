@@ -9,7 +9,7 @@ It is built to be worked on by coding agents as well as people:
 - **An agent can check its own work.** `PK_CAPTURE` renders a chosen frame offscreen to a PNG and exits, on a fixed 60 Hz clock so the same frame number always shows the same picture. Agents look at the image instead of guessing.
 - **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen).
 - **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
-- **One small codebase to read.** About 13,600 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
+- **One small codebase to read.** About 14,400 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
 
 Games draw their art in code at launch (the SDF painter and atlas packer are part of the engine), so a game can ship with no asset files at all.
 
@@ -268,7 +268,6 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_BENCH=secs` | Run in real time for this long after `PK_BENCH_WARMUP` seconds (default 2), print one `[bench] frames=… fps=… \| frame ms … \| game ms … \| render-cpu ms … \| gpu ms …` line and exit. On the Mac, presents without vsync |
 | `PK_BENCH_OFFSCREEN=1` | With `PK_BENCH`, draw into an offscreen texture instead of the window (works with the screen locked) |
 | `PK_WINDOW=WxH` | Mac window of this many physical pixels (default 852x393 points) |
-| `PK_GPU_TIMING=1` | Log the GPU time of the main pass every 2 s (`[gpu] frames=… pass avg=… p95=… max=…`); `Renderer::gpu_ms()` returns the latest |
 | `PK_GPU_TIMING=1` | Log the GPU time of the main pass every 2 s (`[gpu] frames=… pass avg=… p95=… max=…`); `Renderer::gpu_ms()` returns the latest. With `PK_CAPTURE`, also draws the captured frame 60 times offscreen and logs the time to record it and to finish it on the GPU (works with the display locked) |
 | `PK_RENDER_SCALE=0.25..1` | Starting value of `platform::set_render_scale` (iOS) |
 | `PK_DATA_DIR=dir` | Use this folder for saves instead of Application Support (Mac) |
