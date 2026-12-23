@@ -11,7 +11,7 @@
 //! - `terrain`: height-blended splat terrain drawn under the sprite layers.
 //! - `gfx3d`, `mesh` (feature `3d`): 3D scene under the sprite layers (instanced meshes,
 //!   sun shadows, billboard effects), mesh builder, GLB loading (feature `gltf`).
-//! - `font`: 5x7 bitmap font.
+//! - `font`: 5x7 bitmap font; `text` (feature `text`): TrueType text with a glyph atlas.
 //! - `input`: touch gesture recognizer (tap, double tap, long press, drag, pinch).
 //! - `camera`: 2D camera.
 //! - `audio`, `synth`: 40-voice mixer, procedural music, offline synthesis helpers.
@@ -40,6 +40,8 @@ pub mod synth;
 mod ios;
 pub mod sprite;
 pub mod terrain;
+#[cfg(feature = "text")]
+pub mod text;
 
 #[cfg(not(target_os = "ios"))]
 pub use app::run;

@@ -17,6 +17,10 @@ default = []
 png = ["dep:png"]
 # GLB model loading (`mesh::load_glb`).
 gltf = ["3d", "png", "dep:gltf"]
+# TrueType/OpenType text (`text`): glyph atlas, kerning, wrapping. Adds fontdue and ttf-parser.
+text = ["dep:fontdue", "dep:ttf-parser"]
+# FLAC decoding (`audio::Clip::from_flac`). Adds claxon. WAV needs no feature.
+flac = ["dep:claxon"]
 
 [dependencies]
 wgpu.workspace = true
@@ -26,6 +30,10 @@ pollster.workspace = true
 glam = { version = "0.34", default-features = false, features = ["std", "bytemuck"], optional = true }
 png = { version = "0.18.1", optional = true }
 gltf = { version = "1.4.1", default-features = false, features = ["utils", "names"], optional = true }
+fontdue = { version = "0.9.5", optional = true }
+# fontdue's own parser; used directly for GPOS kerning.
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"], optional = true }
+claxon = { version = "0.4.3", optional = true }
 
 [[example]]
 name = "scene3d"
