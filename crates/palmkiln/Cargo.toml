@@ -21,6 +21,9 @@ gltf = ["3d", "png", "dep:gltf"]
 text = ["dep:fontdue", "dep:ttf-parser"]
 # FLAC decoding (`audio::Clip::from_flac`). Adds claxon. WAV needs no feature.
 flac = ["dep:claxon"]
+# Physically based renderer for glTF models: skinning, morph targets, animation, IBL, bloom,
+# tone mapping, KTX2 (zstd, ASTC) textures (`model`, `anim`, `pbr`, `ktx2`).
+pbr = ["gltf", "gltf/KHR_materials_variants", "gltf/KHR_materials_emissive_strength", "gltf/KHR_materials_unlit", "gltf/extras", "dep:ruzstd", "dep:bevy_mikktspace", "dep:astc-decode"]
 
 [dependencies]
 wgpu.workspace = true
@@ -34,10 +37,17 @@ fontdue = { version = "0.9.5", optional = true }
 # fontdue's own parser; used directly for GPOS kerning.
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"], optional = true }
 claxon = { version = "0.4.3", optional = true }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
+bevy_mikktspace = { version = "1.0.0", optional = true }
+astc-decode = { version = "0.3.1", optional = true }
 
 [[example]]
 name = "scene3d"
 required-features = ["3d"]
+
+[[example]]
+name = "model_viewer"
+required-features = ["pbr"]
 
 [[example]]
 name = "bench3d"

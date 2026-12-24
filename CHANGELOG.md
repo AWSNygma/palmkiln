@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Physically based models (feature `pbr`, for Hivebreakers)
+
+Nothing a game has to change: without `pbr` the engine builds and draws as before (captures of `hello` and `scene3d`, with and without the feature, are byte-identical to `main`).
+
+- New feature `pbr` (implies `gltf`; adds `ruzstd`, `bevy_mikktspace`, `astc-decode`) with modules `model`, `anim`, `pbr` and `ktx2`, and `Frame::pbr`, `Frame::pbr_offscreen`. See README "Physically based models".
+- `model`: `ModelData::from_glb` reads a whole glTF 2.0 scene (nodes, meshes with `TEXCOORD_0/1`, `TANGENT` or generated MikkTSpace tangents, `COLOR_0`, skins, morph targets, clips, materials with per-texture `texCoord`, `KHR_materials_variants`, `KHR_materials_emissive_strength`, `KHR_materials_unlit`, `extras`); PNG and KTX2 images (Zstandard; RGBA8, ASTC 4x4, BC7, RGB9E5, RGBA16F), sRGB-correct mips; `ModelData::decode_unsupported`; models built in code; `ModelInfo` with merged joint palettes. JPEG and Basis Universal images are not read (the image becomes magenta with a warning).
+- `anim`: `Pose`, `ModelInfo::sample` / `accumulate` / `end_blend` / `world_matrices` / `node_world`.
+- `pbr` and the renderer: `Renderer::upload_model`, `destroy_model`, `model_bytes`, `create_environment`, `destroy_environment`, `create_render_target`, `configure_pbr`, `set_pbr_scale`, `pbr_drawn`, `texture_caps`. The device asks for `TEXTURE_COMPRESSION_ASTC` and `TEXTURE_COMPRESSION_BC` when the adapter has them (only with `pbr`).
+- `PK_GPU_TIMING=1` with `PK_CAPTURE` also times the captured frame offscreen (record and completion), so it can be measured with the display locked.
+- Includes the Tony McMapface LUT (`src/luts/tony_mc_mapface.ktx2`, Bevy's KTX2 conversion), MIT licensed; notice in `src/luts/LICENSE-tony-mc-mapface.txt`.
+- Example `model_viewer`.
+
+### Engine review and efficiency pass
+
 Nothing a game has to change. Captures of Deadwall's `laststand`, `battle` and `roster` scenes and of `hello` are pixel-identical to 0.1.0.
 
 - `platform::set_render_scale(f32)` / `render_scale()` and the `PK_RENDER_SCALE` flag: draw at 0.25 to 1 of the screen's pixel density on iOS (Core Animation scales it up). `ctx.screen`, `ppp`, touches and the safe area follow; touch slop stays the same in points. No effect on the Mac.
@@ -82,7 +96,7 @@ Nothing a game has to change. Captures of `hello` and `scene3d` are pixel-identi
 
 Checked: Dustline's own `scene.wgsl` and `finish.wgsl` build and draw through `Scene3DConfig` (Mac capture of the `scene3d` example).
 
-## Unreleased
+### Scripts
 
 - `scripts/check_deadwall.sh`: runs Deadwall's tests and iOS build against the engine checkout, before pushing to `main`.
 - README: how a game depends on Palmkiln through git and tries a local checkout.

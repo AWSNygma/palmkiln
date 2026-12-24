@@ -123,6 +123,13 @@ pub struct Frame {
     /// 3D scene drawn under the terrain and sprites when `scene.enabled` (feature `3d`).
     #[cfg(feature = "3d")]
     pub scene: crate::gfx3d::Scene,
+    /// Physically based 3D view drawn under the terrain and sprites when `pbr.enabled`
+    /// (feature `pbr`), over `scene`.
+    #[cfg(feature = "pbr")]
+    pub pbr: crate::pbr::PbrScene,
+    /// Scenes rendered into textures before the main view (`pbr_offscreen`).
+    #[cfg(feature = "pbr")]
+    pub pbr_views: crate::pbr::PbrViews,
 }
 
 impl Default for Frame {
@@ -137,6 +144,10 @@ impl Default for Frame {
             clip: None,
             #[cfg(feature = "3d")]
             scene: Default::default(),
+            #[cfg(feature = "pbr")]
+            pbr: Default::default(),
+            #[cfg(feature = "pbr")]
+            pbr_views: Default::default(),
         }
     }
 }
@@ -149,6 +160,18 @@ impl Frame {
         self.clip = None;
         #[cfg(feature = "3d")]
         self.scene.reset();
+        #[cfg(feature = "pbr")]
+        {
+            self.pbr.reset();
+            self.pbr_views.reset();
+        }
+    }
+
+    /// A 3D scene rendered into `target` (from `Renderer::create_render_target`) before the
+    /// main view, this frame (feature `pbr`). Draw `target` as a sprite texture.
+    #[cfg(feature = "pbr")]
+    pub fn pbr_offscreen(&mut self, target: TexId) -> &mut crate::pbr::PbrScene {
+        self.pbr_views.get(target)
     }
 
     /// Start (or continue) a batch drawing with `tex` in camera space `cam`.
