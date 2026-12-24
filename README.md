@@ -331,7 +331,7 @@ iCloud and Game Center need their capabilities on your App ID and an entitlement
 
 ## Status
 
-0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) runs the same 2D and 3D scenes in Palmkiln, Bevy and Godot (`scripts/compare_engines.sh`). Planned next:
+0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. [`docs/FEATURE_GAPS.md`](docs/FEATURE_GAPS.md) lists what Palmkiln is missing compared with Godot, leaving out the editor, and in what order to add it. [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) runs the same 2D and 3D scenes in Palmkiln, Bevy and Godot (`scripts/compare_engines.sh`). Planned next:
 
 - Publishing the crate on crates.io.
 
