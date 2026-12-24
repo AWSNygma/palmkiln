@@ -91,6 +91,8 @@ pub struct Renderer {
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    /// Blend modes and custom sprite shaders (`Frame::set_material`).
+    fx: crate::fx2d::SpriteFx,
     tex_layout: wgpu::BindGroupLayout,
     world_buf: wgpu::Buffer,
     ui_buf: wgpu::Buffer,
@@ -547,6 +549,8 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        // The other blends and custom shaders, built now so none compiles during play.
+        let fx = crate::fx2d::SpriteFx::new(&device, &shader, &layout, &cam_layout, &tex_layout, format);
 
         let mk_cam = |label| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -642,6 +646,7 @@ impl Renderer {
             surface,
             config,
             pipeline,
+            fx,
             tex_layout,
             world_buf,
             ui_buf,
@@ -828,6 +833,38 @@ impl Renderer {
     /// `terrain::MATERIALS` square straight-RGBA8 layers of `mat_size`;
     /// `splat` holds two `w x h` RGBA8 layers, one texel per tile. `repeat` is
     /// tiles per material repeat. Returns the id for `Frame::terrain`.
+    /// Compile a sprite fragment shader: WGSL defining `fn shade(f: Frag) -> vec4<f32>`,
+    /// returning a premultiplied colour, with `sample(uv)`, `params.a`, `params.b`, `f.uv`,
+    /// `f.color`, `f.local` (0..1 in the quad), `f.rect` (the sprite's texture region) and
+    /// `f.pixel` (see `fx2d::SHADER_PRELUDE`). Draw with it through
+    /// `frame.set_material(SpriteMaterial::shader(id, params))`. Every blend's pipeline is built
+    /// here, so call it at load. Errors are the WGSL compiler's messages.
+    pub fn create_sprite_shader(&mut self, wgsl: &str) -> Result<crate::sprite::ShaderId, String> {
+        self.fx.create(&self.device, wgsl).map(crate::sprite::ShaderId)
+    }
+
+    /// Free a sprite shader; layers still using it draw nothing.
+    pub fn destroy_sprite_shader(&mut self, id: crate::sprite::ShaderId) {
+        self.fx.destroy(id.0);
+    }
+
+    /// Build the pipelines the renderer otherwise makes on first use: the terrain's, and with
+    /// features `3d` and `pbr` the scene renderers', so the first frame that uses them
+    /// doesn't stall. Sprite blends and shaders are always built ahead.
+    pub fn warm_up(&mut self) {
+        if self.terrain_pipeline.is_none() {
+            self.terrain_pipeline = Some(self.make_terrain_pipeline(None));
+        }
+        #[cfg(feature = "3d")]
+        {
+            let _ = self.scene3d();
+        }
+        #[cfg(feature = "pbr")]
+        {
+            let _ = self.pbr_renderer();
+        }
+    }
+
     pub fn create_terrain(&mut self, mat_size: u32, materials: &[&[u8]], w: u32, h: u32, splat: &[u8], repeat: f32) -> u32 {
         self.create_terrain_with_relief(
             mat_size, materials, w, h, splat, repeat,
@@ -1872,6 +1909,7 @@ impl Renderer {
             upload(&mut self.belt, &mut enc, &self.instances, bytemuck::cast_slice(&frame.sprites[..n as usize]));
         }
         upload(&mut self.belt, &mut enc, &self.world_buf, bytemuck::bytes_of(&render_world));
+        self.fx.upload(&self.device, &mut self.belt, &mut enc, frame);
         upload(&mut self.belt, &mut enc, &self.ui_buf, bytemuck::bytes_of(&frame.ui));
         if let Some(td) = frame.terrain {
             if let Some(Some(t)) = self.terrains.get(td.id as usize) {
@@ -2042,10 +2080,23 @@ impl Renderer {
             let mut cur_cam = None;
             let mut cur_tex = None;
             let mut cur_clip = None;
+            // The default material's pipeline is set; others switch it per batch.
+            let mut cur_mat = Some(0u16);
             for b in &frame.batches {
                 let end = b.end.min(n as u32);
                 if end <= b.start {
                     continue;
+                }
+                if cur_mat != Some(b.material) {
+                    let m = frame.materials().get(b.material as usize).copied().unwrap_or_default();
+                    let Some(pipe) = self.fx.pipeline(&self.pipeline, &m) else { continue };
+                    pass.set_pipeline(pipe);
+                    if m.shader.is_some() {
+                        pass.set_bind_group(2, &self.fx.params_bind, &[b.material as u32 * crate::fx2d::PARAM_STRIDE as u32]);
+                    }
+                    cur_mat = Some(b.material);
+                    cur_cam = None;
+                    cur_tex = None;
                 }
                 if cur_clip != Some(b.clip) {
                     // Scissor from `Frame::set_clip`, cut to the target (wgpu rejects rects
@@ -2175,6 +2226,41 @@ mod tests {
         assert_eq!(r.size(), (64, 32));
         r.resize(30, 20);
         assert_eq!(r.capture_image(&draw(30.0, 20.0)).w, 30);
+    }
+
+    #[test]
+    fn blend_modes_and_sprite_shaders_draw() {
+        use crate::sprite::{Blend, Cam, Frame, Rgba, SpriteMaterial, Uv};
+        if !gpu() {
+            return;
+        }
+        let mut r = super::Renderer::offscreen(40, 10);
+        let tex = r.create_texture(1, 1, &[255, 255, 255, 255], super::Filter::Nearest);
+        let shader = r
+            .create_sprite_shader("fn shade(f: Frag) -> vec4<f32> { return vec4<f32>(params.a.rgb * f.local.x, 1.0) * sample(f.uv).a; }")
+            .expect("compiles");
+        assert!(r.create_sprite_shader("fn shade(f: Frag) -> vec4<f32> { return nope; }").is_err(), "bad WGSL is an error, not a panic");
+        let mut f = Frame::default();
+        // A grey background, then 10 px columns: add, multiply, screen, shader.
+        f.clear = [0.0, 0.0, 0.0, 1.0];
+        f.ui = crate::camera::ui_uniform(crate::input::V2::new(40.0, 10.0));
+        f.layer(tex, Cam::Ui);
+        f.rect(0.0, 0.0, 40.0, 10.0, Uv::FULL, Rgba::rgb(128, 128, 128));
+        for (i, b) in [Blend::Add, Blend::Multiply, Blend::Screen].into_iter().enumerate() {
+            f.set_blend(b);
+            f.rect(i as f32 * 10.0, 0.0, 10.0, 10.0, Uv::FULL, Rgba::rgb(128, 0, 255));
+        }
+        f.set_material(SpriteMaterial::shader(shader, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        f.rect(30.0, 0.0, 10.0, 10.0, Uv::FULL, Rgba::WHITE);
+        let im = r.capture_image(&f);
+        let px = |x: u32| im.data[((5 * im.w + x) * 4) as usize..][..3].to_vec();
+        let near = |a: Vec<u8>, b: [u8; 3]| a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= 2);
+        assert!(near(px(5), [255, 128, 255]), "add {:?}", px(5));
+        assert!(near(px(15), [64, 0, 128]), "multiply {:?}", px(15));
+        assert!(near(px(25), [192, 128, 255]), "screen {:?}", px(25));
+        // Green ramping across the quad from the shader's `local.x`.
+        let (a, b) = (px(31), px(38));
+        assert!(a[1] < b[1] && b[1] > 200 && a[0] == 0 && a[2] == 0, "shader {a:?} {b:?}");
     }
 
     #[cfg(feature = "3d")]

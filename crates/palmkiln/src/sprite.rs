@@ -85,6 +85,51 @@ pub enum Cam {
     Ui,
 }
 
+/// How a layer's sprites combine with what is under them. Colours are premultiplied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Blend {
+    /// Normal transparency (and additive for colours with alpha 0, as always).
+    #[default]
+    Alpha,
+    /// Adds light: glows, fire, lasers.
+    Add,
+    /// Darkens by the sprite's colour: shadows, tints, stains.
+    Multiply,
+    /// Lightens without blowing out: haze, soft light.
+    Screen,
+}
+
+impl Blend {
+    pub const ALL: [Blend; 4] = [Blend::Alpha, Blend::Add, Blend::Multiply, Blend::Screen];
+}
+
+/// A sprite fragment shader made with `Renderer::create_sprite_shader`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShaderId(pub u32);
+
+/// Blend mode, shader and the shader's eight parameters for the layers that follow
+/// (`Frame::set_material`), like Godot's `CanvasItemMaterial` and canvas shaders.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpriteMaterial {
+    pub blend: Blend,
+    pub shader: Option<ShaderId>,
+    /// `params.a` and `params.b` in the shader.
+    pub params: [f32; 8],
+}
+
+impl SpriteMaterial {
+    pub fn blend(blend: Blend) -> SpriteMaterial {
+        SpriteMaterial { blend, ..SpriteMaterial::default() }
+    }
+
+    pub fn shader(shader: ShaderId, params: [f32; 8]) -> SpriteMaterial {
+        SpriteMaterial { shader: Some(shader), params, ..SpriteMaterial::default() }
+    }
+}
+
+/// Most materials a frame can use; later `set_material` calls reuse the last one.
+pub const MAX_MATERIALS: usize = 256;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Batch {
     pub tex: TexId,
@@ -93,6 +138,8 @@ pub struct Batch {
     pub end: u32,
     /// Scissor rectangle in drawable pixels (`x, y, w, h`), from `Frame::set_clip`.
     pub clip: Option<[u32; 4]>,
+    /// Index into `Frame::materials` (0 is the default: alpha blending, no shader).
+    pub material: u16,
 }
 
 /// Maps a camera space to clip space: clip = p * scale + offset.
@@ -120,6 +167,10 @@ pub struct Frame {
     pub batches: Vec<Batch>,
     /// Clip rectangle for the layers that follow (`set_clip`).
     clip: Option<[u32; 4]>,
+    /// Materials used this frame; the first is always the default.
+    materials: Vec<SpriteMaterial>,
+    /// The material for the layers that follow (`set_material`).
+    material: u16,
     /// Named, tappable regions the game drew this frame (`Frame::target`): input scripts
     /// tap them by name, `PK_DUMP` lists them and VoiceOver reads them.
     pub targets: Vec<Target>,
@@ -230,6 +281,8 @@ impl Default for Frame {
             sprites: Vec::with_capacity(32 * 1024),
             batches: Vec::with_capacity(64),
             clip: None,
+            materials: vec![SpriteMaterial::default()],
+            material: 0,
             targets: Vec::new(),
             texts: Vec::new(),
             record_text: false,
@@ -249,6 +302,8 @@ impl Frame {
         self.batches.clear();
         self.terrain = None;
         self.clip = None;
+        self.materials.truncate(1);
+        self.material = 0;
         self.targets.clear();
         self.texts.clear();
         #[cfg(feature = "3d")]
@@ -290,19 +345,20 @@ impl Frame {
     /// Start (or continue) a batch drawing with `tex` in camera space `cam`.
     pub fn layer(&mut self, tex: TexId, cam: Cam) {
         let n = self.sprites.len() as u32;
-        let clip = self.clip;
+        let (clip, material) = (self.clip, self.material);
         if let Some(b) = self.batches.last_mut() {
-            if b.tex == tex && b.cam == cam && b.clip == clip {
+            if b.tex == tex && b.cam == cam && b.clip == clip && b.material == material {
                 return;
             }
             if b.start == b.end && b.end == n {
                 b.tex = tex;
                 b.cam = cam;
                 b.clip = clip;
+                b.material = material;
                 return;
             }
         }
-        self.batches.push(Batch { tex, cam, start: n, end: n, clip });
+        self.batches.push(Batch { tex, cam, start: n, end: n, clip, material });
     }
 
     /// Clip what follows to a rectangle in drawable pixels (`[x, y, w, h]`, the same space
@@ -323,6 +379,42 @@ impl Frame {
         if let Some(b) = self.batches.last().copied() {
             self.layer(b.tex, b.cam);
         }
+    }
+
+    /// Blend mode, shader and parameters for what follows (the current layer continues with
+    /// it, like `set_clip`); `SpriteMaterial::default()` goes back to normal drawing. Each
+    /// different material splits the layer into another draw call.
+    pub fn set_material(&mut self, m: SpriteMaterial) {
+        if self.materials[self.material as usize] == m {
+            return;
+        }
+        let i = match self.materials.iter().position(|x| *x == m) {
+            Some(i) => i,
+            None if self.materials.len() < MAX_MATERIALS => {
+                self.materials.push(m);
+                self.materials.len() - 1
+            }
+            None => {
+                // Out of slots: reuse the last one (the frame looks wrong, but draws).
+                let last = self.materials.len() - 1;
+                self.materials[last] = m;
+                last
+            }
+        };
+        self.material = i as u16;
+        if let Some(b) = self.batches.last().copied() {
+            self.layer(b.tex, b.cam);
+        }
+    }
+
+    /// `set_material` with only a blend mode.
+    pub fn set_blend(&mut self, blend: Blend) {
+        self.set_material(SpriteMaterial::blend(blend));
+    }
+
+    /// The materials this frame uses (`Batch::material` indexes it).
+    pub fn materials(&self) -> &[SpriteMaterial] {
+        &self.materials
     }
 
     /// The clip set by `set_clip`, in whole pixels.
@@ -436,5 +528,32 @@ mod tests {
         assert_eq!(g.batches.len(), 1);
         g.reset();
         assert_eq!(g.clip(), None);
+    }
+
+    #[test]
+    fn materials_split_batches_and_reset() {
+        let mut f = Frame::default();
+        let a = TexId(1);
+        f.layer(a, Cam::World);
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        f.set_blend(Blend::Add);
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        f.set_material(SpriteMaterial::shader(ShaderId(3), [1.0; 8]));
+        f.layer(a, Cam::World);
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        f.set_blend(Blend::Add);
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        f.set_material(SpriteMaterial::default());
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        let got: Vec<_> = f.batches.iter().map(|b| (b.start, b.end, b.material)).collect();
+        assert_eq!(got, vec![(0, 1, 0), (1, 2, 1), (2, 3, 2), (3, 4, 1), (4, 5, 0)], "an earlier material is reused");
+        assert_eq!(f.materials().len(), 3);
+        f.reset();
+        assert_eq!(f.materials().len(), 1);
+        // Setting the same material again changes nothing.
+        f.layer(a, Cam::World);
+        f.set_material(SpriteMaterial::default());
+        f.quad(0.0, 0.0, 1.0, 1.0, Uv::FULL, Rgba::WHITE);
+        assert_eq!(f.batches.len(), 1);
     }
 }

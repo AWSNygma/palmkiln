@@ -36,6 +36,7 @@ pub mod collide;
 pub mod core;
 pub mod font;
 pub mod gfx;
+pub mod fx2d;
 #[cfg(feature = "3d")]
 pub mod gfx3d;
 #[cfg(feature = "3d")]
@@ -88,7 +89,7 @@ pub use rng::Rng;
 pub use tween::{Ease, FixedStep, Timer, Tween};
 pub use input::{Gesture, KeyCode, Keyboard, Mods, Mouse, V2};
 pub use platform::{configure, Config};
-pub use sprite::{Cam, DrawnText, Frame, Rgba, Role, Sprite, Target, TerrainDraw, TexId, Uv};
+pub use sprite::{Blend, Cam, DrawnText, Frame, Rgba, Role, ShaderId, Sprite, SpriteMaterial, Target, TerrainDraw, TexId, Uv};
 pub use ui::{Theme, ThemeArt, Ui, UiInput, UiState};
 pub use pads::{pads, Button, Pad, Pads};
 pub use actions::{ActionInput, Actions, Axis, Bind};
