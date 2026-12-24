@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### 2D rendering: blend modes, sprite shaders, lights, post-processing, warm-up
+
+Captures of `hello`, `scene3d` and Deadwall are pixel-identical. `Batch` has a new `material` field (games read batches; none builds one).
+
+- `Frame::set_material`, `set_blend`, `materials`; `SpriteMaterial`, `Blend` (`Alpha`, `Add`, `Multiply`, `Screen`), `ShaderId`, `MAX_MATERIALS`.
+- `Renderer::create_sprite_shader` (WGSL `shade` function; errors returned), `destroy_sprite_shader`, `warm_up`. Module `fx2d` (`SHADER_PRELUDE`, `sprite_shader_source`).
+- Module `post2d`: `Frame::lights` (`Lights2D`, `Light2D::point`, `spot`, occluders with hard shadows), `Frame::post` (`Post2D`: bloom, exposure, contrast, saturation, tint, vignette), `Frame::end_world`.
+- Example `lights`.
+
 ### Audio: Ogg Vorbis, bus effects, positional sound
 
 Nothing a game has to change; with no effects set, the mixer's output is sample-for-sample as before.

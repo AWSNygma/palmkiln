@@ -37,6 +37,7 @@ pub mod core;
 pub mod font;
 pub mod gfx;
 pub mod fx2d;
+pub mod post2d;
 #[cfg(feature = "3d")]
 pub mod gfx3d;
 #[cfg(feature = "3d")]

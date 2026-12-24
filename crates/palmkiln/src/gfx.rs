@@ -93,6 +93,8 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     /// Blend modes and custom sprite shaders (`Frame::set_material`).
     fx: crate::fx2d::SpriteFx,
+    /// 2D lights and post-processing, made the first time a frame uses them.
+    fx2d: Option<crate::post2d::Fx2dGpu>,
     tex_layout: wgpu::BindGroupLayout,
     world_buf: wgpu::Buffer,
     ui_buf: wgpu::Buffer,
@@ -647,6 +649,7 @@ impl Renderer {
             config,
             pipeline,
             fx,
+            fx2d: None,
             tex_layout,
             world_buf,
             ui_buf,
@@ -848,10 +851,14 @@ impl Renderer {
         self.fx.destroy(id.0);
     }
 
-    /// Build the pipelines the renderer otherwise makes on first use: the terrain's, and with
+    /// Build the pipelines the renderer otherwise makes on first use: 2D lights and
+    /// post-processing, the terrain's, and with
     /// features `3d` and `pbr` the scene renderers', so the first frame that uses them
     /// doesn't stall. Sprite blends and shaders are always built ahead.
     pub fn warm_up(&mut self) {
+        if self.fx2d.is_none() {
+            self.fx2d = Some(crate::post2d::Fx2dGpu::new(&self.device, self.format, &self.cam_layout));
+        }
         if self.terrain_pipeline.is_none() {
             self.terrain_pipeline = Some(self.make_terrain_pipeline(None));
         }
@@ -1910,6 +1917,12 @@ impl Renderer {
         }
         upload(&mut self.belt, &mut enc, &self.world_buf, bytemuck::bytes_of(&render_world));
         self.fx.upload(&self.device, &mut self.belt, &mut enc, frame);
+        if frame.lights.enabled || frame.post.enabled {
+            let (w, h) = (self.config.width, self.config.height);
+            let (device, format, cam_layout) = (&self.device, self.format, &self.cam_layout);
+            let fx = self.fx2d.get_or_insert_with(|| crate::post2d::Fx2dGpu::new(device, format, cam_layout));
+            fx.prepare(device, &mut self.belt, &mut enc, frame, w, h);
+        }
         upload(&mut self.belt, &mut enc, &self.ui_buf, bytemuck::bytes_of(&frame.ui));
         if let Some(td) = frame.terrain {
             if let Some(Some(t)) = self.terrains.get(td.id as usize) {
@@ -2002,6 +2015,67 @@ impl Renderer {
     }
 
     /// Record the main pass (terrain, then the sprite layers) into `view`.
+    /// Draw `frame.batches[range]` into `pass` with the sprite pipelines (the default one is
+    /// set and the instance buffer bound here). Returns the draw calls.
+    fn draw_batches(&self, pass: &mut wgpu::RenderPass, frame: &Frame, range: std::ops::Range<usize>, n: u64) -> u32 {
+        let mut draws = 0u32;
+        pass.set_pipeline(&self.pipeline);
+        if n > 0 {
+            pass.set_vertex_buffer(0, self.instances.slice(..n * std::mem::size_of::<Sprite>() as u64));
+        }
+        let mut cur_cam = None;
+        let mut cur_tex = None;
+        let mut cur_clip = None;
+        // The default material's pipeline is set; others switch it per batch.
+        let mut cur_mat = Some(0u16);
+        for b in &frame.batches[range] {
+            let end = b.end.min(n as u32);
+            if end <= b.start {
+                continue;
+            }
+            if cur_mat != Some(b.material) {
+                let m = frame.materials().get(b.material as usize).copied().unwrap_or_default();
+                let Some(pipe) = self.fx.pipeline(&self.pipeline, &m) else { continue };
+                pass.set_pipeline(pipe);
+                if m.shader.is_some() {
+                    pass.set_bind_group(2, &self.fx.params_bind, &[b.material as u32 * crate::fx2d::PARAM_STRIDE as u32]);
+                }
+                cur_mat = Some(b.material);
+                cur_cam = None;
+                cur_tex = None;
+            }
+            if cur_clip != Some(b.clip) {
+                // Scissor from `Frame::set_clip`, cut to the target (wgpu rejects rects
+                // outside it). The scissor only affects the sprite draws after this point.
+                let (tw, th) = (self.config.width, self.config.height);
+                let [x, y, w, h] = b.clip.unwrap_or([0, 0, tw, th]);
+                let (x, y) = (x.min(tw), y.min(th));
+                let (w, h) = (w.min(tw - x), h.min(th - y));
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                pass.set_scissor_rect(x, y, w, h);
+                cur_clip = Some(b.clip);
+            }
+            if cur_cam != Some(b.cam) {
+                let bind = match b.cam {
+                    Cam::World => &self.world_bind,
+                    Cam::Ui => &self.ui_bind,
+                };
+                pass.set_bind_group(0, bind, &[]);
+                cur_cam = Some(b.cam);
+            }
+            if cur_tex != Some(b.tex) {
+                let Some(t) = self.textures.get(b.tex.0 as usize).and_then(|t| t.as_ref()) else { continue };
+                pass.set_bind_group(1, &t.bind, &[]);
+                cur_tex = Some(b.tex);
+            }
+            pass.draw(0..4, b.start..end);
+            draws += 1;
+        }
+        draws
+    }
+
     fn draw(&self, frame: &Frame, view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder, timed: bool) {
         let n = (frame.sprites.len() as u64).min(self.capacity);
         let timer = if timed { self.timer.as_ref() } else { None };
@@ -2025,11 +2099,21 @@ impl Renderer {
         }
         #[cfg(feature = "pbr")]
         let pbr_main = self.encode_pbr(frame, enc, pbr_views, &mut first, false);
+        // 2D lights and post-processing (`Frame::lights`, `Frame::post`): the light map is
+        // drawn first; with post, the world goes to an offscreen target finished below.
+        let fx2d = self.fx2d.as_ref().filter(|_| frame.lights.enabled || frame.post.enabled);
+        let split = frame.world_end().unwrap_or(frame.batches.len()).min(frame.batches.len());
+        let (target_w, target_h) = (self.config.width, self.config.height);
+        let post_view = fx2d.filter(|_| frame.post.enabled).and_then(|fx| fx.scene_view());
+        let post_on = post_view.is_some();
+        if let Some(fx) = fx2d.filter(|_| frame.lights.enabled) {
+            fx.encode_lights(enc, frame, &self.world_bind);
+        }
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
+                    view: post_view.unwrap_or(view),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -2073,70 +2157,56 @@ impl Renderer {
                     pass.draw(0..4, 0..1);
                 }
             }
-            pass.set_pipeline(&self.pipeline);
-            if n > 0 {
-                pass.set_vertex_buffer(0, self.instances.slice(..n * std::mem::size_of::<Sprite>() as u64));
-            }
-            let mut cur_cam = None;
-            let mut cur_tex = None;
-            let mut cur_clip = None;
-            // The default material's pipeline is set; others switch it per batch.
-            let mut cur_mat = Some(0u16);
-            for b in &frame.batches {
-                let end = b.end.min(n as u32);
-                if end <= b.start {
-                    continue;
-                }
-                if cur_mat != Some(b.material) {
-                    let m = frame.materials().get(b.material as usize).copied().unwrap_or_default();
-                    let Some(pipe) = self.fx.pipeline(&self.pipeline, &m) else { continue };
-                    pass.set_pipeline(pipe);
-                    if m.shader.is_some() {
-                        pass.set_bind_group(2, &self.fx.params_bind, &[b.material as u32 * crate::fx2d::PARAM_STRIDE as u32]);
+            match fx2d {
+                None => draws += self.draw_batches(&mut pass, frame, 0..frame.batches.len(), n),
+                Some(fx) => {
+                    draws += self.draw_batches(&mut pass, frame, 0..split, n);
+                    if frame.lights.enabled {
+                        pass.set_scissor_rect(0, 0, target_w, target_h);
+                        fx.draw_light_composite(&mut pass);
                     }
-                    cur_mat = Some(b.material);
-                    cur_cam = None;
-                    cur_tex = None;
-                }
-                if cur_clip != Some(b.clip) {
-                    // Scissor from `Frame::set_clip`, cut to the target (wgpu rejects rects
-                    // outside it). The scissor only affects the sprite draws after this point.
-                    let (tw, th) = (self.config.width, self.config.height);
-                    let [x, y, w, h] = b.clip.unwrap_or([0, 0, tw, th]);
-                    let (x, y) = (x.min(tw), y.min(th));
-                    let (w, h) = (w.min(tw - x), h.min(th - y));
-                    if w == 0 || h == 0 {
-                        continue;
+                    if !post_on {
+                        draws += self.draw_batches(&mut pass, frame, split..frame.batches.len(), n);
                     }
-                    pass.set_scissor_rect(x, y, w, h);
-                    cur_clip = Some(b.clip);
                 }
-                if cur_cam != Some(b.cam) {
-                    let bind = match b.cam {
-                        Cam::World => &self.world_bind,
-                        Cam::Ui => &self.ui_bind,
-                    };
-                    pass.set_bind_group(0, bind, &[]);
-                    cur_cam = Some(b.cam);
-                }
-                if cur_tex != Some(b.tex) {
-                    let Some(t) = self.textures.get(b.tex.0 as usize).and_then(|t| t.as_ref()) else { continue };
-                    pass.set_bind_group(1, &t.bind, &[]);
-                    cur_tex = Some(b.tex);
-                }
-                pass.draw(0..4, b.start..end);
-                draws += 1;
             }
-            if let Some(o) = self.overlay.as_ref().filter(|o| !o.sprites.is_empty()) {
-                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &o.cam_bind, &[]);
-                pass.set_bind_group(1, &o.bind, &[]);
-                pass.set_vertex_buffer(0, o.instances.slice(..));
-                pass.draw(0..4, 0..o.sprites.len() as u32);
+            if !post_on {
+                self.draw_overlay(&mut pass);
             }
         }
+        if let (Some(fx), true) = (fx2d, post_on) {
+            fx.encode_bloom(enc, frame);
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post2d"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            fx.draw_composite(&mut pass, frame);
+            draws += self.draw_batches(&mut pass, frame, split..frame.batches.len(), n);
+            self.draw_overlay(&mut pass);
+        }
+        let _ = (target_w, target_h);
         self.draws.set(draws);
+    }
+
+    /// The engine's `PK_PERF` panel, over everything.
+    fn draw_overlay(&self, pass: &mut wgpu::RenderPass) {
+        if let Some(o) = self.overlay.as_ref().filter(|o| !o.sprites.is_empty()) {
+            pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &o.cam_bind, &[]);
+            pass.set_bind_group(1, &o.bind, &[]);
+            pass.set_vertex_buffer(0, o.instances.slice(..));
+            pass.draw(0..4, 0..o.sprites.len() as u32);
+        }
     }
 }
 
@@ -2261,6 +2331,55 @@ mod tests {
         // Green ramping across the quad from the shader's `local.x`.
         let (a, b) = (px(31), px(38));
         assert!(a[1] < b[1] && b[1] > 200 && a[0] == 0 && a[2] == 0, "shader {a:?} {b:?}");
+    }
+
+    #[test]
+    fn lights_shadows_and_post_apply_to_the_world_only() {
+        use crate::post2d::Light2D;
+        use crate::sprite::{Cam, Frame, Rgba, Uv};
+        use crate::input::V2;
+        if !gpu() {
+            return;
+        }
+        let mut r = super::Renderer::offscreen(64, 32);
+        let tex = r.create_texture(1, 1, &[255, 255, 255, 255], super::Filter::Nearest);
+        let draw = |lights: bool, post: bool| {
+            let mut f = Frame::default();
+            f.world = crate::camera::ui_uniform(V2::new(64.0, 32.0));
+            f.ui = f.world;
+            f.layer(tex, Cam::World);
+            f.rect(0.0, 0.0, 64.0, 32.0, Uv::FULL, Rgba::WHITE);
+            f.lights.enabled = lights;
+            f.lights.ambient = [0.25, 0.25, 0.25];
+            f.lights.add(Light2D::point(V2::new(16.0, 16.0), 14.0, [1.0, 1.0, 1.0], 1.0));
+            // A wall right of the light shadows everything behind it.
+            f.lights.occluder(V2::new(24.0, 0.0), V2::new(24.0, 32.0));
+            f.post.enabled = post;
+            f.post.saturation = 0.0;
+            f.post.tint = [1.0, 0.5, 0.5];
+            f.end_world();
+            f.layer(tex, Cam::Ui);
+            f.rect(60.0, 0.0, 4.0, 4.0, Uv::FULL, Rgba::rgb(0, 255, 0));
+            f
+        };
+        let px = |im: &crate::image::Image, x: u32, y: u32| im.data[((y * im.w + x) * 4) as usize..][..3].to_vec();
+        let lit = r.capture_image(&draw(true, false));
+        let centre = px(&lit, 16, 16);
+        assert!(centre[0] > 240, "lit under the light: {centre:?}");
+        let near = px(&lit, 22, 16);
+        assert!(near[0] > 90 && near[0] < 240, "falling off: {near:?}");
+        let behind = px(&lit, 28, 16);
+        assert!((60..=70).contains(&behind[0]), "ambient only behind the wall: {behind:?}");
+        assert_eq!(px(&lit, 62, 2), [0, 255, 0], "the HUD after end_world is unlit");
+        let graded = r.capture_image(&draw(false, true));
+        let g = px(&graded, 10, 16);
+        assert!(g[0] > 240 && (g[1] as i32 - 128).abs() < 4 && g[1] == g[2], "grade and tint apply to the world: {g:?}");
+        assert_eq!(px(&graded, 62, 2), [0, 255, 0], "but not to the HUD");
+        // Both at once, and back to a plain frame.
+        let both = r.capture_image(&draw(true, true));
+        assert!(px(&both, 28, 16)[0] < 80);
+        let plain = r.capture_image(&draw(false, false));
+        assert_eq!(px(&plain, 28, 16), [255, 255, 255]);
     }
 
     #[cfg(feature = "3d")]

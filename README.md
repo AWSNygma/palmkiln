@@ -105,7 +105,8 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | Module | What it does |
 |---|---|
 | `core` | `Game` trait (`init`, `frame`, `suspend`, `resume`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, raw touches (every finger down), twist, keys, keyboard and mouse (Mac) |
-| `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture, camera (`Cam::World` or `Cam::Ui`) and optional clip rectangle (`set_clip`); nine-slice panels |
+| `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture, camera (`Cam::World` or `Cam::Ui`), optional clip rectangle (`set_clip`) and material (`set_material`: blend mode, custom shader, parameters); nine-slice panels |
+| `fx2d`, `post2d` | Sprite blend modes (alpha, add, multiply, screen) and custom WGSL sprite shaders; 2D lights (point and spot, up to 255) with hard shadows from occluder segments; bloom, exposure, contrast, saturation, tint and vignette on the world, with the HUD drawn after `end_world` untouched |
 | `gfx` | wgpu renderer (Metal only), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
 | `terrain` | Height-blended splat terrain drawn under the sprite layers |
 | `gfx3d` (feature `3d`) | 3D scene under the terrain and sprites: instanced vertex-coloured meshes, one sun with a shadow map, sky/ground ambient light, haze, billboard effects (smoke, dust, tracers, ground strokes), 4x MSAA HDR, render scale, replaceable shaders |
@@ -382,6 +383,43 @@ ui.scope("settings", |ui| ui.panel(panel, |ui| {
 - **Translations:** `i18n::install(Strings::pick(&[("en", EN), ("fr", FR)], &platform::preferred_languages())?)`, then `tr("menu.play")` and `tr_n("colonists", n)` (`{"one": "{n} colonist", "other": "{n} colonists"}`). Missing keys show as the key and are logged once. `PK_LANG=fr` captures another language.
 
 [`crates/palmkiln/examples/ui.rs`](crates/palmkiln/examples/ui.rs) is a settings panel and a list of saves in English and French (`PK_LANG=fr`).
+
+## 2D effects
+
+```rust
+use palmkiln::{post2d::Light2D, Blend, SpriteMaterial};
+
+// At load: a sprite shader is a WGSL `shade` function (see `fx2d::SHADER_PRELUDE`).
+let ripple = ctx.gfx.create_sprite_shader(r#"
+    fn shade(f: Frag) -> vec4<f32> {
+        let w = sin(f.local.x * 12.0 + params.a.x * 1.7);
+        let c = sample(f.uv) * f.color;
+        return vec4<f32>(c.rgb * (0.85 + 0.15 * w), c.a);
+    }"#)?;                                   // WGSL errors come back as Err
+ctx.gfx.warm_up();                           // build lazily made pipelines now
+
+// Every frame.
+frame.set_material(SpriteMaterial::shader(ripple, [t, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+frame.quad(930.0, 470.0, 260.0, 160.0, pond_uv, water);
+frame.set_blend(Blend::Add);                 // glows; Multiply darkens, Screen lightens
+frame.quad(ember.x, ember.y, 10.0, 10.0, disc_uv, orange);
+frame.set_material(SpriteMaterial::default());
+
+frame.lights.enabled = true;
+frame.lights.ambient = [0.10, 0.12, 0.22];
+frame.lights.add(Light2D::point(torch, 300.0, [1.0, 0.62, 0.3], 1.1));
+frame.lights.add(Light2D::spot(lamp, 560.0, [0.75, 0.85, 1.0], 1.3, angle, 0.45));
+frame.lights.occluder_rect(wall);            // shadows; also `occluder`, `occluder_poly`
+
+frame.post.enabled = true;                   // persists between frames
+frame.post.bloom = 0.6;
+frame.post.vignette = 0.55;
+frame.post.tint = [0.92, 0.97, 1.08];
+
+frame.end_world();                           // the HUD below is unlit and unprocessed
+```
+
+A material splits the layer into another draw call; up to 256 materials a frame. Every blend's pipeline is built when the renderer starts and every shader's when it is created, so nothing compiles mid-game; `Renderer::warm_up` also builds the lights, post, terrain, 3D and PBR pipelines, which are otherwise made on first use. Lights render into a light map (`lights.scale`, default half resolution) that multiplies the world, so intensities above 1 brighten past the sprites' colours (up to 2x). Shadows are hard, cast from occluder segments within each light's radius. Bloom runs at half resolution. Lights and post apply to the batches before `Frame::end_world` (all of them if it isn't called). A frame without them draws exactly as before. [`crates/palmkiln/examples/lights.rs`](crates/palmkiln/examples/lights.rs) puts them together.
 
 ## Controllers, actions and tilt
 

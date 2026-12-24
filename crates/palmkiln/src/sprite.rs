@@ -167,6 +167,12 @@ pub struct Frame {
     pub batches: Vec<Batch>,
     /// Clip rectangle for the layers that follow (`set_clip`).
     clip: Option<[u32; 4]>,
+    /// Bloom, grading and vignette for the world (`end_world`); persists between frames.
+    pub post: crate::post2d::Post2D,
+    /// 2D lights and shadows for the world; lights and occluders clear every frame.
+    pub lights: crate::post2d::Lights2D,
+    /// The first batch after the world (`end_world`).
+    world_end: Option<usize>,
     /// Materials used this frame; the first is always the default.
     materials: Vec<SpriteMaterial>,
     /// The material for the layers that follow (`set_material`).
@@ -281,6 +287,9 @@ impl Default for Frame {
             sprites: Vec::with_capacity(32 * 1024),
             batches: Vec::with_capacity(64),
             clip: None,
+            post: Default::default(),
+            lights: Default::default(),
+            world_end: None,
             materials: vec![SpriteMaterial::default()],
             material: 0,
             targets: Vec::new(),
@@ -302,6 +311,8 @@ impl Frame {
         self.batches.clear();
         self.terrain = None;
         self.clip = None;
+        self.lights.reset();
+        self.world_end = None;
         self.materials.truncate(1);
         self.material = 0;
         self.targets.clear();
@@ -410,6 +421,30 @@ impl Frame {
     /// `set_material` with only a blend mode.
     pub fn set_blend(&mut self, blend: Blend) {
         self.set_material(SpriteMaterial::blend(blend));
+    }
+
+    /// Mark the end of the world: 2D lights and post-processing apply to what was drawn
+    /// before this, and what follows (the HUD) is drawn after them, unlit. Without it they
+    /// apply to everything.
+    pub fn end_world(&mut self) {
+        if self.world_end.is_some() {
+            return;
+        }
+        let n = self.sprites.len() as u32;
+        match self.batches.last().copied() {
+            Some(b) if b.end > b.start => {
+                // Start a new (empty) batch so the HUD doesn't join the world's last one.
+                self.batches.push(Batch { start: n, end: n, ..b });
+                self.world_end = Some(self.batches.len() - 1);
+            }
+            Some(_) => self.world_end = Some(self.batches.len() - 1),
+            None => self.world_end = Some(0),
+        }
+    }
+
+    /// The first batch after `end_world`, if it was called.
+    pub fn world_end(&self) -> Option<usize> {
+        self.world_end
     }
 
     /// The materials this frame uses (`Batch::material` indexes it).
