@@ -25,6 +25,8 @@
 
 #[cfg(not(target_os = "ios"))]
 mod app;
+#[cfg(target_os = "macos")]
+mod mac;
 pub mod anim2d;
 pub mod assets;
 pub mod audio;
@@ -43,6 +45,10 @@ pub mod gfx3d;
 #[cfg(feature = "3d")]
 pub mod mesh;
 pub mod image;
+pub mod http;
+pub mod haptics;
+pub mod notify;
+pub mod store;
 pub mod json;
 pub mod math;
 pub mod log;

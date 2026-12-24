@@ -127,6 +127,8 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text; the Mac, iPad and simulator hardware keyboards and the iOS on-screen keyboard) and `Mouse` for the Mac host |
 | `physics` (feature `physics`) | 2D rigid bodies over Rapier in the game's units: circle, box, capsule, polygon and chain shapes, sensors, contact events, ray casts, point queries, hinge, rope and spring joints, debug outlines; `rapier2d` re-exported |
 | `video` (feature `video`) | Movies (H.264, HEVC, ProRes) decoded in order with AVFoundation into a texture on the game's clock, looping, and the sound track as a mixer `Clip` |
+| `store` | In-app purchases through StoreKit: products with local prices, buy, restore, Ask to Buy, owned unlocks remembered in the save folder; a stand-in store on the Mac and with `PK_STORE` |
+| `notify`, `haptics`, `http` | Local notifications (permission, schedule by id, cancel, `pending`); Core Haptics patterns (taps and buzzes at chosen strength and sharpness); HTTP requests through NSURLSession, polled each frame |
 | `pads`, `actions`, `motion` | Game controllers (Xbox, PlayStation, MFi) through GameController on iOS and the Mac: buttons with pressed and released edges, sticks, triggers; an action map binding keys, buttons, sticks and screen regions to named actions and axes, saved as text for rebinding; Core Motion gravity, rotation rate, attitude and tilt in screen directions |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion; `CameraRig`: smooth follow, dead zone, limits, trauma shake |
 | `math` | `V2` operations (dot, length, rotate, lerp, move toward ...), `Rect` (hit tests, intersection, cuts into rows and columns for layout), `Transform2D`, `lerp`, `remap`, frame-rate independent `damp` |
@@ -140,7 +142,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `assets` | `asset_dir` (the app bundle on iOS, an `assets` folder on the Mac), `read_asset`, and a background `Loader` |
 | `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV, FLAC (feature `flac`) and Ogg Vorbis (feature `ogg`) clips in mono or stereo, low-pass, high-pass and reverb on each bus (`audio_fx`), distance and pan for positional sound, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
-| `platform` | `configure`, data directory, atomic writes, haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
+| `platform` | `configure`, data directory, atomic writes, haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, the share sheet, the clipboard, accessibility settings (Reduce Motion, text size, contrast, bold text, VoiceOver), screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions, hardware keyboards, the on-screen keyboard and its height, VoiceOver elements for named targets |
 | `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), headless captures (`PK_HEADLESS`), 10 fps while the window is covered, timer pacing below 60 fps |
 
@@ -462,6 +464,34 @@ if let Some(tex) = intro.texture() {
 
 Frames come from `AVAssetReader` in order and are timed by `update`'s `dt`, so a capture on the fixed clock shows the same frame every run and a paused game pauses the video. Each new frame is copied into one texture (a 1080p frame is 8 MB a copy; use 720p for long cutscenes on older phones). The sound track decodes once into 48 kHz stereo. [`crates/palmkiln/examples/video.rs`](crates/palmkiln/examples/video.rs) plays `PK_VIDEO=file.mp4` fitted to the safe area, looping.
 
+## Purchases, notifications and other services
+
+```rust
+use palmkiln::{haptics, http, notify, platform, store};
+
+store::start(&["com.me.game.full"], &["com.me.game.coins100"]);   // in init: unlocks, consumables
+store::buy("com.me.game.full");                                    // from a shop button
+for e in store::poll() { /* Purchased(id), Restored(id), Cancelled, Failed, Deferred, ... */ }
+if store::owned("com.me.game.full") { /* unlocked, on this device or after restore() */ }
+
+notify::request_permission();
+notify::schedule("colony", "Deadwall", "The walls are holding. Barely.", 6.0 * 3600.0);
+
+haptics::play(&haptics::Pattern::explosion());
+let req = http::get("https://example.com/motd.json");             // later: http::poll(req)
+platform::share("I held the wall for 12 nights.", Some(&screenshot_png));
+if platform::accessibility().reduce_motion { shake = 0.0; }
+```
+
+- **Store:** StoreKit 2 is Swift-only, so the engine uses StoreKit's original API (`SKPaymentQueue`), which still works on every iOS version. Unlocks are remembered in `store.txt` in the save folder; consumables are only reported. A stand-in store answers on the Mac and on iOS with `PK_STORE=fake` (`fail` and `cancel` test those paths), so purchase flows can be scripted and captured. Real purchases need the products in App Store Connect and a device or a StoreKit configuration.
+- **Notifications** show when the game isn't in front; `notify::pending()` lists what this run scheduled on every platform. Linked: UserNotifications.
+- **Haptics:** `Pattern::new().tap(t, intensity, sharpness).buzz(t, secs, intensity, sharpness)`, or `heartbeat`, `explosion`, `rumble`. iPhone only; off with `set_haptics(false)`.
+- **HTTP:** iOS needs `https` unless the Info.plist allows otherwise. Bodies are kept in memory.
+- **Share and clipboard:** the share sheet takes text and a PNG; on the Mac, `share` copies the text and writes the image to the temporary folder.
+- **Accessibility:** `platform::accessibility()` returns `reduce_motion`, `reduce_transparency`, `increase_contrast`, `bold_text`, `voiceover` and `text_scale`; `PK_REDUCE_MOTION=1` and `PK_TEXT_SCALE=1.5` set them for captures.
+
+[`crates/palmkiln/examples/services.rs`](crates/palmkiln/examples/services.rs) has a button for each (`PK_STORE=fake EXAMPLE=services FEATURES= scripts/ios_sim.sh "iPhone 17"`).
+
 ## Controllers, actions and tilt
 
 ```rust
@@ -538,6 +568,8 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_LOG=json` (and `debug`, `warn`, `error`) | Log format and level for `palmkiln::log`; `PK_LOG_FILE=path` writes to a file |
 | `PK_LANG=fr,en` | Use these languages instead of the system's (`platform::preferred_languages`) |
 | `PK_A11Y_LOG=1` | iOS: log the VoiceOver elements (labels, values, traits, frames) whenever the named targets change |
+| `PK_STORE=fake` (`fail`, `cancel`) | Use the stand-in store for purchases (always on the Mac) |
+| `PK_REDUCE_MOTION=1`, `PK_TEXT_SCALE=1.5` | Override `platform::accessibility()` |
 | `PK_UPDATE_GOLDEN=1` | `testing::assert_golden` rewrites golden images instead of comparing |
 | `PK_CAPTURE_AT=secs` | Capture after this many seconds of real time (default 20) |
 | `PK_CAPTURE_ISOLATE=1` | During a capture, ignore mouse and keyboard input to the window (Mac) |

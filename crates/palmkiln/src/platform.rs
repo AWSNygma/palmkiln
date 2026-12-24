@@ -254,6 +254,82 @@ pub fn preferred_languages() -> Vec<String> {
     vec!["en".to_string()]
 }
 
+/// The player's accessibility settings (iOS Settings > Accessibility, or the Mac's
+/// Display settings). `PK_REDUCE_MOTION=1` and `PK_TEXT_SCALE=1.5` set them for a capture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Accessibility {
+    /// Avoid camera shake, parallax, flashes and big zooms.
+    pub reduce_motion: bool,
+    pub reduce_transparency: bool,
+    /// Darker or higher-contrast colours.
+    pub increase_contrast: bool,
+    pub bold_text: bool,
+    pub voiceover: bool,
+    /// The system text size relative to the default (0.82 to 3.1 on iOS; 1 on the Mac).
+    pub text_scale: f32,
+}
+
+impl Default for Accessibility {
+    fn default() -> Accessibility {
+        Accessibility { reduce_motion: false, reduce_transparency: false, increase_contrast: false, bold_text: false, voiceover: false, text_scale: 1.0 }
+    }
+}
+
+/// Read the accessibility settings now (cheap; read it when a screen opens, or each frame).
+pub fn accessibility() -> Accessibility {
+    #[cfg(target_os = "ios")]
+    let mut a = crate::ios::accessibility();
+    #[cfg(target_os = "macos")]
+    let mut a = crate::mac::accessibility();
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    let mut a = Accessibility::default();
+    if engine_env("REDUCE_MOTION").is_some_and(|v| v != "0") {
+        a.reduce_motion = true;
+    }
+    if let Some(s) = engine_env("TEXT_SCALE").and_then(|v| v.parse::<f32>().ok()) {
+        a.text_scale = s.clamp(0.5, 4.0);
+    }
+    a
+}
+
+/// Put text on the clipboard.
+pub fn set_clipboard(text: &str) {
+    #[cfg(target_os = "ios")]
+    crate::ios::set_clipboard(text);
+    #[cfg(target_os = "macos")]
+    crate::mac::set_clipboard(text);
+    let _ = text;
+}
+
+/// The clipboard's text. On iOS, reading it shows the system's paste banner unless the
+/// player pasted; read it only when the player asks.
+pub fn clipboard() -> Option<String> {
+    #[cfg(target_os = "ios")]
+    return crate::ios::clipboard();
+    #[cfg(target_os = "macos")]
+    return crate::mac::clipboard();
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    None
+}
+
+/// Open the share sheet with `text` and, optionally, a PNG (a screenshot from
+/// `Renderer::capture_image(..).to_png()`, a score card). The Mac copies the text to the
+/// clipboard and writes the image to the temporary folder instead, and logs both.
+pub fn share(text: &str, png: Option<&[u8]>) {
+    #[cfg(target_os = "ios")]
+    crate::ios::share(text, png);
+    #[cfg(not(target_os = "ios"))]
+    {
+        set_clipboard(text);
+        let path = png.map(|p| {
+            let path = std::env::temp_dir().join("palmkiln-share.png");
+            let _ = std::fs::write(&path, p);
+            path
+        });
+        crate::log::info(format!("[platform] share \"{text}\"{}", path.map(|p| format!(" image {}", p.display())).unwrap_or_default()));
+    }
+}
+
 /// iOS Low Power Mode is on (or the device is thermally stressed).
 pub fn power_constrained() -> bool {
     #[cfg(target_os = "ios")]

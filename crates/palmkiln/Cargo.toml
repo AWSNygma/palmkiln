@@ -83,9 +83,11 @@ naga = { version = "30.0.2", features = ["wgsl-in"] }
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 winit.workspace = true
 
-# Game controllers on the Mac (GameController framework); already in the tree through cpal.
+# Game controllers, HTTP, the clipboard and accessibility settings on the Mac; both crates are
+# already in the tree through cpal.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
+block2 = "0.6.2"
 
 # Native iOS host (UIScene lifecycle, CADisplayLink, raw touches).
 [target.'cfg(target_os = "ios")'.dependencies]

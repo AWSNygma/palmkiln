@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Purchases, notifications, haptic patterns, HTTP, share sheet, clipboard, accessibility
+
+Nothing a game has to change. A game's Xcode project needs UserNotifications and CoreHaptics for notifications and haptic patterns (the `hello` template links them; StoreKit was already linked).
+
+- Module `store`: `start`, `products`, `buy`, `restore`, `poll`, `owned`, `forget_owned`; `Product`, `StoreEvent`. StoreKit 1 on iOS (class `PKStoreObserver`); the stand-in store on the Mac and with `PK_STORE`. Owned unlocks are kept in `store.txt` in the save folder (a new file; existing saves are untouched).
+- Module `notify`: `request_permission`, `permission`, `schedule`, `cancel`, `cancel_all`, `pending`.
+- Module `haptics`: `Pattern` (`tap`, `buzz`, `heartbeat`, `explosion`, `rumble`), `play`, `supported`.
+- Module `http`: `get`, `post`, `send`, `poll`, `Response` (`text`, `json`). NSURLSession on iOS and the Mac.
+- `platform::share`, `set_clipboard`, `clipboard`, `accessibility` (`Accessibility`); flags `PK_STORE`, `PK_REDUCE_MOTION`, `PK_TEXT_SCALE`.
+- The Mac build depends on `block2` directly (already in the tree).
+- Example `services`.
+
 ### Physics (feature `physics`)
 
 - Module `physics` over Rapier 2D (rapier2d 0.36): `World` (`add`, `remove`, `step`, `contacts`, `position`, `velocity`, `set_velocity`, `apply_impulse`, `set_position`, `ray`, `bodies_at`, `hinge`, `rope`, `spring`, `debug_draw`, `raw`), `Body`, `Kind`, `Shape`, `Contact`, `RayHit`. Example `physics`.

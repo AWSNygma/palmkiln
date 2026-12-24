@@ -47,6 +47,8 @@ targets:
       - sdk: StoreKit.framework
       - sdk: GameController.framework
       - sdk: CoreMotion.framework
+      - sdk: UserNotifications.framework
+      - sdk: CoreHaptics.framework
     preBuildScripts:
       - name: Build Rust
         script: zsh "$SRCROOT/build_rust.sh"

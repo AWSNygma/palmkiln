@@ -19,7 +19,7 @@ Being implemented in phases, each on `main` once tested (see CHANGELOG):
 - [x] Phase 2, building blocks: fixed step, tweens and easing, timers, RNG and noise, `Rect`/`V2`/`Transform2D`, sprite animation with Aseprite import, nine-slice, camera rig, tile maps, 2D particles, collision queries and a spatial hash, A* and flow fields, asset folder and background loading, keep-awake, the rating prompt, 120 Hz.
 - [x] Phase 3, UI: immediate-mode widgets with layout in the safe area, iOS text input (hardware and on-screen keyboards), focus navigation, VoiceOver elements for named targets, string tables with plural rules.
 - [x] Phase 4, input, audio, rendering: controllers, action map, motion; Ogg Vorbis, bus effects, positional sound; sprite blend modes and shaders, 2D lights and shadows, 2D post-processing, pipeline warm-up, video.
-- [ ] Phase 5, physics, purchases, networking and the remaining iOS services
+- [x] Phase 5, physics (Rapier, feature `physics`), purchases (StoreKit), local notifications, Core Haptics patterns, HTTP, share sheet and clipboard, accessibility settings.
 
 ## Where Palmkiln already matches or beats Godot
 

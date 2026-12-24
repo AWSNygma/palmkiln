@@ -820,6 +820,102 @@ pub(crate) fn set_text_input(on: bool) {
     });
 }
 
+unsafe extern "C" {
+    fn UIAccessibilityIsReduceMotionEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityIsReduceTransparencyEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityDarkerSystemColorsEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityIsBoldTextEnabled() -> objc2::runtime::Bool;
+}
+
+pub(crate) fn accessibility() -> crate::platform::Accessibility {
+    let mut a = crate::platform::Accessibility {
+        reduce_motion: unsafe { UIAccessibilityIsReduceMotionEnabled() }.as_bool(),
+        reduce_transparency: unsafe { UIAccessibilityIsReduceTransparencyEnabled() }.as_bool(),
+        increase_contrast: unsafe { UIAccessibilityDarkerSystemColorsEnabled() }.as_bool(),
+        bold_text: unsafe { UIAccessibilityIsBoldTextEnabled() }.as_bool(),
+        voiceover: unsafe { UIAccessibilityIsVoiceOverRunning() }.as_bool(),
+        text_scale: 1.0,
+    };
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = UIApplication::sharedApplication(mtm);
+        let cat: Option<Retained<NSString>> = unsafe { msg_send![&*app, preferredContentSizeCategory] };
+        // The body text sizes Apple uses for each category, over the default (17 pt).
+        a.text_scale = match cat.map(|c| c.to_string()).unwrap_or_default().trim_start_matches("UICTContentSizeCategory") {
+            "XS" => 14.0,
+            "S" => 15.0,
+            "M" => 16.0,
+            "XL" => 19.0,
+            "XXL" => 21.0,
+            "XXXL" => 23.0,
+            "AccessibilityM" => 28.0,
+            "AccessibilityL" => 33.0,
+            "AccessibilityXL" => 40.0,
+            "AccessibilityXXL" => 47.0,
+            "AccessibilityXXXL" => 53.0,
+            _ => 17.0,
+        } / 17.0;
+    }
+    a
+}
+
+fn general_pasteboard() -> Option<Retained<AnyObject>> {
+    let cls = AnyClass::get(c"UIPasteboard")?;
+    unsafe { msg_send![cls, generalPasteboard] }
+}
+
+pub(crate) fn set_clipboard(text: &str) {
+    if let Some(pb) = general_pasteboard() {
+        let _: () = unsafe { msg_send![&*pb, setString: &*NSString::from_str(text)] };
+    }
+}
+
+pub(crate) fn clipboard() -> Option<String> {
+    let pb = general_pasteboard()?;
+    let s: Option<Retained<NSString>> = unsafe { msg_send![&*pb, string] };
+    s.map(|s| s.to_string())
+}
+
+/// `UIActivityViewController` with the text and image, from the game's view controller (a
+/// popover from the bottom centre on iPad).
+pub(crate) fn share(text: &str, png: Option<&[u8]>) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let (Some(avc_cls), Some(arr_cls)) = (AnyClass::get(c"UIActivityViewController"), AnyClass::get(c"NSMutableArray")) else { return };
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let items: Retained<AnyObject> = msg_send![arr_cls, array];
+        if !text.is_empty() {
+            let _: () = msg_send![&*items, addObject: &*NSString::from_str(text)];
+        }
+        if let (Some(png), Some(data_cls), Some(img_cls)) = (png, AnyClass::get(c"NSData"), AnyClass::get(c"UIImage")) {
+            let data: Retained<AnyObject> = msg_send![data_cls, dataWithBytes: png.as_ptr() as *const std::ffi::c_void, length: png.len()];
+            let img: Option<Retained<AnyObject>> = msg_send![img_cls, imageWithData: &*data];
+            if let Some(img) = img {
+                let _: () = msg_send![&*items, addObject: &*img];
+            }
+        }
+        let none: *const AnyObject = std::ptr::null();
+        let alloc: objc2::rc::Allocated<AnyObject> = msg_send![avc_cls, alloc];
+        let avc: Option<Retained<AnyObject>> = msg_send![alloc, initWithActivityItems: &*items, applicationActivities: none];
+        let Some(avc) = avc else { return };
+        WINDOW.with(|w| {
+            let w = w.borrow();
+            let Some(w) = w.as_ref() else { return };
+            let Some(root) = w.rootViewController() else { return };
+            let pop: *mut AnyObject = msg_send![&*avc, popoverPresentationController];
+            if !pop.is_null() {
+                let view = root.view();
+                if let Some(view) = view {
+                    let b = view.bounds();
+                    let _: () = msg_send![pop, setSourceView: &*view];
+                    let r = NSRect::new(NSPoint::new(b.size.width * 0.5, b.size.height - 1.0), NSSize::new(1.0, 1.0));
+                    let _: () = msg_send![pop, setSourceRect: r];
+                }
+            }
+            let _: () = msg_send![&*root, presentViewController: &*avc, animated: true, completion: none];
+        });
+        let _ = mtm;
+    });
+}
+
 /// `NSLocale.preferredLanguages`.
 pub(crate) fn preferred_languages() -> Vec<String> {
     let langs: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![class!(NSLocale), preferredLanguages] };
