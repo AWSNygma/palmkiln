@@ -116,12 +116,14 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `ktx2` (feature `pbr`) | KTX2 textures: Zstandard supercompression, RGBA8, ASTC 4x4, BC7, RGB9E5, RGBA16F |
 | `image` | CPU RGBA image, anti-aliased SDF shapes (circles, ellipses, rounded rects, polygons, lines), shelf atlas packer, mip downsampling, PNG encoder, PNG decoder (feature `png`) |
 | `font` | 5x7 bitmap font baked into your atlas: measure, draw, centre, shadow |
+| `ui` | Immediate-mode widgets: labels, buttons, selectable rows, toggles, sliders, text fields, panels, scrolling areas and lists, rows and columns in the safe area (above the on-screen keyboard); each widget a named target with a role and value; focus moved by arrows, Tab or a controller; a theme painted into your atlas; bitmap or TrueType text |
+| `i18n` | String tables from JSON (nested keys, plural forms), the player's preferred languages and best match, CLDR plural rules for the common languages, `{name}` arguments, `tr` and `tr_n` |
 | `script`, `control` | Input scripts (`PK_INPUT`) and live control (`PK_CONTROL`): taps, drags, pinches, keys and typing on the fixed clock, by position or by target name |
 | `json` | A small JSON reader and writer (state dumps, string tables, sprite-sheet metadata) |
 | `log` | `log::info`/`warn`/`error`/`debug`, plain or one JSON line each (`PK_LOG=json`), panics included |
 | `testing` | Image comparison (`compare`, `diff_image`) and golden-image tests (`assert_golden`, feature `png`) |
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
-| `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text) and `Mouse` for the Mac host |
+| `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text; the Mac, iPad and simulator hardware keyboards and the iOS on-screen keyboard) and `Mouse` for the Mac host |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion; `CameraRig`: smooth follow, dead zone, limits, trauma shake |
 | `math` | `V2` operations (dot, length, rotate, lerp, move toward ...), `Rect` (hit tests, intersection, cuts into rows and columns for layout), `Transform2D`, `lerp`, `remap`, frame-rate independent `damp` |
 | `rng` | Seeded `Rng` (ranges, chance, pick, weighted, shuffle, discs, gaussian) and noise: value, Perlin (2D, 3D), simplex, cellular, and `Noise` with fBm, ridged and turbulence octaves |
@@ -135,7 +137,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV and FLAC (feature `flac`) clips in mono or stereo, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
 | `platform` | `configure`, data directory, atomic writes, haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
-| `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions |
+| `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions, hardware keyboards, the on-screen keyboard and its height, VoiceOver elements for named targets |
 | `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), headless captures (`PK_HEADLESS`), 10 fps while the window is covered, timer pacing below 60 fps |
 
 ### A frame
@@ -327,6 +329,43 @@ frame.nine_slice(x, y, w, h, panel_uv, 512, 512, [12.0; 4], ctx.ppp, Rgba::WHITE
 
 [`crates/palmkiln/examples/toolkit.rs`](crates/palmkiln/examples/toolkit.rs) puts them together: a tile map, an A* path walked by an animated sprite, sparks on tap with a camera shake, a nine-slice panel that slides in, and a ridged-noise swatch.
 
+## UI
+
+Immediate mode: the game keeps a `UiState` and a `Theme` and calls widgets every frame, inside the safe area. Each widget is a named target, so input scripts tap it by name, `PK_DUMP` lists it with its role and value, and VoiceOver reads it.
+
+```rust
+use palmkiln::{tr, Theme, ThemeArt, Ui, UiInput, UiState};
+
+// init: paint the theme into the atlas that has the font
+let art = ThemeArt::bake(&mut img, &mut packer);
+self.font = Font::bake(&mut img, &mut packer);
+self.theme = Theme::new(ctx.gfx.create_texture(256, 256, &img.data, Filter::Linear), art);
+
+// frame
+let mut ui = Ui::new(UiInput::of(ctx), frame, &mut self.ui, &mut self.font, &self.theme);
+let panel = ui.area().place(ui.pt(360.0), ui.pt(300.0), 0.5, 0.5);
+ui.scope("settings", |ui| ui.panel(panel, |ui| {
+    ui.label(&tr("settings.title"));
+    ui.toggle("Music", &mut self.music);                  // target "settings.music", value "on"
+    ui.slider("Volume", &mut self.volume, 0.0..=1.0);     // VoiceOver swipes adjust it
+    ui.text_field("Your name##name", &mut self.name, 16); // shows the on-screen keyboard
+    ui.columns(2, |ui| {
+        if ui.button("Back") { self.screen = Screen::Title; }
+        if ui.button_enabled("Play", !self.name.is_empty()) { self.start(); }
+    });
+}));
+```
+
+- **Layout:** widgets fill the width of the current column; `row` puts them side by side at their own widths, `columns(n)` in equal cells, `column(rect, ..)` starts a column anywhere, `place(rect)` sets the next widget's rectangle and `space` adds a gap. Rectangles are drawable pixels; `ui.pt` converts points. `ui.area()` is the safe area above the on-screen keyboard.
+- **Names:** a widget's target name is its scopes and its label in lower case with `_` for spaces (`settings.music`); `"Label##name"` picks the name, so translated labels keep their names. Repeats get `#2`, `#3`.
+- **Scrolling:** `scroll(name, height, ..)` clips its widgets, scrolls by drag with momentum and by the wheel, and moves to the focused widget or the field being typed into; `list` is a scroll of selectable rows.
+- **Focus:** arrows and Tab move focus through the widgets in drawing order, Enter or Space activates, left and right change toggles and sliders, Escape is `ui.back()`. `UiInput::with_nav` adds a controller's or the game's own navigation.
+- **The world behind the UI:** `UiState::over(pos)` is true where last frame's widgets and panels were, so a game can ignore those touches.
+- **Text:** the bitmap `Font` or, with feature `text`, `ui::TtFont { text, gfx, font }`; any type implementing `UiFont` works.
+- **Translations:** `i18n::install(Strings::pick(&[("en", EN), ("fr", FR)], &platform::preferred_languages())?)`, then `tr("menu.play")` and `tr_n("colonists", n)` (`{"one": "{n} colonist", "other": "{n} colonists"}`). Missing keys show as the key and are logged once. `PK_LANG=fr` captures another language.
+
+[`crates/palmkiln/examples/ui.rs`](crates/palmkiln/examples/ui.rs) is a settings panel and a list of saves in English and French (`PK_LANG=fr`).
+
 ## Driving a game
 
 Name what the player can tap, where you draw it, and say what state an agent should see:
@@ -379,6 +418,8 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_CONTROL=stdin` | Live control: commands on stdin, `[control]` replies on stdout; starts paused |
 | `PK_PERF=1` | Performance panel and `[perf]` lines |
 | `PK_LOG=json` (and `debug`, `warn`, `error`) | Log format and level for `palmkiln::log`; `PK_LOG_FILE=path` writes to a file |
+| `PK_LANG=fr,en` | Use these languages instead of the system's (`platform::preferred_languages`) |
+| `PK_A11Y_LOG=1` | iOS: log the VoiceOver elements (labels, values, traits, frames) whenever the named targets change |
 | `PK_UPDATE_GOLDEN=1` | `testing::assert_golden` rewrites golden images instead of comparing |
 | `PK_CAPTURE_AT=secs` | Capture after this many seconds of real time (default 20) |
 | `PK_CAPTURE_ISOLATE=1` | During a capture, ignore mouse and keyboard input to the window (Mac) |

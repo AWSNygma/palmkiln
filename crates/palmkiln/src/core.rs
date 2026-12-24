@@ -32,6 +32,27 @@ pub enum Key {
     F3,
 }
 
+/// The older fixed `Key` for a key code, as the Mac host maps them.
+#[allow(dead_code)]
+pub(crate) fn legacy_key(code: crate::input::KeyCode) -> Option<Key> {
+    use crate::input::KeyCode as K;
+    Some(match code {
+        K::Space => Key::Space,
+        K::Escape => Key::Escape,
+        K::Enter => Key::Enter,
+        K::Digit1 => Key::Digit1,
+        K::Digit2 => Key::Digit2,
+        K::Digit3 => Key::Digit3,
+        K::A => Key::A,
+        K::B => Key::B,
+        K::H => Key::H,
+        K::P => Key::P,
+        K::R => Key::R,
+        K::F3 => Key::F3,
+        _ => return None,
+    })
+}
+
 pub struct Ctx<'a> {
     pub gfx: &'a mut Renderer,
     /// Drawable size in physical pixels.
@@ -48,7 +69,8 @@ pub struct Ctx<'a> {
     /// Two-finger rotation since the last frame, radians, counter-clockwise positive (Mac:
     /// trackpad rotation or Alt+scroll). Pivot on the `Gesture::Pinch` centre.
     pub twist: f32,
-    /// Mac host: every key, held keys, modifiers and typed text. Empty on iOS.
+    /// Every key, held keys, modifiers and typed text: the Mac keyboard, and on iOS hardware
+    /// keyboards and the on-screen keyboard (`platform::set_text_input`).
     pub keyboard: &'a Keyboard,
     /// Mac host: cursor, wheel, buttons and right-drag. Default on iOS.
     pub mouse: Mouse,
@@ -150,6 +172,8 @@ pub struct Core {
     scratch: Vec<Gesture>,
     /// The previous frame's targets, for input scripts that tap by name.
     last_targets: Vec<crate::sprite::Target>,
+    /// The targets differ from the frame before (VoiceOver refreshes its elements).
+    pub(crate) targets_changed: bool,
     /// `PK_CAPTURE` path and `PK_CAPTURE_AT` seconds, read once (not every frame).
     capture: Option<(String, f32)>,
     /// `PK_CAPTURE_FRAME`: frames to capture on the fixed clock.
@@ -201,6 +225,7 @@ impl Core {
             initialized: false,
             scratch: Vec::new(),
             last_targets: Vec::new(),
+            targets_changed: false,
             capture: capture_path.map(|path| {
                 let at = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).unwrap_or(20.0);
                 (path, at)
@@ -357,6 +382,9 @@ impl Core {
         }
         self.index = n;
         // The targets drawn this frame are what the next frame's script taps.
+        if self.last_targets != self.frame.targets {
+            self.targets_changed = true;
+        }
         self.last_targets.clear();
         self.last_targets.extend(self.frame.targets.iter().cloned());
 
@@ -381,6 +409,12 @@ impl Core {
         self.mouse.end_frame();
     }
 
+    /// The targets the last frame drew.
+    #[allow(dead_code)]
+    pub(crate) fn targets(&self) -> &[crate::sprite::Target] {
+        &self.last_targets
+    }
+
     /// Text and targets are recorded when something reads them.
     fn recording(&self) -> bool {
         self.control.is_some() || self.player.is_some() || crate::platform::engine_env("DUMP").is_some()
@@ -400,6 +434,12 @@ impl Core {
             w.raw("rect", &format!("[{},{},{},{}]", t.rect[0], t.rect[1], t.rect[2], t.rect[3])).raw("center", &format!("[{cx},{cy}]"));
             if let Some(l) = &t.label {
                 w.str("label", l);
+            }
+            if t.role != crate::sprite::Role::Other {
+                w.str("role", t.role.name());
+            }
+            if let Some(v) = &t.value {
+                w.str("value", v);
             }
             w.bool("enabled", t.enabled);
             w.end();

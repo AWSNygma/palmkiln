@@ -12,11 +12,11 @@ use crate::gfx::Renderer;
 use crate::input::V2;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol};
-use objc2::{class, define_class, msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly};
-use objc2_foundation::{NSDictionary, NSObject, NSRunLoop, NSRunLoopCommonModes, NSSet, NSSize, NSString};
+use objc2::{class, define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_foundation::{NSArray, NSDictionary, NSObject, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSet, NSSize, NSString};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange, CAMetalLayer};
 use objc2_ui_kit::{
-    UIApplication, UIApplicationDelegate, UIEvent, UIInterfaceOrientationMask, UIRectEdge, UIResponder, UIScene,
+    UIAccessibilityElement, UIApplication, UIApplicationDelegate, UIEvent, UIKeyInput, UITextInputTraits, UIInterfaceOrientationMask, UIRectEdge, UIResponder, UIScene,
     UISceneConnectionOptions, UISceneDelegate, UISceneSession, UITouch, UITouchPhase, UIView, UIViewController, UIWindow,
     UIWindowScene, UIWindowSceneDelegate,
 };
@@ -29,6 +29,18 @@ thread_local! {
     static LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
     /// The screen's native points-to-pixels scale (before `platform::screen_scale`).
     static NATIVE_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    static VIEW: RefCell<Option<Retained<GameView>>> = const { RefCell::new(None) };
+    static TEXT_INPUT: RefCell<Option<Retained<TextInput>>> = const { RefCell::new(None) };
+    /// The on-screen keyboard's text input is first responder.
+    static TYPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// VoiceOver elements for the last frame's targets; rebuilt when they change.
+    static AX: RefCell<Option<Retained<NSArray<NSObject>>>> = const { RefCell::new(None) };
+}
+
+unsafe extern "C" {
+    fn UIAccessibilityIsVoiceOverRunning() -> objc2::runtime::Bool;
+    fn UIAccessibilityPostNotification(notification: u32, argument: *mut AnyObject);
+    static UIAccessibilityLayoutChangedNotification: u32;
 }
 
 /// True on iPad (`UIUserInterfaceIdiomPad`).
@@ -241,7 +253,20 @@ define_class!(
             self.apply_screen_scale();
             // Step the game by the time between the frames' display times.
             let target = link.targetTimestamp();
-            with_core(|c| c.tick_display(target));
+            let mut changed = false;
+            with_core(|c| {
+                c.tick_display(target);
+                changed = std::mem::take(&mut c.targets_changed);
+            });
+            if changed {
+                AX.with(|a| *a.borrow_mut() = None);
+                if crate::platform::engine_env("A11Y_LOG").is_some() {
+                    self.log_ax_elements();
+                }
+                if unsafe { UIAccessibilityIsVoiceOverRunning() }.as_bool() {
+                    unsafe { UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, std::ptr::null_mut()) };
+                }
+            }
         }
 
         #[unsafe(method(touchesBegan:withEvent:))]
@@ -263,10 +288,308 @@ define_class!(
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, _e: Option<&UIEvent>) {
             self.forward(touches);
         }
+
+        /// First responder, so a hardware keyboard's presses arrive (no on-screen keyboard:
+        /// this view isn't a text input; `PKTextInput` is).
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<AnyObject>, e: Option<&AnyObject>) {
+            if !presses_to_keyboard(presses, true) {
+                let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: e] };
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<AnyObject>, e: Option<&AnyObject>) {
+            if !presses_to_keyboard(presses, false) {
+                let _: () = unsafe { msg_send![super(self), pressesEnded: presses, withEvent: e] };
+            }
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<AnyObject>, e: Option<&AnyObject>) {
+            if !presses_to_keyboard(presses, false) {
+                let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: e] };
+            }
+        }
+
+        // VoiceOver: the view is a container of one element per named target.
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method_id(accessibilityElements))]
+        fn accessibility_elements(&self) -> Option<Retained<NSArray<NSObject>>> {
+            Some(self.ax_elements())
+        }
     }
 );
 
+// The view the on-screen keyboard types into: hidden, first responder only while the
+// game asks for text (`platform::set_text_input`). Typed text and Backspace and Enter go
+// to `Core::keyboard`; other hardware keys travel on to the game view.
+define_class!(
+    #[unsafe(super(UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PKTextInput"]
+    struct TextInput;
+
+    unsafe impl NSObjectProtocol for TextInput {}
+    unsafe impl UITextInputTraits for TextInput {}
+
+    unsafe impl UIKeyInput for TextInput {
+        #[unsafe(method(hasText))]
+        fn has_text(&self) -> bool {
+            // Always true, so Backspace works on an empty field (the game owns the text).
+            true
+        }
+
+        #[unsafe(method(insertText:))]
+        fn insert_text(&self, text: &NSString) {
+            let s = text.to_string();
+            with_core(|c| {
+                for ch in s.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        c.keyboard.key(crate::input::KeyCode::Enter, true, false);
+                        c.keyboard.key(crate::input::KeyCode::Enter, false, false);
+                    } else if !ch.is_control() {
+                        c.keyboard.text.push(ch);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(deleteBackward))]
+        fn delete_backward(&self) {
+            with_core(|c| {
+                c.keyboard.key(crate::input::KeyCode::Backspace, true, false);
+                c.keyboard.key(crate::input::KeyCode::Backspace, false, false);
+            });
+        }
+    }
+
+    impl TextInput {
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            true
+        }
+
+        // UITextInputTraits: names and chat, not prose.
+        #[unsafe(method(autocorrectionType))]
+        fn autocorrection_type(&self) -> isize {
+            1 // UITextAutocorrectionTypeNo
+        }
+
+        #[unsafe(method(spellCheckingType))]
+        fn spell_checking_type(&self) -> isize {
+            1 // UITextSpellCheckingTypeNo
+        }
+
+        #[unsafe(method(returnKeyType))]
+        fn return_key_type(&self) -> isize {
+            9 // UIReturnKeyDone
+        }
+    }
+);
+
+// A VoiceOver element for one target; sliders adjust through it.
+define_class!(
+    #[unsafe(super(UIAccessibilityElement, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PKAccessibilityElement"]
+    #[ivars = String]
+    struct AxElement;
+
+    impl AxElement {
+        #[unsafe(method(accessibilityIncrement))]
+        fn increment(&self) {
+            crate::ui::queue_adjust(self.ivars(), 1);
+        }
+
+        #[unsafe(method(accessibilityDecrement))]
+        fn decrement(&self) {
+            crate::ui::queue_adjust(self.ivars(), -1);
+        }
+    }
+);
+
+// The on-screen keyboard moved: keep `platform::keyboard_inset` current.
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PKKeyboardObserver"]
+    struct KeyboardObserver;
+
+    impl KeyboardObserver {
+        #[unsafe(method(keyboardNotice:))]
+        fn keyboard_notice(&self, note: &AnyObject) {
+            let name: Retained<NSString> = unsafe { msg_send![note, name] };
+            let hide = unsafe { objc2_ui_kit::UIKeyboardWillHideNotification } == &*name;
+            let mut inset = 0.0;
+            if !hide {
+                let info: Option<Retained<NSDictionary>> = unsafe { msg_send![note, userInfo] };
+                let value: Option<Retained<AnyObject>> = info.and_then(|i| unsafe { msg_send![&*i, objectForKey: objc2_ui_kit::UIKeyboardFrameEndUserInfoKey] });
+                if let Some(v) = value {
+                    let r: NSRect = unsafe { msg_send![&*v, CGRectValue] };
+                    VIEW.with(|view| {
+                        if let Some(view) = view.borrow().as_ref() {
+                            let Some(window) = view.window() else { return };
+                            let screen: Retained<AnyObject> = unsafe { msg_send![&*window, screen] };
+                            let space: Retained<AnyObject> = unsafe { msg_send![&*screen, coordinateSpace] };
+                            let local: NSRect = unsafe { msg_send![&**view, convertRect: r, fromCoordinateSpace: &*space] };
+                            let h = view.bounds().size.height;
+                            inset = ((h - local.origin.y).clamp(0.0, h) * view.contentScaleFactor()) as f32;
+                        }
+                    });
+                }
+            }
+            crate::platform::set_keyboard_inset(inset);
+        }
+    }
+);
+
+/// Apple's HID usage code to a key.
+fn hid_key(code: isize) -> Option<crate::input::KeyCode> {
+    use crate::input::KeyCode as K;
+    const LETTERS: [K; 26] = [K::A, K::B, K::C, K::D, K::E, K::F, K::G, K::H, K::I, K::J, K::K, K::L, K::M, K::N, K::O, K::P, K::Q, K::R, K::S, K::T, K::U, K::V, K::W, K::X, K::Y, K::Z];
+    const DIGITS: [K; 10] = [K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9, K::Digit0];
+    const FKEYS: [K; 12] = [K::F1, K::F2, K::F3, K::F4, K::F5, K::F6, K::F7, K::F8, K::F9, K::F10, K::F11, K::F12];
+    Some(match code {
+        4..=29 => LETTERS[(code - 4) as usize],
+        30..=39 => DIGITS[(code - 30) as usize],
+        40 => K::Enter,
+        41 => K::Escape,
+        42 => K::Backspace,
+        43 => K::Tab,
+        44 => K::Space,
+        45 => K::Minus,
+        46 => K::Equal,
+        47 => K::BracketLeft,
+        48 => K::BracketRight,
+        49 => K::Backslash,
+        51 => K::Semicolon,
+        52 => K::Quote,
+        53 => K::Backquote,
+        54 => K::Comma,
+        55 => K::Period,
+        56 => K::Slash,
+        58..=69 => FKEYS[(code - 58) as usize],
+        74 => K::Home,
+        75 => K::PageUp,
+        76 => K::Delete,
+        77 => K::End,
+        78 => K::PageDown,
+        79 => K::Right,
+        80 => K::Left,
+        81 => K::Down,
+        82 => K::Up,
+        86 => K::NumpadSubtract,
+        87 => K::NumpadAdd,
+        88 => K::NumpadEnter,
+        224 | 228 => K::Control,
+        225 | 229 => K::Shift,
+        226 | 230 => K::Alt,
+        227 | 231 => K::Super,
+        _ => return None,
+    })
+}
+
+/// Hardware keyboard presses (iPad keyboards, the simulator) into `Core::keyboard` and the
+/// older `Core::keys`. Returns whether every press was a key we know. While the on-screen
+/// keyboard's text input is active, typed characters, Backspace and Enter come through it
+/// instead, so they aren't counted twice.
+fn presses_to_keyboard(presses: &NSSet<AnyObject>, down: bool) -> bool {
+    let typing = TYPING.with(|t| t.get());
+    let mut all = true;
+    with_core(|c| {
+        for press in presses.iter() {
+            let key: Option<Retained<AnyObject>> = unsafe { msg_send![&*press, key] };
+            let Some(key) = key else {
+                all = false;
+                continue;
+            };
+            let code: isize = unsafe { msg_send![&*key, keyCode] };
+            let flags: isize = unsafe { msg_send![&*key, modifierFlags] };
+            let m = &mut c.keyboard.mods;
+            m.shift = flags & (1 << 17) != 0;
+            m.ctrl = flags & (1 << 18) != 0;
+            m.alt = flags & (1 << 19) != 0;
+            m.cmd = flags & (1 << 20) != 0;
+            let Some(k) = hid_key(code) else {
+                all = false;
+                continue;
+            };
+            use crate::input::KeyCode as K;
+            if typing && matches!(k, K::Backspace | K::Enter | K::NumpadEnter) {
+                continue;
+            }
+            c.keyboard.key(k, down, false);
+            if down {
+                if let Some(old) = crate::core::legacy_key(k) {
+                    c.keys.push(old);
+                }
+                if !typing && !m_cmd(flags) {
+                    let chars: Option<Retained<NSString>> = unsafe { msg_send![&*key, characters] };
+                    if let Some(chars) = chars {
+                        c.keyboard.text.extend(chars.to_string().chars().filter(|ch| !ch.is_control()));
+                    }
+                }
+            }
+        }
+    });
+    all
+}
+
+fn m_cmd(flags: isize) -> bool {
+    flags & (1 << 20) != 0 || flags & (1 << 18) != 0
+}
+
 impl GameView {
+    /// One `PKAccessibilityElement` per target the last frame drew, in drawing order,
+    /// cached until the targets change.
+    fn ax_elements(&self) -> Retained<NSArray<NSObject>> {
+        if let Some(a) = AX.with(|a| a.borrow().clone()) {
+            return a;
+        }
+        let mtm = MainThreadMarker::from(self);
+        let scale = self.contentScaleFactor();
+        let mut elements: Vec<Retained<NSObject>> = Vec::new();
+        CORE.with(|c| {
+            let Ok(c) = c.try_borrow() else { return };
+            let Some(core) = c.as_ref() else { return };
+            for t in core.targets() {
+                elements.push(ax_element(self, mtm, t, scale));
+            }
+        });
+        let array = NSArray::from_retained_slice(&elements);
+        AX.with(|a| *a.borrow_mut() = Some(array.clone()));
+        array
+    }
+
+    /// `PK_A11Y_LOG=1`: build the VoiceOver elements now and log what VoiceOver would read
+    /// (the simulator has no VoiceOver).
+    fn log_ax_elements(&self) {
+        let els = self.ax_elements();
+        let mut line = format!("[a11y] {} elements:", els.count());
+        for e in els.iter() {
+            let label: Option<Retained<NSString>> = unsafe { msg_send![&*e, accessibilityLabel] };
+            let value: Option<Retained<NSString>> = unsafe { msg_send![&*e, accessibilityValue] };
+            let traits: u64 = unsafe { msg_send![&*e, accessibilityTraits] };
+            // The container-space frame we set (screen frames are only filled in while an
+            // accessibility client runs).
+            let f: NSRect = unsafe { msg_send![&*e, accessibilityFrameInContainerSpace] };
+            let value = value.map(|v| format!("={v}")).unwrap_or_default();
+            let label = label.map(|l| l.to_string()).unwrap_or_default();
+            line.push_str(&format!(" \"{label}\"{value} traits={traits} [{:.0},{:.0} {:.0}x{:.0}];", f.origin.x, f.origin.y, f.size.width, f.size.height));
+        }
+        crate::log::info(line);
+    }
+
     /// Follow `platform::set_screen_scale`: a smaller content scale gives a smaller
     /// drawable, which Core Animation scales up to the screen.
     fn apply_screen_scale(&self) {
@@ -345,6 +668,34 @@ impl GameView {
     }
 }
 
+fn ax_element(view: &GameView, mtm: MainThreadMarker, t: &crate::sprite::Target, scale: f64) -> Retained<NSObject> {
+    use crate::sprite::Role;
+    let e = AxElement::alloc(mtm).set_ivars(t.name.clone());
+    let e: Retained<AxElement> = unsafe { msg_send![super(e), initWithAccessibilityContainer: view] };
+    let label = NSString::from_str(t.label.as_deref().unwrap_or(&t.name));
+    let mut traits: u64 = match t.role {
+        Role::Adjustable => 1 << 12,
+        Role::Text => 1 << 6,
+        Role::Header => 1 << 16,
+        Role::TextField => 0,
+        _ => 1, // Button
+    };
+    if !t.enabled {
+        traits |= 1 << 8; // NotEnabled
+    }
+    let [x, y, w, h] = t.rect.map(|v| v as f64 / scale);
+    let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    unsafe {
+        let _: () = msg_send![&*e, setAccessibilityLabel: &*label];
+        if let Some(v) = t.value.as_deref().filter(|v| !v.is_empty()) {
+            let _: () = msg_send![&*e, setAccessibilityValue: &*NSString::from_str(v)];
+        }
+        let _: () = msg_send![&*e, setAccessibilityTraits: traits];
+        let _: () = msg_send![&*e, setAccessibilityFrameInContainerSpace: frame];
+    }
+    Retained::into_super(Retained::into_super(Retained::into_super(e)))
+}
+
 fn connect(scene: &UIWindowScene, mtm: MainThreadMarker) {
     if is_pad() {
         // iPad windows can be resized freely; keep them big enough for the HUD and menus.
@@ -367,6 +718,13 @@ fn connect(scene: &UIWindowScene, mtm: MainThreadMarker) {
     vc.setView(Some(&view));
     window.setRootViewController(Some(&vc));
     window.makeKeyAndVisible();
+    let text: Retained<TextInput> = unsafe { msg_send![TextInput::alloc(mtm), initWithFrame: NSRect::ZERO] };
+    text.setHidden(true);
+    view.addSubview(&text);
+    view.becomeFirstResponder();
+    TEXT_INPUT.with(|t| *t.borrow_mut() = Some(text));
+    VIEW.with(|v| *v.borrow_mut() = Some(view.clone()));
+    observe_keyboard();
 
     let game = PENDING.with(|p| p.borrow_mut().take()).expect("game already started");
     CORE.with(|c| *c.borrow_mut() = Some(Core::new(game, scale as f32)));
@@ -428,6 +786,44 @@ pub(crate) fn set_fps(fps: u32) {
             l.setPreferredFrameRateRange(CAFrameRateRange { minimum: (f * 0.5).max(15.0), maximum: f, preferred: f });
         }
     });
+}
+
+fn observe_keyboard() {
+    use objc2_foundation::NSNotificationCenter;
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let obs: Retained<KeyboardObserver> = unsafe { msg_send![KeyboardObserver::alloc(mtm), init] };
+    let center = NSNotificationCenter::defaultCenter();
+    for name in unsafe { [objc2_ui_kit::UIKeyboardWillChangeFrameNotification, objc2_ui_kit::UIKeyboardWillHideNotification] } {
+        unsafe { center.addObserver_selector_name_object(&obs, sel!(keyboardNotice:), Some(name), None) };
+    }
+    std::mem::forget(obs);
+}
+
+/// Show or hide the on-screen keyboard (main thread).
+pub(crate) fn set_text_input(on: bool) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    TYPING.with(|t| t.set(on));
+    TEXT_INPUT.with(|t| {
+        let Some(t) = t.borrow().clone() else { return };
+        if on {
+            t.becomeFirstResponder();
+        } else {
+            t.resignFirstResponder();
+            VIEW.with(|v| {
+                if let Some(v) = v.borrow().as_ref() {
+                    v.becomeFirstResponder();
+                }
+            });
+        }
+    });
+}
+
+/// `NSLocale.preferredLanguages`.
+pub(crate) fn preferred_languages() -> Vec<String> {
+    let langs: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![class!(NSLocale), preferredLanguages] };
+    langs.map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default()
 }
 
 /// Keep the screen from dimming and locking (main thread).

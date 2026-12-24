@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### UI, text input, focus, VoiceOver and translations
+
+`hello` captures are pixel-identical. Games that build `Target` themselves need one change, below.
+
+- New module `ui`: `Ui` with `label`, `caption`, `button`, `button_enabled`, `selectable`, `toggle`, `slider`, `text_field`, `image`, `panel`, `scroll`, `list`, `row`, `columns`, `column`, `place`, `space`, `scope`, `back`; `UiState` (focus, editing, scroll offsets, `over`); `Theme` and `ThemeArt` (`bake` paints rounded panels, a focus ring and a knob into the game's atlas); `UiInput`, `Nav`, `UiFont` (implemented for `Font`, and `TtFont` with feature `text`).
+- New module `i18n`: `Strings` (JSON tables with nested keys and plural forms, `pick`, fallback), `best_language`, `plural` (CLDR rules), `format`, and the global `install`, `tr`, `tr_n` (also `palmkiln::tr`, `palmkiln::tr_n`).
+- `Target` has `role` (`Role`: button, toggle, adjustable, text field, text, header) and `value`, and is `#[non_exhaustive]`: make targets with `Frame::target` (now with `labeled`, `with_role`, `with_value`) rather than a struct literal. `PK_DUMP` lists `role` and `value`.
+- `platform::set_text_input`, `platform::keyboard_inset`, `platform::preferred_languages`; flags `PK_LANG` and `PK_A11Y_LOG`.
+- iOS: `Ctx::keyboard` now fills on iOS too, from hardware keyboards (iPad, the simulator) and the on-screen keyboard; the older `Ctx::keys` gets the same fixed keys as on the Mac. The game view becomes first responder at launch so hardware keys arrive. New Objective-C classes `PKTextInput`, `PKAccessibilityElement` and `PKKeyboardObserver` (no `Info.plist` change). The game view is a VoiceOver container with one element per named target; double-tapping one taps its centre.
+- Example `ui`.
+
 ### 2D toolkit and small iOS services
 
 Nothing a game has to change. `hello` captures are pixel-identical.

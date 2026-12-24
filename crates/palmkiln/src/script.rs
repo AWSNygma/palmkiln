@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn plays_gestures_the_recognizer_understands() {
-        let t = [Target { name: "ok".into(), rect: [100.0, 100.0, 40.0, 20.0], label: None, enabled: true }];
+        let t = [Target { name: "ok".into(), rect: [100.0, 100.0, 40.0, 20.0], label: None, enabled: true, role: crate::sprite::Role::Other, value: None }];
         let (g, _, _, e) = run("2 tap ok\n10 double 300,300\n40 long 50,50 0.5\n100 drag 0,0 200,0 10\n130 pinch 500,500 2 10", 160, &t);
         assert!(e.is_empty());
         assert!(g.contains(&Gesture::Tap { pos: V2::new(120.0, 110.0) }));

@@ -72,7 +72,7 @@ block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSSet", "NSDictionary", "NSRunLoop", "NSEnumerator", "NSProcessInfo", "NSURL", "NSError", "NSArray", "NSFileManager", "NSMetadata", "NSNotification", "NSPredicate", "NSUbiquitousKeyValueStore", "NSDate", "objc2-core-foundation"] }
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CADisplayLink", "CALayer", "CAMetalLayer", "CAFrameRateRange", "objc2-core-foundation"] }
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIApplication", "UIResponder", "UIScene", "UISceneDefinitions", "UISceneOptions", "UISceneSession", "UIWindowScene", "UIWindow", "UIView", "UIViewController", "UITouch", "UIEvent", "UIGeometry", "UIOrientation", "UIScreen", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "UINotificationFeedbackGenerator", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIApplication", "UIResponder", "UIScene", "UISceneDefinitions", "UISceneOptions", "UISceneSession", "UIWindowScene", "UIWindow", "UIView", "UIViewController", "UITouch", "UIEvent", "UIGeometry", "UIOrientation", "UIScreen", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "UINotificationFeedbackGenerator", "UIAccessibilityElement", "UITextInput", "UITextInputTraits", "objc2-core-foundation", "objc2-quartz-core"] }
 
 [lints]
 workspace = true

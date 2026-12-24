@@ -140,7 +140,41 @@ pub struct Frame {
     pub pbr_views: crate::pbr::PbrViews,
 }
 
+/// What kind of control a [`Target`] is, for VoiceOver (its traits) and `PK_DUMP`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    /// Anything tappable without a more specific role (a unit, a map tile).
+    #[default]
+    Other,
+    Button,
+    /// An on/off switch; `value` is `"on"` or `"off"`.
+    Toggle,
+    /// A slider: VoiceOver's swipe up and down adjust it.
+    Adjustable,
+    TextField,
+    /// Text that can't be activated, listed for VoiceOver.
+    Text,
+    Header,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Other => "other",
+            Role::Button => "button",
+            Role::Toggle => "toggle",
+            Role::Adjustable => "adjustable",
+            Role::TextField => "text_field",
+            Role::Text => "text",
+            Role::Header => "header",
+        }
+    }
+}
+
 /// A named region of the screen the player can tap: a button, a unit, a menu item.
+/// Made with `Frame::target`, so fields may be added.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     /// Stable name for scripts and agents, such as `"menu.play"` or `"unit.3"`.
@@ -151,9 +185,28 @@ pub struct Target {
     pub label: Option<String>,
     /// Can be activated now (a disabled button is still listed, with `enabled: false`).
     pub enabled: bool,
+    pub role: Role,
+    /// Current value read after the label (`"on"`, `"40%"`, a field's text).
+    pub value: Option<String>,
 }
 
 impl Target {
+    /// Set what VoiceOver reads (chain after `Frame::target`).
+    pub fn labeled(&mut self, label: &str) -> &mut Target {
+        self.label = Some(label.to_string());
+        self
+    }
+
+    pub fn with_role(&mut self, role: Role) -> &mut Target {
+        self.role = role;
+        self
+    }
+
+    pub fn with_value(&mut self, value: &str) -> &mut Target {
+        self.value = Some(value.to_string());
+        self
+    }
+
     pub fn center(&self) -> [f32; 2] {
         [self.rect[0] + self.rect[2] * 0.5, self.rect[1] + self.rect[3] * 0.5]
     }
@@ -217,7 +270,7 @@ impl Frame {
     /// Name a tappable region (drawable pixels, top-left `x, y`, size `w, h`) for input
     /// scripts, `PK_DUMP` and VoiceOver. Cheap; call it where the button is drawn.
     pub fn target(&mut self, name: &str, x: f32, y: f32, w: f32, h: f32) -> &mut Target {
-        self.targets.push(Target { name: name.to_string(), rect: [x, y, w, h], label: None, enabled: true });
+        self.targets.push(Target { name: name.to_string(), rect: [x, y, w, h], label: None, enabled: true, role: Role::Other, value: None });
         self.targets.last_mut().expect("just pushed")
     }
 

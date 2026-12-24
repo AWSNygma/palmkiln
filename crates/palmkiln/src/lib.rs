@@ -67,6 +67,8 @@ pub mod testing;
 pub mod terrain;
 pub mod tilemap;
 pub mod tween;
+pub mod ui;
+pub mod i18n;
 #[cfg(feature = "text")]
 pub mod text;
 
@@ -82,7 +84,9 @@ pub use rng::Rng;
 pub use tween::{Ease, FixedStep, Timer, Tween};
 pub use input::{Gesture, KeyCode, Keyboard, Mods, Mouse, V2};
 pub use platform::{configure, Config};
-pub use sprite::{Cam, DrawnText, Frame, Rgba, Sprite, Target, TerrainDraw, TexId, Uv};
+pub use sprite::{Cam, DrawnText, Frame, Rgba, Role, Sprite, Target, TerrainDraw, TexId, Uv};
+pub use ui::{Theme, ThemeArt, Ui, UiInput, UiState};
+pub use i18n::{tr, tr_n};
 #[cfg(feature = "3d")]
 pub use gfx3d::{Fx, GroupId, Hdr, Instance, MeshId, Scene, Scene3DConfig};
 #[cfg(feature = "pbr")]

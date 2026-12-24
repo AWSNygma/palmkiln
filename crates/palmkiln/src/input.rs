@@ -447,7 +447,7 @@ pub struct KeyPress {
 }
 
 /// Keyboard state for a frame: presses since the last frame, keys held now, modifiers and
-/// typed text. Empty on iOS. The older `Ctx::keys` (a fixed set of `Key`s) still works.
+/// typed text, on the Mac and on iOS (hardware and on-screen keyboards). The older `Ctx::keys` (a fixed set of `Key`s) still works.
 #[derive(Clone, Debug, Default)]
 pub struct Keyboard {
     /// Presses and auto-repeats since the last frame, in order.

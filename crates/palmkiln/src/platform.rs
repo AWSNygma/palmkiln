@@ -198,6 +198,62 @@ pub fn request_review() {
     println!("[platform] review requested (shown only on iOS)");
 }
 
+/// Show (`true`) or hide the on-screen keyboard, whose typed text and Backspace and Enter
+/// presses arrive in `Ctx::keyboard` (the UI's `text_field` calls this). On the Mac, and on
+/// an iPad with a hardware keyboard, keys arrive without it.
+pub fn set_text_input(on: bool) {
+    #[cfg(target_os = "ios")]
+    crate::ios::set_text_input(on);
+    let _ = on;
+}
+
+/// Bits of the on-screen keyboard's height over the game view, in drawable pixels.
+static KEYBOARD_INSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How far the on-screen keyboard covers the bottom of the view, in drawable pixels (0
+/// when hidden, and on the Mac). `Ui::area` stays above it.
+pub fn keyboard_inset() -> f32 {
+    f32::from_bits(KEYBOARD_INSET.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_keyboard_inset(px: f32) {
+    KEYBOARD_INSET.store(px.max(0.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The player's languages, most preferred first, as BCP 47 tags (`"en-GB"`, `"pt-BR"`).
+/// `PK_LANG=fr,en` overrides them (for captures of a translation). iOS and the Mac read
+/// the system's list; otherwise `LANG`, then `"en"`.
+pub fn preferred_languages() -> Vec<String> {
+    if let Some(v) = engine_env("LANG") {
+        return v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let l = crate::ios::preferred_languages();
+        if !l.is_empty() {
+            return l;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("defaults").args(["read", "-g", "AppleLanguages"]).output() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let l: Vec<String> = s.split(['\n', ',', '(', ')']).map(|t| t.trim().trim_matches('"').to_string()).filter(|t| !t.is_empty()).collect();
+            if !l.is_empty() {
+                return l;
+            }
+        }
+    }
+    if let Ok(lang) = std::env::var("LANG") {
+        let tag = lang.split('.').next().unwrap_or("").replace('_', "-");
+        if !tag.is_empty() && tag != "C" && tag != "POSIX" {
+            return vec![tag];
+        }
+    }
+    vec!["en".to_string()]
+}
+
 /// iOS Low Power Mode is on (or the device is thermally stressed).
 pub fn power_constrained() -> bool {
     #[cfg(target_os = "ios")]
