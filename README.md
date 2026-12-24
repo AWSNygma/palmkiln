@@ -125,6 +125,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `testing` | Image comparison (`compare`, `diff_image`) and golden-image tests (`assert_golden`, feature `png`) |
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text; the Mac, iPad and simulator hardware keyboards and the iOS on-screen keyboard) and `Mouse` for the Mac host |
+| `physics` (feature `physics`) | 2D rigid bodies over Rapier in the game's units: circle, box, capsule, polygon and chain shapes, sensors, contact events, ray casts, point queries, hinge, rope and spring joints, debug outlines; `rapier2d` re-exported |
 | `video` (feature `video`) | Movies (H.264, HEVC, ProRes) decoded in order with AVFoundation into a texture on the game's clock, looping, and the sound track as a mixer `Clip` |
 | `pads`, `actions`, `motion` | Game controllers (Xbox, PlayStation, MFi) through GameController on iOS and the Mac: buttons with pressed and released edges, sticks, triggers; an action map binding keys, buttons, sticks and screen regions to named actions and axes, saved as text for rebinding; Core Motion gravity, rotation rate, attitude and tilt in screen directions |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion; `CameraRig`: smooth follow, dead zone, limits, trauma shake |
@@ -319,6 +320,7 @@ Measured on an Apple silicon Mac (offscreen, `PK_GPU_TIMING=1` with a capture, 1
 | `text` | `text` module (TrueType text) | fontdue, ttf-parser |
 | `flac` | `audio::Clip::from_flac` (WAV needs no feature) | claxon |
 | `ogg` | `audio::Clip::from_ogg` (Ogg Vorbis; `Clip::decode` detects it) | lewton |
+| `physics` | `physics` module (Rapier 2D) | rapier2d |
 | `video` | `video` module (iOS and the Mac); the Xcode project must link AVFoundation, CoreMedia and CoreVideo | none |
 | `pbr` | `model`, `anim`, `pbr`, `ktx2`, `Frame::pbr` (implies `gltf`) | ruzstd, bevy_mikktspace, astc-decode |
 
@@ -422,6 +424,24 @@ frame.end_world();                           // the HUD below is unlit and unpro
 ```
 
 A material splits the layer into another draw call; up to 256 materials a frame. Every blend's pipeline is built when the renderer starts and every shader's when it is created, so nothing compiles mid-game; `Renderer::warm_up` also builds the lights, post, terrain, 3D and PBR pipelines, which are otherwise made on first use. Lights render into a light map (`lights.scale`, default half resolution) that multiplies the world, so intensities above 1 brighten past the sprites' colours (up to 2x). Shadows are hard, cast from occluder segments within each light's radius. Bloom runs at half resolution. Lights and post apply to the batches before `Frame::end_world` (all of them if it isn't called). A frame without them draws exactly as before. [`crates/palmkiln/examples/lights.rs`](crates/palmkiln/examples/lights.rs) puts them together.
+
+## Physics
+
+```rust
+use palmkiln::physics::{Body, Shape, World};
+
+let mut world = World::new(50.0);                            // 50 world units a metre
+world.add(&Body::fixed(Shape::Box(2000.0, 40.0), V2::new(0.0, 500.0)));
+let crate_ = world.add(&Body { restitution: 0.2, user: 7, ..Body::dynamic(Shape::Box(40.0, 40.0), V2::new(0.0, 0.0)) });
+
+for _ in step.ticks(ctx.dt) { world.step(1.0 / 60.0); }      // a fixed step: repeatable
+let (pos, angle) = world.position(crate_).unwrap();
+for c in world.contacts() { if c.started && c.sensor { /* entered a trigger */ } }
+if let Some(hit) = world.ray(eye, dir, 600.0) { /* hit.body, hit.point, hit.normal */ }
+world.debug_draw(frame, white_uv, 2.0);                      // collider outlines
+```
+
+Gravity points down the screen. Kinematic bodies follow `set_position` and push dynamic ones; `hinge`, `rope` and `spring` join bodies. `World::raw` is the whole Rapier world (in metres) for anything else. [`crates/palmkiln/examples/physics.rs`](crates/palmkiln/examples/physics.rs) drops crates and balls down ramps.
 
 ## Video
 

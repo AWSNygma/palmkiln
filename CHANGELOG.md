@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Physics (feature `physics`)
+
+- Module `physics` over Rapier 2D (rapier2d 0.36): `World` (`add`, `remove`, `step`, `contacts`, `position`, `velocity`, `set_velocity`, `apply_impulse`, `set_position`, `ray`, `bodies_at`, `hinge`, `rope`, `spring`, `debug_draw`, `raw`), `Body`, `Kind`, `Shape`, `Contact`, `RayHit`. Example `physics`.
+
 ### Video (feature `video`)
 
 - Module `video`: `Video::open`, `update(gfx, dt)`, `texture`, `size`, `duration`, `time`, `ended`, `restart`, `looping`, `audio` and `Video::audio_of` (the sound track as a `Clip`). iOS and the Mac, through AVFoundation; no crates added. A game's Xcode project needs AVFoundation, CoreMedia and CoreVideo.

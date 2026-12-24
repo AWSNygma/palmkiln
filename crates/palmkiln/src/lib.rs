@@ -58,6 +58,8 @@ pub mod pbr;
 #[cfg(feature = "pbr")]
 mod pbr_gpu;
 pub mod particles;
+#[cfg(feature = "physics")]
+pub mod physics;
 pub mod pads;
 pub mod actions;
 pub mod motion;

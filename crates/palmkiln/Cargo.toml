@@ -26,6 +26,9 @@ ogg = ["dep:lewton"]
 # Video playback into a texture through AVFoundation (`video`, iOS and the Mac). No crates;
 # links AVFoundation, CoreMedia and CoreVideo.
 video = []
+# 2D rigid-body physics (`physics`): bodies, colliders, joints, ray casts and contact events,
+# wrapping Rapier. Adds rapier2d.
+physics = ["dep:rapier2d"]
 # Physically based renderer for glTF models: skinning, morph targets, animation, IBL, bloom,
 # tone mapping, KTX2 (zstd, ASTC) textures (`model`, `anim`, `pbr`, `ktx2`).
 pbr = ["gltf", "gltf/KHR_materials_variants", "gltf/KHR_materials_emissive_strength", "gltf/KHR_materials_unlit", "gltf/extras", "dep:ruzstd", "dep:bevy_mikktspace", "dep:astc-decode"]
@@ -43,6 +46,7 @@ fontdue = { version = "0.9.5", optional = true }
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"], optional = true }
 claxon = { version = "0.4.3", optional = true }
 lewton = { version = "0.10.2", optional = true }
+rapier2d = { version = "0.36.1", optional = true }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
 bevy_mikktspace = { version = "1.0.0", optional = true }
 astc-decode = { version = "0.3.1", optional = true }
@@ -58,6 +62,10 @@ required-features = ["pbr"]
 [[example]]
 name = "bench3d"
 required-features = ["3d"]
+
+[[example]]
+name = "physics"
+required-features = ["physics"]
 
 [[example]]
 name = "video"
