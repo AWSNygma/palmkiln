@@ -55,6 +55,9 @@ pub mod pbr;
 #[cfg(feature = "pbr")]
 mod pbr_gpu;
 pub mod particles;
+pub mod pads;
+pub mod actions;
+pub mod motion;
 pub mod path;
 pub mod platform;
 pub mod rng;
@@ -86,6 +89,8 @@ pub use input::{Gesture, KeyCode, Keyboard, Mods, Mouse, V2};
 pub use platform::{configure, Config};
 pub use sprite::{Cam, DrawnText, Frame, Rgba, Role, Sprite, Target, TerrainDraw, TexId, Uv};
 pub use ui::{Theme, ThemeArt, Ui, UiInput, UiState};
+pub use pads::{pads, Button, Pad, Pads};
+pub use actions::{ActionInput, Actions, Axis, Bind};
 pub use i18n::{tr, tr_n};
 #[cfg(feature = "3d")]
 pub use gfx3d::{Fx, GroupId, Hdr, Instance, MeshId, Scene, Scene3DConfig};

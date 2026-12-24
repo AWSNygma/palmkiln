@@ -14,6 +14,9 @@
 //! +30 pinch 600,400 1.5 15     # spread to 1.5x over 15 frames
 //! +10 key Space                # KeyCode name; `key W 30` holds it for 30 frames
 //! +5  type "hello"
+//! +10 button A                 # controller button; `button L1 30` holds it 30 frames
+//! +10 stick left 1,0 30        # push a stick (x right, y down) for 30 frames
+//! +10 tilt 0.3,0               # device tilt in screen directions; `tilt off`
 //! +10 capture /tmp/shot.png    # keep running
 //! +0  dump /tmp/state.json
 //! +60 log reached the battle
@@ -24,6 +27,7 @@
 //! control (`PK_CONTROL`) takes the same commands without the frame prefix.
 
 use crate::core::Key;
+use crate::pads::{Button, Raw};
 use crate::input::{GestureRecognizer, KeyCode, Keyboard, V2};
 use crate::sprite::Target;
 
@@ -38,6 +42,7 @@ pub enum Point {
     Named(String),
 }
 
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Tap(Point),
@@ -47,6 +52,12 @@ pub enum Command {
     Pinch(Point, f32, u32),
     Key(KeyCode, u32),
     Type(String),
+    /// A button on a virtual controller (pad 1), held for frames.
+    Button(Button, u32),
+    /// Left (`true`) or right stick of the virtual controller, held for frames.
+    Stick(bool, V2, u32),
+    /// Device tilt in screen directions (`motion::motion`), or `None` to stop.
+    Tilt(Option<V2>),
     Capture(String),
     Dump(String),
     Log(String),
@@ -91,6 +102,24 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             Command::Key(KeyCode::from_name(name).ok_or_else(|| format!("key: unknown key '{name}'"))?, frames(1, 1)?)
         }
         "type" => Command::Type(unquote(rest)),
+        "button" | "pad" => {
+            let name = args.first().ok_or("button: missing a button name")?;
+            Command::Button(Button::from_name(name).ok_or_else(|| format!("button: unknown button '{name}'"))?, frames(1, 1)?)
+        }
+        "stick" => {
+            let left = match args.first().map(|s| s.to_ascii_lowercase()) {
+                Some(s) if s == "left" => true,
+                Some(s) if s == "right" => false,
+                _ => return Err("stick: say left or right".into()),
+            };
+            let v = vec2(args.get(1).ok_or("stick: missing x,y")?)?;
+            Command::Stick(left, v, frames(2, 1)?)
+        }
+        "tilt" => match args.first() {
+            Some(&"off") => Command::Tilt(None),
+            Some(v) => Command::Tilt(Some(vec2(v)?)),
+            None => return Err("tilt: missing x,y or off".into()),
+        },
         "capture" => Command::Capture(unquote(rest)),
         "dump" => Command::Dump(unquote(rest)),
         "log" => Command::Log(rest.to_string()),
@@ -98,6 +127,14 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "" => return Err("empty command".into()),
         v => return Err(format!("unknown command '{v}'")),
     })
+}
+
+fn vec2(s: &str) -> Result<V2, String> {
+    let (x, y) = s.split_once(',').ok_or_else(|| format!("'{s}' is not x,y"))?;
+    match (x.trim().parse::<f32>(), y.trim().parse::<f32>()) {
+        (Ok(x), Ok(y)) => Ok(V2::new(x, y)),
+        _ => Err(format!("'{s}' is not x,y")),
+    }
 }
 
 fn unquote(s: &str) -> String {
@@ -158,6 +195,9 @@ enum Low {
     KeyDown(KeyCode),
     KeyUp(KeyCode),
     Text(String),
+    PadDown(Button),
+    PadUp(Button),
+    Stick(bool, V2),
 }
 
 /// Plays commands into the gesture recognizer and keyboard, frame by frame.
@@ -167,13 +207,24 @@ pub struct Player {
     next: usize,
     low: Vec<(u64, Low)>,
     touch: u64,
+    /// The virtual controller, once a script uses it.
+    pad: Option<Raw>,
     /// Problems to report (a target that wasn't on screen), drained by the host.
     pub errors: Vec<String>,
+}
+
+fn pad_raw() -> Raw {
+    Raw { connected: true, ..Default::default() }
 }
 
 impl Player {
     pub fn new(commands: Vec<(u64, Command)>) -> Player {
         Player { commands, ..Default::default() }
+    }
+
+    /// The virtual controller's state, once a script has used it (it stays connected).
+    pub(crate) fn pad(&self) -> Option<Raw> {
+        self.pad
     }
 
     /// Queue a command to start at `frame` (live control).
@@ -274,6 +325,15 @@ impl Player {
                     self.low.push((f + held as u64, Low::KeyUp(code)));
                 }
                 Command::Type(t) => self.low.push((f, Low::Text(t))),
+                Command::Button(b, n) => {
+                    self.low.push((f, Low::PadDown(b)));
+                    self.low.push((f + n as u64, Low::PadUp(b)));
+                }
+                Command::Stick(left, v, n) => {
+                    self.low.push((f, Low::Stick(left, v)));
+                    self.low.push((f + n as u64, Low::Stick(left, V2::default())));
+                }
+                Command::Tilt(t) => crate::motion::set_scripted(t),
                 Command::Capture(p) => after.push(After::Capture(p)),
                 Command::Dump(p) => after.push(After::Dump(p)),
                 Command::Log(m) => println!("[script] frame={frame} {m}"),
@@ -294,35 +354,26 @@ impl Player {
                 Low::Up(id, p) => g.touch_up(id, p, false),
                 Low::KeyDown(k) => {
                     kb.key(k, true, false);
-                    if let Some(old) = legacy_key(k) {
+                    if let Some(old) = crate::core::legacy_key(k) {
                         keys.push(old);
                     }
                 }
                 Low::KeyUp(k) => kb.key(k, false, false),
                 Low::Text(t) => kb.text.push_str(&t),
+                Low::PadDown(b) => self.pad.get_or_insert_with(pad_raw).buttons |= 1 << b as u32,
+                Low::PadUp(b) => self.pad.get_or_insert_with(pad_raw).buttons &= !(1 << b as u32),
+                Low::Stick(left, v) => {
+                    let p = self.pad.get_or_insert_with(pad_raw);
+                    if left {
+                        p.left = v;
+                    } else {
+                        p.right = v;
+                    }
+                }
             }
         }
         after
     }
-}
-
-/// The fixed `Key` set the old `Ctx::keys` reports.
-fn legacy_key(k: KeyCode) -> Option<Key> {
-    Some(match k {
-        KeyCode::Space => Key::Space,
-        KeyCode::Escape => Key::Escape,
-        KeyCode::Enter => Key::Enter,
-        KeyCode::Digit1 => Key::Digit1,
-        KeyCode::Digit2 => Key::Digit2,
-        KeyCode::Digit3 => Key::Digit3,
-        KeyCode::A => Key::A,
-        KeyCode::B => Key::B,
-        KeyCode::H => Key::H,
-        KeyCode::P => Key::P,
-        KeyCode::R => Key::R,
-        KeyCode::F3 => Key::F3,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

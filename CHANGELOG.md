@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Controllers, action map and motion
+
+Nothing a game has to change, except `script::Command`, which gains variants and is now `#[non_exhaustive]` (a game matching it needs a `_` arm).
+
+- New module `pads`: `pads()`, `Pads`, `Pad` (`held`, `pressed`, `released`, sticks, triggers), `Button`. Polled before each frame through GameController on iOS and the Mac; ignored in headless and `PK_CAPTURE_ISOLATE` runs.
+- New module `actions`: `Actions` (`bind`, `axis`, `update`, `held`, `pressed`, `released`, `value`, `vector`, `to_text`, `load_text`), `Bind`, `Axis`, `Stick`, `ActionInput`.
+- New module `motion`: `set_enabled`, `motion()` (gravity, user acceleration, rotation rate, attitude, `tilt` in screen directions), `screen_tilt`.
+- `ui::Nav::from_pads`; `UiInput::of` includes controller navigation.
+- Input scripts: `button`, `stick`, `tilt`.
+- The Mac build depends on `objc2` directly (it was already in the tree through cpal). The `hello` template links GameController and CoreMotion; a game's own Xcode project needs both for controllers and motion.
+
 ### UI, text input, focus, VoiceOver and translations
 
 `hello` captures are pixel-identical. Games that build `Target` themselves need one change, below.

@@ -45,6 +45,8 @@ impl Game for Demo {
     fn init(&mut self, ctx: &mut Ctx) {
         let langs = [("en", EN), ("fr", FR)];
         i18n::install(Strings::pick(&langs, &platform::preferred_languages()).expect("string tables"));
+        // Tilt is reported in `inspect` (none on the Mac or in the simulator unless a script tilts).
+        palmkiln::motion::set_enabled(true);
         let mut img = Image::new(256, 256);
         let mut packer = ShelfPacker::new(256, 256);
         let art = ThemeArt::bake(&mut img, &mut packer);
@@ -110,7 +112,7 @@ impl Game for Demo {
 
     fn inspect(&self) -> Option<String> {
         Some(format!(
-            r#"{{"music":{},"haptics":{},"volume":{:.2},"name":"{}","difficulty":{},"selected":{},"plays":{},"focus":"{}"}}"#,
+            r#"{{"music":{},"haptics":{},"volume":{:.2},"name":"{}","difficulty":{},"selected":{},"plays":{},"focus":"{}","pads":{},"tilt":{}}}"#,
             self.music,
             self.haptics,
             self.volume,
@@ -118,7 +120,9 @@ impl Game for Demo {
             self.difficulty,
             self.selected.map_or(-1, |s| s as i64),
             self.plays,
-            self.ui.focused().unwrap_or("")
+            self.ui.focused().unwrap_or(""),
+            palmkiln::pads().iter().count(),
+            palmkiln::motion::motion().map_or("null".to_string(), |m| format!("[{:.2},{:.2}]", m.tilt.x, m.tilt.y))
         ))
     }
 }

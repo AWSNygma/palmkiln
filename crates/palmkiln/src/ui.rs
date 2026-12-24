@@ -206,7 +206,7 @@ impl<'a> UiInput<'a> {
             mouse: ctx.mouse,
             hover: ctx.hover,
             touches: ctx.touches,
-            nav: Nav::default(),
+            nav: Nav::from_pads(&crate::pads::pads()),
         }
     }
 
@@ -243,6 +243,24 @@ impl Nav {
 
     fn any(self) -> bool {
         self != Nav::default()
+    }
+
+    /// Any controller: the D-pad or left stick moves (up and down move focus, left and right
+    /// adjust), A activates, B goes back.
+    pub fn from_pads(pads: &crate::pads::Pads) -> Nav {
+        use crate::pads::Button as B;
+        let mut n = Nav::default();
+        for p in pads.iter() {
+            n = n.or(Nav {
+                next: p.pressed(B::Down) || p.pressed(B::LeftStickDown),
+                prev: p.pressed(B::Up) || p.pressed(B::LeftStickUp),
+                left: p.pressed(B::Left) || p.pressed(B::LeftStickLeft),
+                right: p.pressed(B::Right) || p.pressed(B::LeftStickRight),
+                activate: p.pressed(B::A),
+                back: p.pressed(B::B),
+            });
+        }
+        n
     }
 
     /// Arrows, Tab and Shift+Tab, Enter and Space, Escape.

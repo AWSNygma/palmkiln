@@ -124,6 +124,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `testing` | Image comparison (`compare`, `diff_image`) and golden-image tests (`assert_golden`, feature `png`) |
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text; the Mac, iPad and simulator hardware keyboards and the iOS on-screen keyboard) and `Mouse` for the Mac host |
+| `pads`, `actions`, `motion` | Game controllers (Xbox, PlayStation, MFi) through GameController on iOS and the Mac: buttons with pressed and released edges, sticks, triggers; an action map binding keys, buttons, sticks and screen regions to named actions and axes, saved as text for rebinding; Core Motion gravity, rotation rate, attitude and tilt in screen directions |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion; `CameraRig`: smooth follow, dead zone, limits, trauma shake |
 | `math` | `V2` operations (dot, length, rotate, lerp, move toward ...), `Rect` (hit tests, intersection, cuts into rows and columns for layout), `Transform2D`, `lerp`, `remap`, frame-rate independent `damp` |
 | `rng` | Seeded `Rng` (ranges, chance, pick, weighted, shuffle, discs, gaussian) and noise: value, Perlin (2D, 3D), simplex, cellular, and `Noise` with fBm, ridged and turbulence octaves |
@@ -366,6 +367,28 @@ ui.scope("settings", |ui| ui.panel(panel, |ui| {
 
 [`crates/palmkiln/examples/ui.rs`](crates/palmkiln/examples/ui.rs) is a settings panel and a list of saves in English and French (`PK_LANG=fr`).
 
+## Controllers, actions and tilt
+
+```rust
+use palmkiln::{actions::*, pads, Button, KeyCode, Rect};
+
+let mut act = Actions::new();
+act.bind("jump", Bind::Key(KeyCode::Space)).bind("jump", Bind::Pad(Button::A)).bind("jump", Bind::Region(jump_rect));
+act.axis("move_x", Axis::Keys(KeyCode::A, KeyCode::D)).axis("move_x", Axis::Stick(Stick::LeftX));
+
+act.update(&ActionInput::of(ctx));            // every frame
+if act.pressed("jump") { player.jump(); }
+let v = act.vector("move_x", "move_y");      // length at most 1, dead zone applied
+
+let pad = pads().first();                     // or read controllers directly
+if pad.pressed(Button::Menu) { pause(); }
+
+palmkiln::motion::set_enabled(true);          // tilt controls (device only)
+if let Some(m) = palmkiln::motion::motion() { ball.vel += m.tilt * 400.0 * ctx.dt; }
+```
+
+Controllers are polled before every frame on iOS and the Mac (the simulator sees the Mac's controllers). The UI moves focus with the D-pad or left stick, activates with A and goes back with B. `act.to_text()` and `load_text` save and restore key and button bindings. Headless and isolated captures ignore real controllers; scripts use `button`, `stick` and `tilt` instead. The `hello` template links GameController and CoreMotion; Core Motion needs no permission prompt.
+
 ## Driving a game
 
 Name what the player can tap, where you draw it, and say what state an agent should see:
@@ -388,7 +411,7 @@ PK_HEADLESS=1 PK_MUTE=1 PK_INPUT=/tmp/play.txt PK_CAPTURE=/tmp/s.png PK_CAPTURE_
   PK_DUMP=/tmp/s.json cargo run --release -p hello      # s-30.png, s-30.json, s-80.png, ...
 ```
 
-Each command starts on a frame (`30`) or a number of frames after the last (`+40`). Points are drawable pixels (`400,220`), points (`200,110pt`) or a target's name. The commands are `tap`, `double`, `long P [secs]`, `drag A B [frames]`, `pinch P scale [frames]`, `key Name [frames]`, `type "text"`, `capture path`, `dump path`, `log text` and `quit` (see [`script.rs`](crates/palmkiln/src/script.rs)). A dump has the frame number, screen size, safe area, sprite, batch and draw counts, texture memory, GPU time, every target (name, rect, centre, label), every piece of text drawn and where, and the game's `inspect` JSON.
+Each command starts on a frame (`30`) or a number of frames after the last (`+40`). Points are drawable pixels (`400,220`), points (`200,110pt`) or a target's name. The commands are `tap`, `double`, `long P [secs]`, `drag A B [frames]`, `pinch P scale [frames]`, `key Name [frames]`, `type "text"`, `button A [frames]` and `stick left x,y [frames]` (a virtual controller), `tilt x,y` or `tilt off`, `capture path`, `dump path`, `log text` and `quit` (see [`script.rs`](crates/palmkiln/src/script.rs)). A dump has the frame number, screen size, safe area, sprite, batch and draw counts, texture memory, GPU time, every target (name, rect, centre, label), every piece of text drawn and where, and the game's `inspect` JSON.
 
 Live control takes the same commands one line at a time and answers each with a `[control]` line:
 

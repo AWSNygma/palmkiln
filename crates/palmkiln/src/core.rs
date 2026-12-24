@@ -33,7 +33,6 @@ pub enum Key {
 }
 
 /// The older fixed `Key` for a key code, as the Mac host maps them.
-#[allow(dead_code)]
 pub(crate) fn legacy_key(code: crate::input::KeyCode) -> Option<Key> {
     use crate::input::KeyCode as K;
     Some(match code {
@@ -172,6 +171,9 @@ pub struct Core {
     scratch: Vec<Gesture>,
     /// The previous frame's targets, for input scripts that tap by name.
     last_targets: Vec<crate::sprite::Target>,
+    /// Read real controllers (not in headless or isolated captures, so a controller on the
+    /// desk can't change them).
+    real_pads: bool,
     /// The targets differ from the frame before (VoiceOver refreshes its elements).
     pub(crate) targets_changed: bool,
     /// `PK_CAPTURE` path and `PK_CAPTURE_AT` seconds, read once (not every frame).
@@ -226,6 +228,7 @@ impl Core {
             scratch: Vec::new(),
             last_targets: Vec::new(),
             targets_changed: false,
+            real_pads: crate::platform::engine_env("HEADLESS").is_none() && crate::platform::engine_env("CAPTURE_ISOLATE").is_none(),
             capture: capture_path.map(|path| {
                 let at = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).unwrap_or(20.0);
                 (path, at)
@@ -339,6 +342,17 @@ impl Core {
                 eprintln!("[script] frame={n} {e}");
             }
         }
+
+        // Controllers: the real ones, then a script's virtual one in the first free slot.
+        let mut raw = if self.real_pads { crate::pads::poll() } else { Default::default() };
+        if let Some(v) = self.player.as_ref().and_then(|p| p.pad()) {
+            if let Some(slot) = raw.iter_mut().find(|r| !r.connected) {
+                *slot = v;
+            }
+        }
+        crate::pads::update(&raw);
+        #[cfg(target_os = "ios")]
+        crate::ios::poll_motion();
 
         let recording = self.recording();
         let Some(gfx) = self.gfx.as_mut() else { return };

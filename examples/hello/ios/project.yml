@@ -45,6 +45,8 @@ targets:
       - sdk: CoreAudio.framework
       - sdk: GameKit.framework
       - sdk: StoreKit.framework
+      - sdk: GameController.framework
+      - sdk: CoreMotion.framework
     preBuildScripts:
       - name: Build Rust
         script: zsh "$SRCROOT/build_rust.sh"

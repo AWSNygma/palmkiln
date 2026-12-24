@@ -835,6 +835,89 @@ pub(crate) fn set_keep_awake(on: bool) {
 
 #[link(name = "StoreKit", kind = "framework")]
 unsafe extern "C" {}
+#[link(name = "GameController", kind = "framework")]
+unsafe extern "C" {}
+#[link(name = "CoreMotion", kind = "framework")]
+unsafe extern "C" {}
+
+thread_local! {
+    static MOTION: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+}
+
+/// `CMAcceleration` and `CMRotationRate`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Xyz {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+unsafe impl objc2::Encode for Xyz {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct("?", &[f64::ENCODING, f64::ENCODING, f64::ENCODING]);
+}
+
+/// Start or stop Core Motion's device-motion updates (read each frame by `poll_motion`).
+pub(crate) fn set_motion(on: bool) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    MOTION.with(|m| {
+        let mut m = m.borrow_mut();
+        if on && m.is_none() {
+            let Some(cls) = AnyClass::get(c"CMMotionManager") else { return };
+            let mgr: Retained<AnyObject> = unsafe { msg_send![cls, new] };
+            let available: bool = unsafe { msg_send![&*mgr, isDeviceMotionAvailable] };
+            if !available {
+                crate::log::info("[motion] no device motion here (the simulator has none)");
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![&*mgr, setDeviceMotionUpdateInterval: 1.0f64 / 60.0];
+                let _: () = msg_send![&*mgr, startDeviceMotionUpdates];
+            }
+            *m = Some(mgr);
+        } else if !on {
+            if let Some(mgr) = m.take() {
+                let _: () = unsafe { msg_send![&*mgr, stopDeviceMotionUpdates] };
+            }
+            crate::motion::set_latest(None);
+        }
+    });
+}
+
+/// Copy the latest device-motion sample (main thread, before each frame).
+pub(crate) fn poll_motion() {
+    MOTION.with(|m| {
+        let m = m.borrow();
+        let Some(mgr) = m.as_ref() else { return };
+        let dm: Option<Retained<AnyObject>> = unsafe { msg_send![&**mgr, deviceMotion] };
+        let Some(dm) = dm else { return };
+        let (g, ua, rr): (Xyz, Xyz, Xyz) = unsafe { (msg_send![&*dm, gravity], msg_send![&*dm, userAcceleration], msg_send![&*dm, rotationRate]) };
+        let att: Retained<AnyObject> = unsafe { msg_send![&*dm, attitude] };
+        let (roll, pitch, yaw): (f64, f64, f64) = unsafe { (msg_send![&*att, roll], msg_send![&*att, pitch], msg_send![&*att, yaw]) };
+        let orientation = WINDOW.with(|w| {
+            w.borrow().as_ref().map_or(1, |w| {
+                let scene: *mut AnyObject = unsafe { msg_send![&**w, windowScene] };
+                if scene.is_null() {
+                    1
+                } else {
+                    let o: isize = unsafe { msg_send![scene, interfaceOrientation] };
+                    o as i64
+                }
+            })
+        });
+        let v = |a: Xyz| [a.x as f32, a.y as f32, a.z as f32];
+        let gravity = v(g);
+        crate::motion::set_latest(Some(crate::motion::Motion {
+            gravity,
+            user_accel: v(ua),
+            rotation_rate: v(rr),
+            attitude: [roll as f32, pitch as f32, yaw as f32],
+            tilt: crate::motion::screen_tilt(gravity, orientation),
+        }));
+    });
+}
 
 /// Ask StoreKit to show the rating prompt in the game's window scene (iOS decides whether
 /// it appears: at most three times a year per app, never in TestFlight builds).
