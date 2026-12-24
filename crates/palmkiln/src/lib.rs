@@ -28,6 +28,7 @@ mod app;
 pub mod anim2d;
 pub mod assets;
 pub mod audio;
+pub mod audio_fx;
 pub mod camera;
 pub(crate) mod control;
 pub mod cloud;

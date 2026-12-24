@@ -229,7 +229,42 @@ impl Clip {
             #[cfg(not(feature = "flac"))]
             return Err("FLAC needs palmkiln's `flac` feature".into());
         }
-        Err("not a WAV or FLAC file".into())
+        if bytes.starts_with(b"OggS") {
+            #[cfg(feature = "ogg")]
+            return Self::from_ogg(bytes);
+            #[cfg(not(feature = "ogg"))]
+            return Err("Ogg Vorbis needs palmkiln's `ogg` feature".into());
+        }
+        Err("not a WAV, FLAC or Ogg Vorbis file".into())
+    }
+
+    /// An Ogg Vorbis file (feature `ogg`), trimmed to its last granule position so a loop
+    /// has no padding at the end. Channels past the second are dropped. About 10x smaller
+    /// than FLAC for music; decode it on a worker thread (a 3-minute track takes a few
+    /// hundred milliseconds).
+    #[cfg(feature = "ogg")]
+    pub fn from_ogg(bytes: &[u8]) -> Result<Clip, String> {
+        let mut r = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(bytes)).map_err(|e| format!("Ogg: {e}"))?;
+        let ch = r.ident_hdr.audio_channels as usize;
+        let rate = r.ident_hdr.audio_sample_rate;
+        if ch == 0 {
+            return Err("Ogg: no channels".into());
+        }
+        let out_ch = ch.min(2);
+        let mut samples = Vec::new();
+        while let Some(packet) = r.read_dec_packet_itl().map_err(|e| format!("Ogg: {e}"))? {
+            if out_ch == ch {
+                samples.extend_from_slice(&packet);
+            } else {
+                for frame in packet.chunks_exact(ch) {
+                    samples.extend_from_slice(&frame[..out_ch]);
+                }
+            }
+        }
+        if let Some(end) = r.get_last_absgp() {
+            samples.truncate((end as usize).saturating_mul(out_ch).min(samples.len()));
+        }
+        Ok(Clip { channels: out_ch as u8, rate, samples })
     }
 
     /// A RIFF WAVE file: PCM 8, 16, 24 or 32-bit, or float 32 or 64-bit, including
@@ -450,6 +485,7 @@ enum Cmd {
     AddSource { id: u32, src: Box<dyn Source>, bus: Bus },
     RemoveSource(u32),
     Param { id: u32, param: u16, value: f32 },
+    Effects { bus: usize, fx: crate::audio_fx::Effects, reverb: Option<Box<crate::audio_fx::Reverb>> },
 }
 
 /// What a voice plays: a bank sound or a clip.
@@ -535,6 +571,8 @@ pub struct Audio {
     freed: Option<Freed>,
     ids: Mutex<ClipIds>,
     source_ids: Mutex<ClipIds>,
+    /// Buses that have been sent a reverb's delay lines (they're made once per bus).
+    reverbs: Mutex<[bool; 4]>,
     meter: Arc<Meter>,
     rate: u32,
     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -569,6 +607,7 @@ impl Audio {
                     freed: None,
                     ids: Mutex::new(ClipIds::default()),
                     source_ids: Mutex::new(ClipIds::default()),
+                    reverbs: Mutex::new([false; 4]),
                     meter: Arc::new(Meter::default()),
                     rate: 48_000,
                     #[cfg(any(target_os = "ios", target_os = "macos"))]
@@ -626,6 +665,7 @@ impl Audio {
             freed: Some(freed),
             ids: Mutex::new(ClipIds::default()),
             source_ids: Mutex::new(ClipIds::default()),
+            reverbs: Mutex::new([false; 4]),
             meter,
             rate: sr,
             stream: Some(stream),
@@ -694,6 +734,15 @@ impl Audio {
         let id = self.ids.lock().ok()?.alloc()?;
         self.send(Cmd::AddClip { id, clip: clip.into(), max_instances, base_gain });
         Some(ClipId(id))
+    }
+
+    /// Filters and reverb on a bus (`Effects::muffled(800.0)` under a pause menu,
+    /// `Effects::space(0.4, 0.8)` in a cave, `Effects::none()` to clear), gliding over
+    /// `fx.glide` seconds. A bus's reverb is made the first time it is asked for, here.
+    pub fn set_effects(&self, bus: crate::audio_fx::FxBus, fx: crate::audio_fx::Effects) {
+        let i = bus.index();
+        let reverb = (fx.needs_reverb() && self.reverbs.lock().is_ok_and(|mut r| !std::mem::replace(&mut r[i], true))).then(|| Box::new(crate::audio_fx::Reverb::new(self.rate)));
+        self.send(Cmd::Effects { bus: i, fx, reverb });
     }
 
     /// Stop a clip's voices (and its music track) and release it. Its memory is freed on the
@@ -810,6 +859,7 @@ pub struct OfflineMix {
     ids: ClipIds,
     source_ids: ClipIds,
     freed: Freed,
+    reverbs: [bool; 4],
 }
 
 impl OfflineMix {
@@ -822,7 +872,7 @@ impl OfflineMix {
         let (mut m, freed) = Mixer::new(bank, rx, sample_rate);
         m.start_music(music);
         let queue = std::cell::RefCell::new(std::collections::VecDeque::with_capacity(256));
-        OfflineMix { m, queue, _tx: tx, ids: ClipIds::default(), source_ids: ClipIds::default(), freed }
+        OfflineMix { m, queue, _tx: tx, ids: ClipIds::default(), source_ids: ClipIds::default(), freed, reverbs: [false; 4] }
     }
     fn send(&self, c: Cmd) {
         self.queue.borrow_mut().push_back(c);
@@ -830,6 +880,12 @@ impl OfflineMix {
     /// As `Audio::say`.
     pub fn say(&self, id: ClipId, gain: f32) {
         self.send(Cmd::Say { id: id.0, gain });
+    }
+    /// As `Audio::set_effects`.
+    pub fn set_effects(&mut self, bus: crate::audio_fx::FxBus, fx: crate::audio_fx::Effects) {
+        let i = bus.index();
+        let reverb = (fx.needs_reverb() && !std::mem::replace(&mut self.reverbs[i], true)).then(|| Box::new(crate::audio_fx::Reverb::new(self.m.sr)));
+        self.send(Cmd::Effects { bus: i, fx, reverb });
     }
     /// As `Audio::add_source`.
     pub fn add_source(&mut self, src: impl Source, bus: Bus) -> Option<SourceId> {
@@ -919,6 +975,12 @@ struct Mixer {
     sources: Vec<Option<(Box<dyn Source>, Bus)>>,
     freed_sources: SyncSender<Box<dyn Source>>,
     held_sources: Vec<Box<dyn Source>>,
+    /// Effect chains: effects, music, voice, master (`FxBus`).
+    fx: [crate::audio_fx::Chain; 4],
+    /// Reverbs sent twice (never, normally); kept rather than freed on the audio thread.
+    /// Boxed so keeping one moves a pointer instead of freeing the box here.
+    #[allow(clippy::vec_box)]
+    spare_reverbs: Vec<Box<crate::audio_fx::Reverb>>,
 }
 
 impl Mixer {
@@ -950,6 +1012,8 @@ impl Mixer {
             sources: (0..MAX_SOURCES).map(|_| None).collect(),
             freed_sources,
             held_sources: Vec::with_capacity(MAX_SOURCES),
+            fx: Default::default(),
+            spare_reverbs: Vec::with_capacity(8),
         };
         (m, Freed { clips: freed_rx, sources: sources_rx })
     }
@@ -1102,6 +1166,17 @@ impl Mixer {
             Cmd::Param { id, param, value } => {
                 if let Some(Some((src, _))) = self.sources.get_mut(id as usize) {
                     src.set_param(param, value);
+                }
+            }
+            Cmd::Effects { bus, fx, reverb } => {
+                if let Some(chain) = self.fx.get_mut(bus) {
+                    if let Some(spare) = chain.set(fx, reverb) {
+                        if self.spare_reverbs.len() < self.spare_reverbs.capacity() {
+                            self.spare_reverbs.push(spare);
+                        } else {
+                            std::mem::forget(spare);
+                        }
+                    }
                 }
             }
         }
@@ -1346,6 +1421,10 @@ impl Mixer {
                     }
                 }
             }
+            let sr = self.sr;
+            if !self.fx[0].idle() {
+                self.fx[0].process(&mut bl[..n], &mut br[..n], sr);
+            }
             // Clip music goes straight into the block at the music volume; the procedural
             // score (when it is the source) is added per sample below, as before.
             let mut ms = [0.0f32; MIX_BLOCK];
@@ -1357,6 +1436,25 @@ impl Mixer {
                     mr_[f] += mr_src[f] * mus;
                 }
             }
+            let synth_on = mus > 0.001 && (s0 > 0.0 || s1 > 0.0);
+            let synth_flat = s0 == 1.0 && s1 == 1.0;
+            // With music effects, the score goes into the block first so they apply to it.
+            let mut synth_done = false;
+            if !self.fx[1].idle() {
+                if synth_on {
+                    for f in 0..n {
+                        let (ml, mr) = self.music.sample();
+                        let m = if synth_flat { mus } else { mus * (s0 + (s1 - s0) * (f as f32 / n as f32)) };
+                        ms[f] += ml * m;
+                        mr_[f] += mr * m;
+                    }
+                    synth_done = true;
+                }
+                self.fx[1].process(&mut ms[..n], &mut mr_[..n], sr);
+            }
+            if !self.fx[2].idle() {
+                self.fx[2].process(&mut vl[..n], &mut vr[..n], sr);
+            }
             let vox = self.voice_vol * self.master;
             if self.dialogue.is_some() || vl[..n].iter().any(|&v| v != 0.0) {
                 for f in 0..n {
@@ -1364,16 +1462,22 @@ impl Mixer {
                     mr_[f] += vr[f] * vox;
                 }
             }
-            let synth_on = mus > 0.001 && (s0 > 0.0 || s1 > 0.0);
-            let synth_flat = s0 == 1.0 && s1 == 1.0;
+            let master_fx = !self.fx[3].idle();
+            let mut ol = [0.0f32; MIX_BLOCK];
+            let mut or = [0.0f32; MIX_BLOCK];
             for f in 0..n {
                 let (mut l, mut r) = (bl[f] * sfx + ms[f], br[f] * sfx + mr_[f]);
-                if synth_on {
+                if synth_on && !synth_done {
                     let (ml, mr) = self.music.sample();
                     // At full level the score mixes exactly as before.
                     let m = if synth_flat { mus } else { mus * (s0 + (s1 - s0) * (f as f32 / n as f32)) };
                     l += ml * m;
                     r += mr * m;
+                }
+                if master_fx {
+                    ol[f] = l;
+                    or[f] = r;
+                    continue;
                 }
                 let (l, r) = (soft_clip(l), soft_clip(r));
                 let o = (done + f) * channels;
@@ -1388,12 +1492,34 @@ impl Mixer {
                     }
                 }
             }
+            if master_fx {
+                self.fx[3].process(&mut ol[..n], &mut or[..n], sr);
+                for f in 0..n {
+                    let (l, r) = (soft_clip(ol[f]), soft_clip(or[f]));
+                    write_frame(out, (done + f) * channels, channels, l, r);
+                }
+            }
             done += n;
         }
         for v in &mut self.voices {
             v.age += 1;
         }
         self.clock = self.clock.wrapping_add(1);
+    }
+}
+
+/// One output frame: stereo (silence past the second channel) or the mono average.
+#[inline]
+fn write_frame(out: &mut [f32], o: usize, channels: usize, l: f32, r: f32) {
+    match channels {
+        1 => out[o] = (l + r) * 0.5,
+        _ => {
+            out[o] = l;
+            out[o + 1] = r;
+            for c in 2..channels {
+                out[o + c] = 0.0;
+            }
+        }
     }
 }
 
@@ -1766,6 +1892,7 @@ mod tests {
         let quad: Vec<u8> = [1i16, 2, 3, 4].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(Clip::from_wav(&wav(1, 4, 8000, 16, &quad)).unwrap().samples, vec![1, 2]);
         assert!(Clip::from_wav(b"RIFF....WAVE").is_err());
+        #[cfg(not(feature = "ogg"))]
         assert!(Clip::decode(b"OggS....").is_err());
     }
 
@@ -1784,6 +1911,66 @@ mod tests {
         }
         let m = Clip::decode(include_bytes!("../testdata/tone_mono.flac")).unwrap();
         assert_eq!((m.channels, m.frames()), (1, 4410));
+    }
+
+    #[cfg(feature = "ogg")]
+    #[test]
+    fn ogg_decodes_close_to_the_flac() {
+        // testdata/tone.ogg: tone16.flac through ffmpeg's Vorbis encoder.
+        let flac_free = |i: usize| ((12000.0 * (std::f64::consts::TAU * 441.0 * i as f64 / 44_100.0).sin()) as f32, (-8000.0 * (std::f64::consts::TAU * 882.0 * i as f64 / 44_100.0).sin()) as f32);
+        let c = Clip::decode(include_bytes!("../testdata/tone.ogg")).unwrap();
+        assert_eq!((c.channels, c.rate), (2, 44_100));
+        assert!((c.frames() as i64 - 4410).abs() <= 8, "{} frames", c.frames());
+        // Lossy: compare energy and correlation in the middle, away from the edges.
+        let (mut dot, mut a2, mut b2) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 1000..3000 {
+            let (l, _) = flac_free(i);
+            let x = c.samples[i * 2] as f64;
+            dot += x * l as f64;
+            a2 += x * x;
+            b2 += (l * l) as f64;
+        }
+        let corr = dot / (a2.sqrt() * b2.sqrt());
+        assert!(corr > 0.98, "correlation {corr}");
+        assert!((a2 / b2 - 1.0).abs() < 0.1, "level {}", a2 / b2);
+        assert!(Clip::decode(b"OggS not really").is_err());
+    }
+
+    #[test]
+    fn effects_glide_and_never_allocate_on_the_audio_thread() {
+        use crate::audio_fx::{Effects, FxBus, Reverb};
+        let (tx, rx) = sync_channel(64);
+        let (mut m, _freed) = Mixer::new(Arc::new(Vec::new()), rx, 48_000);
+        let src: Vec<f32> = (0..4800).map(|i| (std::f32::consts::TAU * 6000.0 * i as f32 / 48_000.0).sin() * 0.5).collect();
+        tx.send(Cmd::AddClip { id: 0, clip: Arc::new(Clip::from_f32(1, 48_000, &src)), max_instances: 4, base_gain: 1.0 }).unwrap();
+        let mut out = vec![0.0f32; 512];
+        m.render(&mut out, 2);
+        let level = |m: &mut Mixer, out: &mut Vec<f32>| {
+            tx.send(Cmd::PlayClip { id: 0, gain: 1.0, pan: 0.0, pitch: 1.0 }).unwrap();
+            let mut e = 0.0;
+            for _ in 0..20 {
+                m.render(out, 2);
+                e += out.iter().map(|x| x * x).sum::<f32>();
+            }
+            m.command(Cmd::StopAll);
+            e
+        };
+        let dry = level(&mut m, &mut out);
+        let fx = Effects { glide: 0.0, ..Effects::muffled(600.0) };
+        tx.send(Cmd::Effects { bus: FxBus::Sfx.index(), fx, reverb: None }).unwrap();
+        let muffled = level(&mut m, &mut out);
+        assert!(muffled < dry * 0.05, "6 kHz under a 600 Hz low-pass: {muffled} vs {dry}");
+        tx.send(Cmd::Effects { bus: FxBus::Master.index(), fx: Effects { glide: 0.0, ..Effects::space(0.5, 0.8) }, reverb: Some(Box::new(Reverb::new(48_000))) }).unwrap();
+        tx.send(Cmd::Effects { bus: FxBus::Sfx.index(), fx: Effects::none(), reverb: None }).unwrap();
+        m.render(&mut out, 2);
+        tx.send(Cmd::PlayClip { id: 0, gain: 1.0, pan: 0.0, pitch: 1.0 }).unwrap();
+        let ((), allocs) = watched(|| {
+            for _ in 0..200 {
+                m.render(&mut out, 2);
+            }
+        });
+        assert_eq!(allocs, 0, "the effect chains must not allocate in the callback");
+        assert!(out.iter().any(|&x| x != 0.0), "the reverb tail still sounds after the clip");
     }
 
     #[test]
@@ -1955,6 +2142,7 @@ mod tests {
             freed: None,
             ids: Mutex::new(ClipIds::default()),
             source_ids: Mutex::new(ClipIds::default()),
+            reverbs: Mutex::new([false; 4]),
             meter: Arc::new(Meter::default()),
             rate: 48_000,
             #[cfg(any(target_os = "ios", target_os = "macos"))]

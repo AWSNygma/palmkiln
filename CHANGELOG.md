@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Audio: Ogg Vorbis, bus effects, positional sound
+
+Nothing a game has to change; with no effects set, the mixer's output is sample-for-sample as before.
+
+- Feature `ogg`: `Clip::from_ogg`, and `Clip::decode` reads Ogg Vorbis. Adds lewton.
+- New module `audio_fx`: `Effects` (low-pass, high-pass, reverb, glide), `FxBus` (`Sfx`, `Music`, `Voice`, `Master`), `spatial` and `spatial3`. `Audio::set_effects` and `OfflineMix::set_effects`. The callback still never allocates (tested).
+
 ### Controllers, action map and motion
 
 Nothing a game has to change, except `script::Command`, which gains variants and is now `#[non_exhaustive]` (a game matching it needs a `_` arm).

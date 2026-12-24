@@ -135,7 +135,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `collide` | Circle, rectangle, segment and polygon tests, separation vectors, rays and swept circles, and a `SpatialHash` for neighbour queries |
 | `path` | Grid A* (4 or 8 directions, costs, no corner cutting), flow fields for crowds, path simplification |
 | `assets` | `asset_dir` (the app bundle on iOS, an `assets` folder on the Mac), `read_asset`, and a background `Loader` |
-| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV and FLAC (feature `flac`) clips in mono or stereo, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
+| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV, FLAC (feature `flac`) and Ogg Vorbis (feature `ogg`) clips in mono or stereo, low-pass, high-pass and reverb on each bus (`audio_fx`), distance and pan for positional sound, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
 | `platform` | `configure`, data directory, atomic writes, haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions, hardware keyboards, the on-screen keyboard and its height, VoiceOver elements for named targets |
@@ -246,6 +246,21 @@ A source on `Bus::Music` follows the music volume and ducks under dialogue; a ga
 
 Clips are 16-bit in memory, mono or stereo, at any rate; the mixer resamples linearly per voice (for pitch), and `Clip::resampled` does a windowed-sinc conversion once for music. A minute of 48 kHz stereo is 11 MB. `play_music` crossfades with equal power; `MusicSource::Synth` is the procedural score, which plays at start, so a game that never calls `play_music` sounds as before. The audio callback still never allocates or frees: released clips go back to the game thread.
 
+Effects on a bus, and sound placed in the world:
+
+```rust
+use palmkiln::audio_fx::{spatial, Effects, FxBus};
+
+audio.set_effects(FxBus::Master, Effects::muffled(800.0));     // under the pause menu
+audio.set_effects(FxBus::Sfx, Effects::space(0.4, 0.8));       // a cave: reverb on effects
+audio.set_effects(FxBus::Master, Effects::none());             // back to dry (glides 0.15 s)
+
+let (gain, pan) = spatial(explosion, camera_centre, 200.0, 2000.0, 800.0); // near, far, pan width
+audio.play_clip(boom, gain, pan, 1.0);
+```
+
+Buses are `Sfx` (effects), `Music`, `Voice` and `Master`. Each has a high-pass, a low-pass and a reverb (Freeverb), with cutoffs gliding in octaves so changes don't click; a bus with no effect costs nothing. A reverb's delay lines (about 100 KB) are made on the game thread the first time a bus asks for one. `spatial3` takes 3D positions and the listener's right vector. Ogg Vorbis (feature `ogg`) keeps music about ten times smaller than FLAC; `Clip::decode` reads it, trimmed to its last sample so loops are seamless.
+
 [`crates/palmkiln/examples/text_audio.rs`](crates/palmkiln/examples/text_audio.rs) shows both (`cargo run --release -p palmkiln --features text,flac --example text_audio`; `EXAMPLE=text_audio FEATURES="text flac" scripts/ios_sim.sh`). It reads macOS's own fonts unless `PK_FONT_TITLE`/`PK_FONT_BODY` name others; Palmkiln ships no fonts.
 
 ## Physically based models
@@ -301,6 +316,7 @@ Measured on an Apple silicon Mac (offscreen, `PK_GPU_TIMING=1` with a capture, 1
 | `gltf` | `mesh::load_glb` (implies `3d` and `png`) | gltf |
 | `text` | `text` module (TrueType text) | fontdue, ttf-parser |
 | `flac` | `audio::Clip::from_flac` (WAV needs no feature) | claxon |
+| `ogg` | `audio::Clip::from_ogg` (Ogg Vorbis; `Clip::decode` detects it) | lewton |
 | `pbr` | `model`, `anim`, `pbr`, `ktx2`, `Frame::pbr` (implies `gltf`) | ruzstd, bevy_mikktspace, astc-decode |
 
 ## 2D toolkit
