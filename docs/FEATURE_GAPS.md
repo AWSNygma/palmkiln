@@ -16,7 +16,7 @@ its own input-script runner for QA.
 Being implemented in phases, each on `main` once tested (see CHANGELOG):
 
 - [x] Phase 1, the agent loop: input scripts, named targets, state dump, several frames per run, live control, logs, image compare, performance overlay.
-- [ ] Phase 2, building blocks
+- [x] Phase 2, building blocks: fixed step, tweens and easing, timers, RNG and noise, `Rect`/`V2`/`Transform2D`, sprite animation with Aseprite import, nine-slice, camera rig, tile maps, 2D particles, collision queries and a spatial hash, A* and flow fields, asset folder and background loading, keep-awake, the rating prompt, 120 Hz.
 - [ ] Phase 3, UI
 - [ ] Phase 4, input, audio, rendering
 - [ ] Phase 5, physics, purchases, networking and the remaining iOS services

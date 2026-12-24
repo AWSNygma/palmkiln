@@ -105,7 +105,9 @@ pub fn haptic(h: Haptic) {
 #[cfg(not(target_os = "ios"))]
 static PREFERRED_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
 
-/// Ask for a lower frame rate in menus/pause to save battery.
+/// Ask for a lower frame rate in menus and pauses to save battery, or up to 120 on
+/// ProMotion iPhones and iPads (iPhones also need `CADisableMinimumFrameDurationOnPhone`
+/// in Info.plist, as the `hello` template has). The engine starts at 60.
 pub fn set_preferred_fps(fps: u32) {
     #[cfg(target_os = "ios")]
     crate::ios::set_fps(fps);
@@ -176,6 +178,24 @@ pub fn set_haptics(on: bool) {
 /// Whether haptics are on (see [`set_haptics`]).
 pub fn haptics() -> bool {
     HAPTICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keep the screen awake while the game runs (long levels, cutscenes, idle games). iOS
+/// only; off by default. Turn it off again in menus so the phone can sleep.
+pub fn set_keep_awake(on: bool) {
+    #[cfg(target_os = "ios")]
+    crate::ios::set_keep_awake(on);
+    let _ = on;
+}
+
+/// Ask for an App Store rating at a good moment (after a win, not at launch). iOS shows
+/// the system prompt at most three times a year and never in TestFlight; on the Mac this
+/// only logs. Needs `StoreKit` in the Xcode project's frameworks.
+pub fn request_review() {
+    #[cfg(target_os = "ios")]
+    crate::ios::request_review();
+    #[cfg(not(target_os = "ios"))]
+    println!("[platform] review requested (shown only on iOS)");
 }
 
 /// iOS Low Power Mode is on (or the device is thermally stressed).

@@ -51,5 +51,7 @@
 		</dict>
 	</dict>
 	<key>UIRequiredDeviceCapabilities</key><array><string>metal</string></array>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 </dict>
 </plist>

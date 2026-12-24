@@ -414,7 +414,7 @@ impl ApplicationHandler for Host {
                 let m = &mut self.core.mouse;
                 if m.right {
                     if let Some(old) = m.pos {
-                        m.right_drag = m.right_drag + (p - old);
+                        m.right_drag += p - old;
                     }
                 }
                 m.pos = Some(p);
@@ -459,7 +459,7 @@ impl ApplicationHandler for Host {
                         (d, (p.y as f32 * 0.004).exp())
                     }
                 };
-                self.core.mouse.wheel = self.core.mouse.wheel + wheel;
+                self.core.mouse.wheel += wheel;
                 if self.mods.alt_key() {
                     // Alt+scroll: twist, 15 degrees a wheel line.
                     self.core.gestures.twist_by(wheel.y / (WHEEL_LINE_PT * ppp) * 15f32.to_radians());

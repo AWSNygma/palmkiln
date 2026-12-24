@@ -420,10 +420,39 @@ pub(crate) fn haptic(h: crate::platform::Haptic) {
 }
 
 pub(crate) fn set_fps(fps: u32) {
-    let f = fps.clamp(15, 60) as f32;
+    // Above 60 needs `CADisableMinimumFrameDurationOnPhone` in Info.plist on iPhone; the
+    // display link never exceeds what the screen can do.
+    let f = fps.clamp(15, 120) as f32;
     LINK.with(|l| {
         if let Some(l) = l.borrow().as_ref() {
             l.setPreferredFrameRateRange(CAFrameRateRange { minimum: (f * 0.5).max(15.0), maximum: f, preferred: f });
+        }
+    });
+}
+
+/// Keep the screen from dimming and locking (main thread).
+pub(crate) fn set_keep_awake(on: bool) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = UIApplication::sharedApplication(mtm);
+    let _: () = unsafe { msg_send![&*app, setIdleTimerDisabled: on] };
+}
+
+#[link(name = "StoreKit", kind = "framework")]
+unsafe extern "C" {}
+
+/// Ask StoreKit to show the rating prompt in the game's window scene (iOS decides whether
+/// it appears: at most three times a year per app, never in TestFlight builds).
+pub(crate) fn request_review() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let Some(cls) = AnyClass::get(c"SKStoreReviewController") else { return };
+    WINDOW.with(|w| {
+        if let Some(w) = w.borrow().as_ref() {
+            let scene: *mut AnyObject = unsafe { msg_send![&**w, windowScene] };
+            if !scene.is_null() {
+                let _: () = unsafe { msg_send![cls, requestReviewInScene: scene] };
+            }
         }
     });
 }

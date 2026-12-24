@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### 2D toolkit and small iOS services
+
+Nothing a game has to change. `hello` captures are pixel-identical.
+
+- New modules: `math` (`V2` operations, `Rect`, `Transform2D`, `lerp`, `remap`, `damp`, `angle_diff`), `rng` (`Rng`; `value2`, `perlin2`, `perlin3`, `simplex2`, `cellular2`, `Noise` with `Basis` and `Fractal`), `tween` (`Ease`, `Tween`, `Lerp`, `Repeat`, `Timer`, `Cooldown`, `FixedStep`), `anim2d` (`Clip`, `SpriteSheet::from_aseprite`, `Animator`), `tilemap` (`TileSet`, `TileMap`), `particles` (`ParticleConfig`, `Particles`), `collide` (`Circle`, overlap, separation, rays, `sweep_circle_rect`, `SpatialHash`), `path` (`Grid` A*, `flow_field`, `simplify`), `assets` (`asset_dir`, `asset_path`, `read_asset`, `Loader`, `Pending`).
+- `Frame::nine_slice`; `camera::CameraRig` (follow, dead zone, limits, shake).
+- `platform::set_keep_awake`, `platform::request_review` (StoreKit; the `hello` template links StoreKit). `set_preferred_fps` goes up to 120 on ProMotion screens; the `hello` Info.plist sets `CADisableMinimumFrameDurationOnPhone`.
+- Example `toolkit`.
+- `V2` now has `+=`, `-=`, `*=`, `/`, unary `-` and `f32 * V2`. Clippy's `assign_op_pattern` lint then flags `v = v + w` in game code; write `v += w`.
+
 ### Driving a game: input scripts, targets, dumps, live control
 
 Nothing a game has to change. Captures of `hello`, `scene3d` and Deadwall's `laststand`, `battle` and `roster` are pixel-identical, windowed and headless.

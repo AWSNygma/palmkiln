@@ -307,6 +307,41 @@ impl Frame {
         self.quad(x + w * 0.5, y + h * 0.5, w, h, uv, color);
     }
 
+    /// A nine-slice panel (Godot's `NinePatchRect`): the source `uv` region of a texture
+    /// `tex_w` x `tex_h` pixels is split by `border` (left, top, right, bottom, in source
+    /// pixels); corners keep their size times `scale`, edges stretch along one axis and the
+    /// centre stretches both. Draws nine quads at (`x`, `y`) of size `w` x `h`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nine_slice(&mut self, x: f32, y: f32, w: f32, h: f32, uv: Uv, tex_w: u32, tex_h: u32, border: [f32; 4], scale: f32, color: Rgba) {
+        let [u0, v0, u1, v1] = uv.0.map(|v| v as f32 / 65535.0);
+        let (tw, th) = (tex_w as f32, tex_h as f32);
+        let [bl, bt, br, bb] = border;
+        // Source cuts in UV space, destination cuts in pixels (corners shrink if the panel
+        // is smaller than its borders).
+        let su = [u0, u0 + bl / tw, u1 - br / tw, u1];
+        let sv = [v0, v0 + bt / th, v1 - bb / th, v1];
+        let fit = |a: f32, b: f32, len: f32| {
+            let (a, b) = (a * scale, b * scale);
+            let k = if a + b > len && a + b > 0.0 { len / (a + b) } else { 1.0 };
+            (a * k, b * k)
+        };
+        let (dl, dr) = fit(bl, br, w);
+        let (dt, db) = fit(bt, bb, h);
+        let dx = [x, x + dl, x + w - dr, x + w];
+        let dy = [y, y + dt, y + h - db, y + h];
+        let q = |f: f32| (f.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        for j in 0..3 {
+            for i in 0..3 {
+                let (qw, qh) = (dx[i + 1] - dx[i], dy[j + 1] - dy[j]);
+                if qw <= 0.0 || qh <= 0.0 {
+                    continue;
+                }
+                let part = Uv([q(su[i]), q(sv[j]), q(su[i + 1]), q(sv[j + 1])]);
+                self.rect(dx[i], dy[j], qw, qh, part, color);
+            }
+        }
+    }
+
     /// Line segment as a rotated quad.
     pub fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, uv: Uv, color: Rgba) {
         let dx = x1 - x0;

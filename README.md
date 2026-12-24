@@ -105,7 +105,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | Module | What it does |
 |---|---|
 | `core` | `Game` trait (`init`, `frame`, `suspend`, `resume`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, raw touches (every finger down), twist, keys, keyboard and mouse (Mac) |
-| `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture, camera (`Cam::World` or `Cam::Ui`) and optional clip rectangle (`set_clip`) |
+| `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture, camera (`Cam::World` or `Cam::Ui`) and optional clip rectangle (`set_clip`); nine-slice panels |
 | `gfx` | wgpu renderer (Metal only), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
 | `terrain` | Height-blended splat terrain drawn under the sprite layers |
 | `gfx3d` (feature `3d`) | 3D scene under the terrain and sprites: instanced vertex-coloured meshes, one sun with a shadow map, sky/ground ambient light, haze, billboard effects (smoke, dust, tracers, ground strokes), 4x MSAA HDR, render scale, replaceable shaders |
@@ -122,10 +122,19 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `testing` | Image comparison (`compare`, `diff_image`) and golden-image tests (`assert_golden`, feature `png`) |
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text) and `Mouse` for the Mac host |
-| `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion |
+| `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion; `CameraRig`: smooth follow, dead zone, limits, trauma shake |
+| `math` | `V2` operations (dot, length, rotate, lerp, move toward ...), `Rect` (hit tests, intersection, cuts into rows and columns for layout), `Transform2D`, `lerp`, `remap`, frame-rate independent `damp` |
+| `rng` | Seeded `Rng` (ranges, chance, pick, weighted, shuffle, discs, gaussian) and noise: value, Perlin (2D, 3D), simplex, cellular, and `Noise` with fBm, ridged and turbulence octaves |
+| `tween` | `Ease` (Godot's transitions in, out, in-out), `Tween` of numbers, vectors and colours with delay, loop and ping-pong, `Timer`, `Cooldown`, `FixedStep` (fixed-rate simulation with an interpolation factor) |
+| `anim2d` | Sprite animation: clips of atlas frames with per-frame times (loop, once, ping-pong), an `Animator` that reports frame changes, loops and ends, Aseprite JSON import |
+| `tilemap` | Tile maps from a tile set grid, drawn culled to the view; text-row maps for small levels; wall maps for pathfinding |
+| `particles` | 2D particle emitters: rate and bursts, life, speed and spread, gravity, drag, size and colour over life, spin, velocity stretch |
+| `collide` | Circle, rectangle, segment and polygon tests, separation vectors, rays and swept circles, and a `SpatialHash` for neighbour queries |
+| `path` | Grid A* (4 or 8 directions, costs, no corner cutting), flow fields for crowds, path simplification |
+| `assets` | `asset_dir` (the app bundle on iOS, an `assets` folder on the Mac), `read_asset`, and a background `Loader` |
 | `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV and FLAC (feature `flac`) clips in mono or stereo, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
-| `platform` | `configure`, data directory, atomic writes, haptics (with an on/off setting), preferred frame rate, screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
+| `platform` | `configure`, data directory, atomic writes, haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions |
 | `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), headless captures (`PK_HEADLESS`), 10 fps while the window is covered, timer pacing below 60 fps |
 
@@ -290,6 +299,33 @@ Measured on an Apple silicon Mac (offscreen, `PK_GPU_TIMING=1` with a capture, 1
 | `text` | `text` module (TrueType text) | fontdue, ttf-parser |
 | `flac` | `audio::Clip::from_flac` (WAV needs no feature) | claxon |
 | `pbr` | `model`, `anim`, `pbr`, `ktx2`, `Frame::pbr` (implies `gltf`) | ruzstd, bevy_mikktspace, astc-decode |
+
+## 2D toolkit
+
+Small types a game calls, in place of the nodes Godot gives a scene tree: no ECS, no scripting, the game keeps its own state.
+
+```rust
+use palmkiln::{tween::*, rng::*, path::*, particles::*, anim2d::*, collide::*};
+
+let mut step = FixedStep::new(30.0);                        // simulation at 30 Hz
+for _ in step.ticks(ctx.dt) { world.tick(1.0 / 30.0); }
+let alpha = step.alpha();                                   // draw between ticks
+
+let mut slide = Tween::new(-300.0, 0.0, 0.4, Ease::OutBack); // a panel sliding in
+let x = slide.update(ctx.dt);
+
+let mut rng = Rng::new(seed);                               // same numbers every run
+let height = Noise::new(7).get01(x, y);                     // simplex fBm
+
+let path = grid.find_path((1, 1), (22, 10));                // A* on a tile grid
+let field = grid.flow_field(&[base]);                       // every unit, one search
+
+sparks.burst(80); sparks.update(ctx.dt); sparks.draw(frame);
+walker.update(&sheet, ctx.dt); let f = walker.current(&sheet);
+frame.nine_slice(x, y, w, h, panel_uv, 512, 512, [12.0; 4], ctx.ppp, Rgba::WHITE);
+```
+
+[`crates/palmkiln/examples/toolkit.rs`](crates/palmkiln/examples/toolkit.rs) puts them together: a tile map, an A* path walked by an animated sprite, sparks on tap with a camera shake, a nine-slice panel that slides in, and a ridged-noise swatch.
 
 ## Driving a game
 

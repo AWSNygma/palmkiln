@@ -25,10 +25,13 @@
 
 #[cfg(not(target_os = "ios"))]
 mod app;
+pub mod anim2d;
+pub mod assets;
 pub mod audio;
 pub mod camera;
 pub(crate) mod control;
 pub mod cloud;
+pub mod collide;
 pub mod core;
 pub mod font;
 pub mod gfx;
@@ -38,6 +41,7 @@ pub mod gfx3d;
 pub mod mesh;
 pub mod image;
 pub mod json;
+pub mod math;
 pub mod log;
 pub mod input;
 #[cfg(feature = "pbr")]
@@ -50,7 +54,10 @@ pub mod model;
 pub mod pbr;
 #[cfg(feature = "pbr")]
 mod pbr_gpu;
+pub mod particles;
+pub mod path;
 pub mod platform;
+pub mod rng;
 pub mod script;
 pub mod synth;
 #[cfg(target_os = "ios")]
@@ -58,6 +65,8 @@ mod ios;
 pub mod sprite;
 pub mod testing;
 pub mod terrain;
+pub mod tilemap;
+pub mod tween;
 #[cfg(feature = "text")]
 pub mod text;
 
@@ -66,8 +75,11 @@ pub use app::run;
 pub use core::{Ctx, Game, Insets, Key};
 #[cfg(target_os = "ios")]
 pub use ios::run;
-pub use camera::Camera2D;
+pub use camera::{CameraRig, Camera2D};
 pub use gfx::{Filter, RenderStats, Renderer};
+pub use math::{Rect, Transform2D};
+pub use rng::Rng;
+pub use tween::{Ease, FixedStep, Timer, Tween};
 pub use input::{Gesture, KeyCode, Keyboard, Mods, Mouse, V2};
 pub use platform::{configure, Config};
 pub use sprite::{Cam, DrawnText, Frame, Rgba, Sprite, Target, TerrainDraw, TexId, Uv};

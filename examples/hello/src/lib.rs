@@ -69,7 +69,7 @@ impl Hello {
     fn step(&mut self, dt: f32) {
         for b in &mut self.balls {
             b.vel.y += GRAVITY * dt;
-            b.pos = b.pos + b.vel * dt;
+            b.pos += b.vel * dt;
             if b.pos.y > H - b.r {
                 b.pos.y = H - b.r;
                 b.vel.y = -b.vel.y * 0.7;
