@@ -23,6 +23,9 @@ text = ["dep:fontdue", "dep:ttf-parser"]
 flac = ["dep:claxon"]
 # Ogg Vorbis decoding (`audio::Clip::from_ogg`), for compressed music and effects. Adds lewton.
 ogg = ["dep:lewton"]
+# Video playback into a texture through AVFoundation (`video`, iOS and the Mac). No crates;
+# links AVFoundation, CoreMedia and CoreVideo.
+video = []
 # Physically based renderer for glTF models: skinning, morph targets, animation, IBL, bloom,
 # tone mapping, KTX2 (zstd, ASTC) textures (`model`, `anim`, `pbr`, `ktx2`).
 pbr = ["gltf", "gltf/KHR_materials_variants", "gltf/KHR_materials_emissive_strength", "gltf/KHR_materials_unlit", "gltf/extras", "dep:ruzstd", "dep:bevy_mikktspace", "dep:astc-decode"]
@@ -55,6 +58,10 @@ required-features = ["pbr"]
 [[example]]
 name = "bench3d"
 required-features = ["3d"]
+
+[[example]]
+name = "video"
+required-features = ["video"]
 
 [[example]]
 name = "text_audio"

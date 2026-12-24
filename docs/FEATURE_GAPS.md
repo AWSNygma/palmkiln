@@ -18,7 +18,7 @@ Being implemented in phases, each on `main` once tested (see CHANGELOG):
 - [x] Phase 1, the agent loop: input scripts, named targets, state dump, several frames per run, live control, logs, image compare, performance overlay.
 - [x] Phase 2, building blocks: fixed step, tweens and easing, timers, RNG and noise, `Rect`/`V2`/`Transform2D`, sprite animation with Aseprite import, nine-slice, camera rig, tile maps, 2D particles, collision queries and a spatial hash, A* and flow fields, asset folder and background loading, keep-awake, the rating prompt, 120 Hz.
 - [x] Phase 3, UI: immediate-mode widgets with layout in the safe area, iOS text input (hardware and on-screen keyboards), focus navigation, VoiceOver elements for named targets, string tables with plural rules.
-- [ ] Phase 4, input, audio, rendering. Input done: controllers, action map, motion. Audio done: Ogg Vorbis, bus effects, positional sound. Rendering done: blend modes, sprite shaders, 2D lights and shadows, 2D post, pipeline warm-up. Video next.
+- [x] Phase 4, input, audio, rendering: controllers, action map, motion; Ogg Vorbis, bus effects, positional sound; sprite blend modes and shaders, 2D lights and shadows, 2D post-processing, pipeline warm-up, video.
 - [ ] Phase 5, physics, purchases, networking and the remaining iOS services
 
 ## Where Palmkiln already matches or beats Godot

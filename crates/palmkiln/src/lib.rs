@@ -73,6 +73,8 @@ pub mod testing;
 pub mod terrain;
 pub mod tilemap;
 pub mod tween;
+#[cfg(all(feature = "video", any(target_os = "ios", target_os = "macos")))]
+pub mod video;
 pub mod ui;
 pub mod i18n;
 #[cfg(feature = "text")]

@@ -125,6 +125,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `testing` | Image comparison (`compare`, `diff_image`) and golden-image tests (`assert_golden`, feature `png`) |
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text; the Mac, iPad and simulator hardware keyboards and the iOS on-screen keyboard) and `Mouse` for the Mac host |
+| `video` (feature `video`) | Movies (H.264, HEVC, ProRes) decoded in order with AVFoundation into a texture on the game's clock, looping, and the sound track as a mixer `Clip` |
 | `pads`, `actions`, `motion` | Game controllers (Xbox, PlayStation, MFi) through GameController on iOS and the Mac: buttons with pressed and released edges, sticks, triggers; an action map binding keys, buttons, sticks and screen regions to named actions and axes, saved as text for rebinding; Core Motion gravity, rotation rate, attitude and tilt in screen directions |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion; `CameraRig`: smooth follow, dead zone, limits, trauma shake |
 | `math` | `V2` operations (dot, length, rotate, lerp, move toward ...), `Rect` (hit tests, intersection, cuts into rows and columns for layout), `Transform2D`, `lerp`, `remap`, frame-rate independent `damp` |
@@ -318,6 +319,7 @@ Measured on an Apple silicon Mac (offscreen, `PK_GPU_TIMING=1` with a capture, 1
 | `text` | `text` module (TrueType text) | fontdue, ttf-parser |
 | `flac` | `audio::Clip::from_flac` (WAV needs no feature) | claxon |
 | `ogg` | `audio::Clip::from_ogg` (Ogg Vorbis; `Clip::decode` detects it) | lewton |
+| `video` | `video` module (iOS and the Mac); the Xcode project must link AVFoundation, CoreMedia and CoreVideo | none |
 | `pbr` | `model`, `anim`, `pbr`, `ktx2`, `Frame::pbr` (implies `gltf`) | ruzstd, bevy_mikktspace, astc-decode |
 
 ## 2D toolkit
@@ -420,6 +422,25 @@ frame.end_world();                           // the HUD below is unlit and unpro
 ```
 
 A material splits the layer into another draw call; up to 256 materials a frame. Every blend's pipeline is built when the renderer starts and every shader's when it is created, so nothing compiles mid-game; `Renderer::warm_up` also builds the lights, post, terrain, 3D and PBR pipelines, which are otherwise made on first use. Lights render into a light map (`lights.scale`, default half resolution) that multiplies the world, so intensities above 1 brighten past the sprites' colours (up to 2x). Shadows are hard, cast from occluder segments within each light's radius. Bloom runs at half resolution. Lights and post apply to the batches before `Frame::end_world` (all of them if it isn't called). A frame without them draws exactly as before. [`crates/palmkiln/examples/lights.rs`](crates/palmkiln/examples/lights.rs) puts them together.
+
+## Video
+
+```rust
+use palmkiln::video::Video;
+
+let mut intro = Video::open(&palmkiln::assets::asset_path("intro.mp4"))?;
+let id = audio.add_clip(intro.audio()?, 1, 1.0).unwrap();          // the sound track, via the mixer
+audio.play_music(MusicSource::Clip { id, looped: false }, 0.0, 1.0);
+
+// every frame
+if !intro.update(ctx.gfx, ctx.dt) { self.screen = Screen::Title; }   // false once it ended
+if let Some(tex) = intro.texture() {
+    frame.layer(tex, Cam::Ui);
+    frame.rect(0.0, 0.0, ctx.screen.x, ctx.screen.y, Uv::FULL, Rgba::WHITE);
+}
+```
+
+Frames come from `AVAssetReader` in order and are timed by `update`'s `dt`, so a capture on the fixed clock shows the same frame every run and a paused game pauses the video. Each new frame is copied into one texture (a 1080p frame is 8 MB a copy; use 720p for long cutscenes on older phones). The sound track decodes once into 48 kHz stereo. [`crates/palmkiln/examples/video.rs`](crates/palmkiln/examples/video.rs) plays `PK_VIDEO=file.mp4` fitted to the safe area, looping.
 
 ## Controllers, actions and tilt
 

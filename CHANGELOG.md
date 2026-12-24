@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Video (feature `video`)
+
+- Module `video`: `Video::open`, `update(gfx, dt)`, `texture`, `size`, `duration`, `time`, `ended`, `restart`, `looping`, `audio` and `Video::audio_of` (the sound track as a `Clip`). iOS and the Mac, through AVFoundation; no crates added. A game's Xcode project needs AVFoundation, CoreMedia and CoreVideo.
+- Example `video`; test clip `testdata/clip.mp4` (1 s, 6.7 KB).
+
 ### 2D rendering: blend modes, sprite shaders, lights, post-processing, warm-up
 
 Captures of `hello`, `scene3d` and Deadwall are pixel-identical. `Batch` has a new `material` field (games read batches; none builds one).

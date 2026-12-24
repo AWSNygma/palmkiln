@@ -2251,10 +2251,17 @@ impl Renderer {
     }
 }
 
+/// True when a Metal adapter exists, for GPU tests in other modules.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn tests_gpu() -> bool {
+    tests::gpu()
+}
+
 #[cfg(test)]
 mod tests {
     /// True when a Metal adapter exists (GPU tests skip without one).
-    fn gpu() -> bool {
+    pub(super) fn gpu() -> bool {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::METAL, ..wgpu::InstanceDescriptor::new_without_display_handle() });
         let ok = pollster::block_on(instance.request_adapter(&Default::default())).is_ok();
         if !ok {
