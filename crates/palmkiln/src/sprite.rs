@@ -120,6 +120,14 @@ pub struct Frame {
     pub batches: Vec<Batch>,
     /// Clip rectangle for the layers that follow (`set_clip`).
     clip: Option<[u32; 4]>,
+    /// Named, tappable regions the game drew this frame (`Frame::target`): input scripts
+    /// tap them by name, `PK_DUMP` lists them and VoiceOver reads them.
+    pub targets: Vec<Target>,
+    /// Text drawn this frame and where, when something is reading it (`PK_DUMP`,
+    /// `PK_CONTROL`); empty otherwise, so recording costs nothing in normal play.
+    pub texts: Vec<DrawnText>,
+    /// Record `texts` this frame (set by the engine).
+    pub record_text: bool,
     /// 3D scene drawn under the terrain and sprites when `scene.enabled` (feature `3d`).
     #[cfg(feature = "3d")]
     pub scene: crate::gfx3d::Scene,
@@ -132,6 +140,33 @@ pub struct Frame {
     pub pbr_views: crate::pbr::PbrViews,
 }
 
+/// A named region of the screen the player can tap: a button, a unit, a menu item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    /// Stable name for scripts and agents, such as `"menu.play"` or `"unit.3"`.
+    pub name: String,
+    /// Drawable pixels: x, y (top left), width, height.
+    pub rect: [f32; 4],
+    /// What a person would read or hear (VoiceOver); defaults to nothing.
+    pub label: Option<String>,
+    /// Can be activated now (a disabled button is still listed, with `enabled: false`).
+    pub enabled: bool,
+}
+
+impl Target {
+    pub fn center(&self) -> [f32; 2] {
+        [self.rect[0] + self.rect[2] * 0.5, self.rect[1] + self.rect[3] * 0.5]
+    }
+}
+
+/// A piece of text drawn this frame (`Frame::texts`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnText {
+    pub text: String,
+    /// Drawable pixels: x, y, width, height of what was drawn.
+    pub rect: [f32; 4],
+}
+
 impl Default for Frame {
     fn default() -> Self {
         Frame {
@@ -142,6 +177,9 @@ impl Default for Frame {
             sprites: Vec::with_capacity(32 * 1024),
             batches: Vec::with_capacity(64),
             clip: None,
+            targets: Vec::new(),
+            texts: Vec::new(),
+            record_text: false,
             #[cfg(feature = "3d")]
             scene: Default::default(),
             #[cfg(feature = "pbr")]
@@ -158,6 +196,8 @@ impl Frame {
         self.batches.clear();
         self.terrain = None;
         self.clip = None;
+        self.targets.clear();
+        self.texts.clear();
         #[cfg(feature = "3d")]
         self.scene.reset();
         #[cfg(feature = "pbr")]
@@ -172,6 +212,26 @@ impl Frame {
     #[cfg(feature = "pbr")]
     pub fn pbr_offscreen(&mut self, target: TexId) -> &mut crate::pbr::PbrScene {
         self.pbr_views.get(target)
+    }
+
+    /// Name a tappable region (drawable pixels, top-left `x, y`, size `w, h`) for input
+    /// scripts, `PK_DUMP` and VoiceOver. Cheap; call it where the button is drawn.
+    pub fn target(&mut self, name: &str, x: f32, y: f32, w: f32, h: f32) -> &mut Target {
+        self.targets.push(Target { name: name.to_string(), rect: [x, y, w, h], label: None, enabled: true });
+        self.targets.last_mut().expect("just pushed")
+    }
+
+    /// The target named `name` this frame, if any.
+    pub fn find_target(&self, name: &str) -> Option<&Target> {
+        self.targets.iter().rev().find(|t| t.name == name)
+    }
+
+    /// Record text drawn at a rectangle (only while `record_text` is on). The engine's text
+    /// and bitmap font call this; games drawing text another way can too.
+    pub fn note_text(&mut self, text: &str, x: f32, y: f32, w: f32, h: f32) {
+        if self.record_text && !text.is_empty() {
+            self.texts.push(DrawnText { text: text.to_string(), rect: [x, y, w, h] });
+        }
     }
 
     /// Start (or continue) a batch drawing with `tex` in camera space `cam`.

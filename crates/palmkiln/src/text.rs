@@ -353,7 +353,18 @@ impl Text {
     /// new glyphs, so call it during `Game::frame` with `ctx.gfx`. Afterwards the frame is back
     /// on the layer it was on, so the game's own sprites can follow.
     pub fn draw(&mut self, gfx: &mut Renderer, frame: &mut Frame, s: &str, x: f32, y: f32, style: &Style) -> TextBox {
-        self.draw_on(gfx, frame, s, x, y, style)
+        let b = self.draw_on(gfx, frame, s, x, y, style);
+        if frame.record_text {
+            let left = match (style.align, style.max_width) {
+                (Align::Left, _) => x,
+                (Align::Center, Some(mw)) => x + (mw - b.w) * 0.5,
+                (Align::Right, Some(mw)) => x + mw - b.w,
+                (Align::Center, None) => x - b.w * 0.5,
+                (Align::Right, None) => x - b.w,
+            };
+            frame.note_text(s, left, y, b.w, b.h);
+        }
+        b
     }
 
     /// Forget every cached glyph (for example after changing the interface scale).

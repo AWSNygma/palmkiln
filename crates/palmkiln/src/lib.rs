@@ -27,6 +27,7 @@
 mod app;
 pub mod audio;
 pub mod camera;
+pub(crate) mod control;
 pub mod cloud;
 pub mod core;
 pub mod font;
@@ -36,6 +37,8 @@ pub mod gfx3d;
 #[cfg(feature = "3d")]
 pub mod mesh;
 pub mod image;
+pub mod json;
+pub mod log;
 pub mod input;
 #[cfg(feature = "pbr")]
 pub mod anim;
@@ -48,10 +51,12 @@ pub mod pbr;
 #[cfg(feature = "pbr")]
 mod pbr_gpu;
 pub mod platform;
+pub mod script;
 pub mod synth;
 #[cfg(target_os = "ios")]
 mod ios;
 pub mod sprite;
+pub mod testing;
 pub mod terrain;
 #[cfg(feature = "text")]
 pub mod text;
@@ -62,10 +67,10 @@ pub use core::{Ctx, Game, Insets, Key};
 #[cfg(target_os = "ios")]
 pub use ios::run;
 pub use camera::Camera2D;
-pub use gfx::{Filter, Renderer};
+pub use gfx::{Filter, RenderStats, Renderer};
 pub use input::{Gesture, KeyCode, Keyboard, Mods, Mouse, V2};
 pub use platform::{configure, Config};
-pub use sprite::{Cam, Frame, Rgba, Sprite, TerrainDraw, TexId, Uv};
+pub use sprite::{Cam, DrawnText, Frame, Rgba, Sprite, Target, TerrainDraw, TexId, Uv};
 #[cfg(feature = "3d")]
 pub use gfx3d::{Fx, GroupId, Hdr, Instance, MeshId, Scene, Scene3DConfig};
 #[cfg(feature = "pbr")]

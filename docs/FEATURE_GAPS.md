@@ -11,6 +11,16 @@ random numbers, their own buttons and hit-testing, and their own fixed-step loop
 and Midnight Snack each have their own code to find the app's asset folder; Deadwall has
 its own input-script runner for QA.
 
+## Progress
+
+Being implemented in phases, each on `main` once tested (see CHANGELOG):
+
+- [x] Phase 1, the agent loop: input scripts, named targets, state dump, several frames per run, live control, logs, image compare, performance overlay.
+- [ ] Phase 2, building blocks
+- [ ] Phase 3, UI
+- [ ] Phase 4, input, audio, rendering
+- [ ] Phase 5, physics, purchases, networking and the remaining iOS services
+
 ## Where Palmkiln already matches or beats Godot
 
 - **Running and looking without a person:** `PK_CAPTURE` on a fixed clock, `PK_HEADLESS`,

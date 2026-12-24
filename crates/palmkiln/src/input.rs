@@ -73,7 +73,7 @@ pub enum Gesture {
 #[derive(Clone, Copy, Debug)]
 enum State {
     Idle,
-    Pending { id: u64, start: V2, t0: Instant },
+    Pending { id: u64, start: V2, t0: f64 },
     LongHeld { id: u64, start: V2 },
     Dragging { id: u64, last: V2, long: bool },
     /// `angle`: direction from finger `a` to `b` (radians, y down), for the twist.
@@ -84,8 +84,13 @@ enum State {
 pub struct GestureRecognizer {
     touches: Vec<(u64, V2)>,
     state: State,
-    last_tap: Option<(Instant, V2)>,
+    last_tap: Option<(f64, V2)>,
     pub out: Vec<Gesture>,
+    /// Real time starts here; see `set_clock`.
+    epoch: Instant,
+    /// Seconds set by the host on a fixed clock (captures, input scripts), so long presses
+    /// and double taps depend on frames, not on how fast the machine runs them.
+    clock: Option<f64>,
     /// Two-finger rotation since the last frame in radians, counter-clockwise on screen
     /// positive. A separate value rather than a `Gesture` variant so that games matching
     /// every `Gesture` keep compiling. `Core` moves it into `Ctx::twist` each frame.
@@ -103,11 +108,22 @@ impl GestureRecognizer {
             state: State::Idle,
             last_tap: None,
             out: Vec::new(),
+            epoch: Instant::now(),
+            clock: None,
             twist: 0.0,
             slop: 10.0 * pixels_per_point,
             long_press_secs: 0.35,
             double_tap_secs: 0.3,
         }
+    }
+
+    /// Use `secs` as the time from now on (a fixed clock), or real time again (`None`).
+    pub fn set_clock(&mut self, secs: Option<f64>) {
+        self.clock = secs;
+    }
+
+    fn now(&self) -> f64 {
+        self.clock.unwrap_or_else(|| self.epoch.elapsed().as_secs_f64())
     }
 
     fn pos(&self, id: u64) -> Option<V2> {
@@ -119,7 +135,7 @@ impl GestureRecognizer {
         self.touches.push((id, p));
         match self.state {
             State::Idle => {
-                self.state = State::Pending { id, start: p, t0: Instant::now() };
+                self.state = State::Pending { id, start: p, t0: self.now() };
                 self.out.push(Gesture::Down { pos: p });
             }
             State::Pending { id: first, .. } | State::LongHeld { id: first, .. } | State::Dragging { id: first, .. } => {
@@ -188,10 +204,10 @@ impl GestureRecognizer {
                 if cancelled {
                     self.out.push(Gesture::Cancel);
                 } else {
-                    let now = Instant::now();
+                    let now = self.now();
                     self.out.push(Gesture::Tap { pos: p });
                     if let Some((t, lp)) = self.last_tap {
-                        if now.duration_since(t).as_secs_f32() < self.double_tap_secs && lp.dist(p) < self.slop * 3.0 {
+                        if ((now - t) as f32) < self.double_tap_secs && lp.dist(p) < self.slop * 3.0 {
                             self.out.push(Gesture::DoubleTap { pos: p });
                             self.last_tap = None;
                         } else {
@@ -226,7 +242,7 @@ impl GestureRecognizer {
     /// Advance timers (long press). Call once per frame.
     pub fn update(&mut self) {
         if let State::Pending { id, start, t0 } = self.state {
-            if t0.elapsed().as_secs_f32() >= self.long_press_secs {
+            if (self.now() - t0) as f32 >= self.long_press_secs {
                 self.out.push(Gesture::LongPress { pos: start });
                 self.state = State::LongHeld { id, start };
             }
@@ -290,6 +306,107 @@ pub enum KeyCode {
 }
 
 impl KeyCode {
+    /// The key with this name, as written in the enum, in any case (`"Space"`, `"left"`,
+    /// `"f3"`), or a single letter or digit (`"w"`, `"3"`). For input scripts.
+    pub fn from_name(name: &str) -> Option<KeyCode> {
+        use KeyCode::*;
+        let n = name.trim();
+        let mut chars = n.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            if let Some(k) = Self::from_char(c) {
+                return Some(k);
+            }
+        }
+        Some(match n.to_ascii_lowercase().as_str() {
+            "a" => A,
+            "b" => B,
+            "c" => C,
+            "d" => D,
+            "e" => E,
+            "f" => F,
+            "g" => G,
+            "h" => H,
+            "i" => I,
+            "j" => J,
+            "k" => K,
+            "l" => L,
+            "m" => M,
+            "n" => N,
+            "o" => O,
+            "p" => P,
+            "q" => Q,
+            "r" => R,
+            "s" => S,
+            "t" => T,
+            "u" => U,
+            "v" => V,
+            "w" => W,
+            "x" => X,
+            "y" => Y,
+            "z" => Z,
+            "digit0" => Digit0,
+            "digit1" => Digit1,
+            "digit2" => Digit2,
+            "digit3" => Digit3,
+            "digit4" => Digit4,
+            "digit5" => Digit5,
+            "digit6" => Digit6,
+            "digit7" => Digit7,
+            "digit8" => Digit8,
+            "digit9" => Digit9,
+            "left" => Left,
+            "right" => Right,
+            "up" => Up,
+            "down" => Down,
+            "space" => Space,
+            "enter" => Enter,
+            "escape" => Escape,
+            "tab" => Tab,
+            "backspace" => Backspace,
+            "delete" => Delete,
+            "home" => Home,
+            "end" => End,
+            "pageup" => PageUp,
+            "pagedown" => PageDown,
+            "minus" => Minus,
+            "equal" => Equal,
+            "comma" => Comma,
+            "period" => Period,
+            "slash" => Slash,
+            "backslash" => Backslash,
+            "semicolon" => Semicolon,
+            "quote" => Quote,
+            "backquote" => Backquote,
+            "bracketleft" => BracketLeft,
+            "bracketright" => BracketRight,
+            "numpadadd" => NumpadAdd,
+            "numpadsubtract" => NumpadSubtract,
+            "numpadenter" => NumpadEnter,
+            "f1" => F1,
+            "f2" => F2,
+            "f3" => F3,
+            "f4" => F4,
+            "f5" => F5,
+            "f6" => F6,
+            "f7" => F7,
+            "f8" => F8,
+            "f9" => F9,
+            "f10" => F10,
+            "f11" => F11,
+            "f12" => F12,
+            "shift" => Shift,
+            "control" => Control,
+            "alt" => Alt,
+            "super" => Super,
+            "return" => Enter,
+            "esc" => Escape,
+            "ctrl" => Control,
+            "cmd" | "command" => Super,
+            "option" => Alt,
+            _ => return None,
+        })
+    }
+
     /// The letter key for `'a'..='z'` or `'A'..='Z'`, the digit key for `'0'..='9'`.
     pub fn from_char(c: char) -> Option<KeyCode> {
         const LETTERS: [KeyCode; 26] = {

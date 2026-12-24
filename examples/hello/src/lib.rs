@@ -151,6 +151,10 @@ impl Game for Hello {
         // World: the box, then the balls.
         frame.layer(art.tex, Cam::World);
         frame.rect(0.0, 0.0, W, H, art.white, Rgba::rgb(28, 32, 44));
+        // Name the box so input scripts can `tap box` and `PK_DUMP` lists it.
+        let a = self.cam.world_to_screen(V2::new(0.0, 0.0), ctx.screen);
+        let b = self.cam.world_to_screen(V2::new(W, H), ctx.screen);
+        frame.target("box", a.x, a.y, b.x - a.x, b.y - a.y).label = Some("Drop a ball".into());
         for b in &self.balls {
             frame.quad(b.pos.x, b.pos.y, b.r * 2.0, b.r * 2.0, art.disc, b.color);
         }
@@ -163,6 +167,11 @@ impl Game for Hello {
         art.font.draw_shadowed(frame, "PALMKILN", x, y, dot, Rgba::rgb(255, 214, 120));
         let line = format!("TAP TO DROP  BALLS: {}", self.balls.len());
         art.font.draw_shadowed(frame, &line, x, y + Font::height(dot) * 1.6, (dot * 0.6).round(), Rgba::rgb(220, 224, 232));
+    }
+
+    /// What `PK_DUMP` and live control's `dump` report about the game.
+    fn inspect(&self) -> Option<String> {
+        Some(format!("{{\"balls\":{},\"zoom\":{:.2}}}", self.balls.len(), self.cam.zoom))
     }
 
     fn suspend(&mut self) {

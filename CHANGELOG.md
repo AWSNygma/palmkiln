@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Driving a game: input scripts, targets, dumps, live control
+
+Nothing a game has to change. Captures of `hello`, `scene3d` and Deadwall's `laststand`, `battle` and `roster` are pixel-identical, windowed and headless.
+
+- `Frame::target(name, x, y, w, h)` (returns the `Target` to set `label`, `enabled`), `Frame::targets`, `find_target`; `Frame::texts` and `note_text` record text drawn (`Text::draw` and `Font::draw` record it when something reads it).
+- `Game::inspect(&self) -> Option<String>` (default `None`): the game's state as JSON for dumps.
+- `PK_INPUT` input scripts (`script` module: `parse`, `parse_command`, `Player`), by pixel, point or target name; deterministic on the fixed clock. `GestureRecognizer::set_clock` runs long presses and double taps on that clock. `KeyCode::from_name`.
+- `PK_CAPTURE_FRAME` takes a list and works on iOS too; `PK_CAPTURE_EVERY`; `PK_DUMP`.
+- `PK_CONTROL=stdin`: live control (step, run, pause, script commands, capture, dump, targets, frame, quit). `PK_HEADLESS` works with it, with no capture.
+- `PK_PERF=1`: a performance panel drawn by the engine (`Renderer::set_overlay`) and `[perf]` lines. `Renderer::stats()` (`RenderStats`: textures, texture bytes, draw calls).
+- `log` module (`PK_LOG=json`, levels, `PK_LOG_FILE`, panic hook); `json` module (`Json::parse`, `ObjWriter`); `testing` module (`compare`, `diff_image`, `assert_golden` with feature `png`, `PK_UPDATE_GOLDEN`).
+- `hello` names its box (`tap box`) and reports its balls from `inspect`.
+
 ### Physically based models (feature `pbr`, for Hivebreakers)
 
 Nothing a game has to change: without `pbr` the engine builds and draws as before (captures of `hello` and `scene3d`, with and without the feature, are byte-identical to `main`).

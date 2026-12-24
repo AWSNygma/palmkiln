@@ -8,6 +8,7 @@ It is built to be worked on by coding agents as well as people:
 
 - **An agent can check its own work.** `PK_CAPTURE` renders a chosen frame offscreen to a PNG and exits, on a fixed 60 Hz clock so the same frame number always shows the same picture. Agents look at the image instead of guessing.
 - **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen).
+- **An agent can play the game and read its state.** `PK_INPUT` replays taps, drags, pinches and keys on the fixed clock; the game names its buttons with `frame.target`, so scripts tap them by name; `PK_DUMP` writes the frame's targets, text and counts plus the game's own state (`Game::inspect`) as JSON; `PK_CONTROL=stdin` drives a running game command by command (step, tap, capture, dump). See [Driving a game](#driving-a-game).
 - **Captures need no window.** `PK_HEADLESS=1` with `PK_CAPTURE` runs the game with no window, display or event loop and writes the same PNG a windowed capture would, so agents can capture while the Mac is in use or locked.
 - **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
 - **One small codebase to read.** About 14,400 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
@@ -115,6 +116,10 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `ktx2` (feature `pbr`) | KTX2 textures: Zstandard supercompression, RGBA8, ASTC 4x4, BC7, RGB9E5, RGBA16F |
 | `image` | CPU RGBA image, anti-aliased SDF shapes (circles, ellipses, rounded rects, polygons, lines), shelf atlas packer, mip downsampling, PNG encoder, PNG decoder (feature `png`) |
 | `font` | 5x7 bitmap font baked into your atlas: measure, draw, centre, shadow |
+| `script`, `control` | Input scripts (`PK_INPUT`) and live control (`PK_CONTROL`): taps, drags, pinches, keys and typing on the fixed clock, by position or by target name |
+| `json` | A small JSON reader and writer (state dumps, string tables, sprite-sheet metadata) |
+| `log` | `log::info`/`warn`/`error`/`debug`, plain or one JSON line each (`PK_LOG=json`), panics included |
+| `testing` | Image comparison (`compare`, `diff_image`) and golden-image tests (`assert_golden`, feature `png`) |
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text) and `Mouse` for the Mac host |
 | `camera` | `Camera2D`: zoom, pan, zoom about a point, screen/world conversion |
@@ -286,6 +291,44 @@ Measured on an Apple silicon Mac (offscreen, `PK_GPU_TIMING=1` with a capture, 1
 | `flac` | `audio::Clip::from_flac` (WAV needs no feature) | claxon |
 | `pbr` | `model`, `anim`, `pbr`, `ktx2`, `Frame::pbr` (implies `gltf`) | ruzstd, bevy_mikktspace, astc-decode |
 
+## Driving a game
+
+Name what the player can tap, where you draw it, and say what state an agent should see:
+
+```rust
+// In Game::frame, beside the button's sprites (drawable pixels).
+frame.target("menu.play", x, y, w, h).label = Some("Play".into());
+
+// Game::inspect: the game's own state, as a JSON object.
+fn inspect(&self) -> Option<String> {
+    Some(format!("{{\"screen\":\"{}\",\"score\":{}}}", self.screen, self.score))
+}
+```
+
+Then an agent can play it without a person, headless, and get the same frames every run:
+
+```sh
+printf '30 tap menu.play\n+40 drag 900,500 300,500 20\n+30 pinch 850,400 1.5 15\n+20 key Space\n+10 type "Mark"\n' > /tmp/play.txt
+PK_HEADLESS=1 PK_MUTE=1 PK_INPUT=/tmp/play.txt PK_CAPTURE=/tmp/s.png PK_CAPTURE_FRAME=30,80,160 \
+  PK_DUMP=/tmp/s.json cargo run --release -p hello      # s-30.png, s-30.json, s-80.png, ...
+```
+
+Each command starts on a frame (`30`) or a number of frames after the last (`+40`). Points are drawable pixels (`400,220`), points (`200,110pt`) or a target's name. The commands are `tap`, `double`, `long P [secs]`, `drag A B [frames]`, `pinch P scale [frames]`, `key Name [frames]`, `type "text"`, `capture path`, `dump path`, `log text` and `quit` (see [`script.rs`](crates/palmkiln/src/script.rs)). A dump has the frame number, screen size, safe area, sprite, batch and draw counts, texture memory, GPU time, every target (name, rect, centre, label), every piece of text drawn and where, and the game's `inspect` JSON.
+
+Live control takes the same commands one line at a time and answers each with a `[control]` line:
+
+```sh
+PK_HEADLESS=1 PK_MUTE=1 PK_CONTROL=stdin target/release/hello
+step 30                  # [control] ok frame=30
+tap box                  # [control] ok queued for frame 31
+step 2                   # [control] ok frame=32
+dump                     # [control] {"frame":32,...,"game":{"balls":13,...}}
+capture /tmp/now.png     # [control] ok wrote /tmp/now.png frame=32
+quit
+```
+
+The game starts paused; it runs only on `step` (or `run` in a window), so an MCP server or agent loop can drive it frame by frame. `PK_PERF=1` adds a panel (fps, frame, game and GPU ms, sprites, draws, texture memory) and a `[perf]` line every 2 s and with each capture.
+
 ## Engine flags
 
 The engine reads these from the environment. The prefix is `PK` unless the game sets another with `configure` (Deadwall uses `SF`). Empty values count as unset, because the simulator launcher forwards every variable.
@@ -293,10 +336,17 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | Flag | Effect |
 |---|---|
 | `PK_CAPTURE=path.png` | Render one frame offscreen to a PNG, then exit (status 0, or 1 if writing failed) |
-| `PK_CAPTURE_FRAME=n` | Capture frame n (from 1) on a fixed 1/60 s clock; Mac only |
+| `PK_CAPTURE_FRAME=n` or `n,m,...` | Capture these frames (from 1) on a fixed 1/60 s clock; with more than one, `shot.png` becomes `shot-30.png`, `shot-60.png`, ... Exits after the last |
+| `PK_CAPTURE_EVERY=n` | With `PK_CAPTURE_FRAME`: also every n-th frame up to the last (a flip-book) |
+| `PK_DUMP=path.json` | With each capture, the frame and the game's state as JSON (named like the PNGs) |
+| `PK_INPUT=script.txt` | Play an input script (`-` reads stdin); turns on the fixed clock |
+| `PK_CONTROL=stdin` | Live control: commands on stdin, `[control]` replies on stdout; starts paused |
+| `PK_PERF=1` | Performance panel and `[perf]` lines |
+| `PK_LOG=json` (and `debug`, `warn`, `error`) | Log format and level for `palmkiln::log`; `PK_LOG_FILE=path` writes to a file |
+| `PK_UPDATE_GOLDEN=1` | `testing::assert_golden` rewrites golden images instead of comparing |
 | `PK_CAPTURE_AT=secs` | Capture after this many seconds of real time (default 20) |
 | `PK_CAPTURE_ISOLATE=1` | During a capture, ignore mouse and keyboard input to the window (Mac) |
-| `PK_HEADLESS=1` | With `PK_CAPTURE`: no window, display or event loop (Mac). Runs `PK_CAPTURE_FRAME` frames, or `PK_CAPTURE_AT` seconds' worth, on the fixed 1/60 s clock, drawing each offscreen; the PNG matches a windowed capture. `PK_HEADLESS=last` draws only the captured frame (faster; the renderer's read-backs, such as `scene_drawn`, then lag). Size from `PK_DEVICE`, else `PK_WINDOW`, else the game's window size, at 2 pixels per point |
+| `PK_HEADLESS=1` | With `PK_CAPTURE` or `PK_CONTROL`: no window, display or event loop (Mac). Runs `PK_CAPTURE_FRAME` frames, or `PK_CAPTURE_AT` seconds' worth, on the fixed 1/60 s clock, drawing each offscreen; the PNG matches a windowed capture. `PK_HEADLESS=last` draws only the captured frame (faster; the renderer's read-backs, such as `scene_drawn`, then lag). Size from `PK_DEVICE`, else `PK_WINDOW`, else the game's window size, at 2 pixels per point |
 | `PK_MUTE=1` | Don't open an audio device |
 | `PK_BENCH=secs` | Run in real time for this long after `PK_BENCH_WARMUP` seconds (default 2), print one `[bench] frames=… fps=… \| frame ms … \| game ms … \| render-cpu ms … \| gpu ms …` line and exit. On the Mac, presents without vsync |
 | `PK_BENCH_OFFSCREEN=1` | With `PK_BENCH`, draw into an offscreen texture instead of the window (works with the screen locked) |

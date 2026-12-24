@@ -134,6 +134,10 @@ impl Font {
 
     /// Draw text with its top-left at (x, y). Returns the end x.
     pub fn draw(&self, frame: &mut Frame, text: &str, x: f32, y: f32, dot: f32, color: Rgba) -> f32 {
+        // A drop shadow is drawn first in a darker colour; record the text once.
+        if color.0[0] != 0 || color.0[1] != 0 || color.0[2] != 0 {
+            frame.note_text(text, x, y, self.measure(text, dot), Self::height(dot));
+        }
         let mut cx = x;
         for c in text.chars() {
             if let Some(uv) = self.glyph(c) {

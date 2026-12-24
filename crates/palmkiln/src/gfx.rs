@@ -1,7 +1,7 @@
 //! wgpu (Metal on Apple) renderer. One pipeline, one instance buffer, one draw
 //! call per batch. 20k sprites cost a single 640 KB upload per frame.
 
-use crate::sprite::{Cam, CamUniform, Frame, Sprite, TexId};
+use crate::sprite::{Uv, Cam, CamUniform, Frame, Sprite, TexId};
 use crate::terrain;
 use std::sync::Arc;
 
@@ -58,8 +58,34 @@ struct Tex {
     h: u32,
 }
 
+/// What the renderer holds and drew (`Renderer::stats`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderStats {
+    /// Live textures (aliases of one texture counted once).
+    pub textures: u32,
+    /// Their memory, mip levels included.
+    pub texture_bytes: u64,
+    /// Sprite draw calls in the last frame drawn.
+    pub draws: u32,
+}
+
+/// The engine's own panel (`PK_PERF`), drawn over the frame with the 5x7 font.
+struct Overlay {
+    bind: wgpu::BindGroup,
+    font: crate::font::Font,
+    white: Uv,
+    cam: wgpu::Buffer,
+    cam_bind: wgpu::BindGroup,
+    instances: wgpu::Buffer,
+    cap: u64,
+    sprites: Vec<Sprite>,
+}
+
 pub struct Renderer {
     pub device: wgpu::Device,
+    /// Sprite draw calls in the last frame drawn (`stats`).
+    draws: std::cell::Cell<u32>,
+    overlay: Option<Overlay>,
     pub queue: wgpu::Queue,
     /// `None` for an offscreen renderer (`Renderer::offscreen`).
     surface: Option<wgpu::Surface<'static>>,
@@ -366,7 +392,7 @@ impl Renderer {
         .expect("no GPU adapter");
         let adapter_name = adapter.get_info().name;
         let bench = crate::platform::engine_env("BENCH").is_some();
-        let timing = crate::platform::engine_env("GPU_TIMING").is_some() || bench;
+        let timing = crate::platform::engine_env("GPU_TIMING").is_some() || crate::platform::engine_env("PERF").is_some() || bench;
         let has_timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let timing = timing && has_timestamps;
         // With 3D, timestamps are requested whenever the GPU has them, so a game can turn on
@@ -597,6 +623,8 @@ impl Renderer {
             #[cfg(feature = "pbr")]
             backdrops,
             timer,
+            draws: std::cell::Cell::new(0),
+            overlay: None,
             offscreen,
             #[cfg(feature = "3d")]
             r3d: None,
@@ -1723,6 +1751,110 @@ impl Renderer {
     }
 
     /// A new encoder holding this frame's uploads: sprites, cameras, terrain uniform.
+    /// Texture memory and the last frame's draw calls.
+    pub fn stats(&self) -> RenderStats {
+        let mut seen: Vec<*const wgpu::Texture> = Vec::new();
+        let (mut textures, mut bytes) = (0u32, 0u64);
+        for t in self.textures.iter().flatten() {
+            let ptr = Arc::as_ptr(&t.texture);
+            if seen.contains(&ptr) {
+                continue;
+            }
+            seen.push(ptr);
+            textures += 1;
+            let (mut w, mut h) = (t.w as u64, t.h as u64);
+            for _ in 0..t.texture.mip_level_count() {
+                bytes += w * h * 4;
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+            }
+        }
+        RenderStats { textures, texture_bytes: bytes, draws: self.draws.get() }
+    }
+
+    /// Lines of text the engine draws in a panel at the top left of every frame, over the
+    /// game (`PK_PERF` uses it). An empty slice removes the panel.
+    pub fn set_overlay(&mut self, lines: &[String]) {
+        if lines.is_empty() {
+            if let Some(o) = self.overlay.as_mut() {
+                o.sprites.clear();
+            }
+            return;
+        }
+        if self.overlay.is_none() {
+            self.overlay = Some(self.make_overlay());
+        }
+        let ppp = (self.config.height as f32 / 400.0).clamp(1.0, 3.0).round();
+        let o = self.overlay.as_mut().expect("overlay");
+        o.sprites.clear();
+        let dot = 2.0 * ppp;
+        let lh = crate::font::GLYPH_H * dot * 1.4;
+        let w = lines.iter().map(|l| o.font.measure(l, dot)).fold(0.0, f32::max);
+        let pad = 6.0 * ppp;
+        // Top right, clear of the game's own title and HUD, which usually start top left.
+        let bw = w + pad * 2.0;
+        let (x0, y0) = (self.config.width as f32 - bw - 8.0 * ppp, 8.0 * ppp);
+        let bh = lh * lines.len() as f32 + pad * 2.0 - (lh - crate::font::GLYPH_H * dot);
+        o.sprites.push(Sprite { pos: [x0 + bw * 0.5, y0 + bh * 0.5], size: [bw, bh], uv: o.white.0, color: [0, 0, 0, 170], rot: 0.0 });
+        for (i, line) in lines.iter().enumerate() {
+            let mut cx = x0 + pad;
+            let y = y0 + pad + i as f32 * lh;
+            for c in line.chars() {
+                if let Some(uv) = o.font.glyph(c) {
+                    let (gw, gh) = (crate::font::GLYPH_W * dot, crate::font::GLYPH_H * dot);
+                    o.sprites.push(Sprite { pos: [cx.round() + gw * 0.5, y.round() + gh * 0.5], size: [gw, gh], uv: uv.0, color: [140, 255, 170, 255], rot: 0.0 });
+                }
+                cx += crate::font::ADVANCE * dot;
+            }
+        }
+    }
+
+    fn make_overlay(&mut self) -> Overlay {
+        let mut img = crate::image::Image::new(256, 128);
+        let mut packer = crate::image::ShelfPacker::new(256, 128);
+        let (wx, wy) = packer.alloc(4, 4).expect("overlay atlas");
+        img.rect(wx as f32, wy as f32, 4.0, 4.0, crate::image::Col(1.0, 1.0, 1.0, 1.0));
+        let font = crate::font::Font::bake(&mut img, &mut packer);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("overlay font"),
+            size: wgpu::Extent3d { width: 256, height: 128, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &img.data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: Some(128) },
+            wgpu::Extent3d { width: 256, height: 128, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&Default::default());
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("overlay font"),
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.nearest) },
+            ],
+        });
+        let cam = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay cam"),
+            size: std::mem::size_of::<CamUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cam_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("overlay cam"),
+            layout: &self.cam_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: cam.as_entire_binding() }],
+        });
+        let cap = 512;
+        Overlay { bind, font, white: Uv::from_px(wx + 1, wy + 1, 2, 2, 256, 128), cam, cam_bind, instances: Self::make_instances(&self.device, cap), cap, sprites: Vec::new() }
+    }
+
     fn upload(&mut self, frame: &Frame) -> wgpu::CommandEncoder {
         let n = frame.sprites.len() as u64;
         let render_world = frame.world;
@@ -1756,6 +1888,18 @@ impl Renderer {
         }
         #[cfg(feature = "pbr")]
         self.upload_pbr(frame, &mut enc);
+        if let Some(o) = self.overlay.as_mut() {
+            let n = o.sprites.len() as u64;
+            if n > o.cap {
+                o.cap = n.next_power_of_two();
+                o.instances = Self::make_instances(&self.device, o.cap);
+            }
+            let cam = crate::camera::ui_uniform(crate::input::V2::new(self.config.width as f32, self.config.height as f32));
+            upload(&mut self.belt, &mut enc, &o.cam, bytemuck::bytes_of(&cam));
+            if n > 0 {
+                upload(&mut self.belt, &mut enc, &o.instances, bytemuck::cast_slice(&o.sprites));
+            }
+        }
         self.belt.finish_and_recall_on_submit(&enc);
         enc
     }
@@ -1823,6 +1967,7 @@ impl Renderer {
     fn draw(&self, frame: &Frame, view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder, timed: bool) {
         let n = (frame.sprites.len() as u64).min(self.capacity);
         let timer = if timed { self.timer.as_ref() } else { None };
+        let mut draws = 0u32;
         // The 3D scene renders into its own targets first; its finished image is then the
         // first draw of the main pass.
         #[cfg(feature = "3d")]
@@ -1929,8 +2074,18 @@ impl Renderer {
                     cur_tex = Some(b.tex);
                 }
                 pass.draw(0..4, b.start..end);
+                draws += 1;
+            }
+            if let Some(o) = self.overlay.as_ref().filter(|o| !o.sprites.is_empty()) {
+                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &o.cam_bind, &[]);
+                pass.set_bind_group(1, &o.bind, &[]);
+                pass.set_vertex_buffer(0, o.instances.slice(..));
+                pass.draw(0..4, 0..o.sprites.len() as u32);
             }
         }
+        self.draws.set(draws);
     }
 }
 

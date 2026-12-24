@@ -106,17 +106,8 @@ fn run_headless<G: Game>(game: G) -> ! {
         (None, WindowSize::Pixels(w, h)) => (w, h, HEADLESS_PPP),
         (None, WindowSize::Points(w, h)) => ((w * HEADLESS_PPP as f64).round() as u32, (h * HEADLESS_PPP as f64).round() as u32, HEADLESS_PPP),
     };
-    let frames = match crate::platform::engine_env("CAPTURE_FRAME") {
-        Some(v) => v.parse::<u64>().ok().filter(|&f| f > 0).unwrap_or_else(|| {
-            eprintln!("[capture] PK_CAPTURE_FRAME={v}: expected a frame number from 1");
-            std::process::exit(2);
-        }),
-        None => {
-            let at: f64 = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).filter(|s: &f64| (0.0..=3600.0).contains(s)).unwrap_or(20.0);
-            ((at * 60.0).ceil() as u64).max(1)
-        }
-    };
     let mut core = Core::new(Box::new(game), ppp);
+    let frames = core.headless_frames();
     if let Some(d) = device {
         let [l, t, r, b] = d.safe;
         core.safe = Insets { left: l * ppp, top: t * ppp, right: r * ppp, bottom: b * ppp };
@@ -124,7 +115,8 @@ fn run_headless<G: Game>(game: G) -> ! {
         core.safe = Insets { left: 59.0 * ppp, top: 0.0, right: 59.0 * ppp, bottom: 21.0 * ppp };
     }
     core.gfx = Some(Renderer::offscreen(w, h));
-    println!("[capture] headless {w}x{h} ppp={ppp} frames={frames} draw={}", if draw_all { "all" } else { "last" });
+    let shown = if frames == u64::MAX { "live".to_string() } else { frames.to_string() };
+    println!("[capture] headless {w}x{h} ppp={ppp} frames={shown} draw={}", if draw_all { "all" } else { "last" });
     core.run_headless(frames, draw_all)
 }
 
@@ -510,8 +502,8 @@ impl ApplicationHandler for Host {
 
 pub fn run<G: Game>(title: &str, game: G) {
     if crate::platform::engine_env("HEADLESS").is_some() {
-        if crate::platform::engine_env("CAPTURE").is_none() {
-            eprintln!("[capture] {0}_HEADLESS needs {0}_CAPTURE=path.png", crate::platform::config().env_prefix);
+        if crate::platform::engine_env("CAPTURE").is_none() && crate::platform::engine_env("CONTROL").is_none() {
+            eprintln!("[capture] {0}_HEADLESS needs {0}_CAPTURE=path.png or {0}_CONTROL=stdin", crate::platform::config().env_prefix);
             std::process::exit(2);
         }
         run_headless(game);

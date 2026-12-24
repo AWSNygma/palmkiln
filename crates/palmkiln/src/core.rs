@@ -66,6 +66,70 @@ pub trait Game: 'static {
     fn suspend(&mut self) {}
     /// App became active again.
     fn resume(&mut self) {}
+    /// The game's own state as JSON (an object), for `PK_DUMP` and live control's `dump`:
+    /// what an agent needs to check a run, such as the screen, score or selection. `None`
+    /// (the default) leaves it out.
+    fn inspect(&self) -> Option<String> {
+        None
+    }
+}
+
+/// `PK_CAPTURE` with `PK_CAPTURE_FRAME=30` (or `30,60,120`, or `PK_CAPTURE_EVERY=10` up to
+/// the last): which frames to write, and where.
+struct CapturePlan {
+    frames: Vec<u64>,
+    path: String,
+    dump: Option<String>,
+}
+
+impl CapturePlan {
+    fn from_env(path: String) -> Option<CapturePlan> {
+        let list = crate::platform::engine_env("CAPTURE_FRAME")?;
+        let mut frames: Vec<u64> = list
+            .split(',')
+            .map(|v| {
+                let f = v.trim().parse::<u64>().unwrap_or_else(|_| panic!("invalid PK_CAPTURE_FRAME: '{list}'"));
+                assert!(f > 0, "PK_CAPTURE_FRAME starts at 1");
+                f
+            })
+            .collect();
+        if let Some(every) = crate::platform::engine_env("CAPTURE_EVERY").and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0) {
+            let last = *frames.iter().max().expect("a frame");
+            frames.extend((1..=last / every).map(|k| k * every));
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        Some(CapturePlan { frames, path, dump: crate::platform::engine_env("DUMP") })
+    }
+
+    fn last(&self) -> u64 {
+        *self.frames.last().expect("a frame")
+    }
+
+    /// With several frames, `shot.png` becomes `shot-30.png`, `shot-60.png`, ...
+    fn path_for(&self, base: &str, frame: u64) -> String {
+        if self.frames.len() < 2 {
+            return base.to_string();
+        }
+        let p = std::path::Path::new(base);
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let name = match p.extension() {
+            Some(e) => format!("{stem}-{frame}.{}", e.to_string_lossy()),
+            None => format!("{stem}-{frame}"),
+        };
+        p.with_file_name(name).to_string_lossy().to_string()
+    }
+}
+
+/// `PK_PERF=1`: an on-screen panel and a `[perf]` line on stdout every 2 s.
+struct Perf {
+    last: Option<Instant>,
+    printed: Option<Instant>,
+    /// The latest `[perf]` line (printed every 2 s and with each capture).
+    line: String,
+    fps: f32,
+    frame_ms: f32,
+    game_ms: f32,
 }
 
 pub struct Core {
@@ -84,19 +148,43 @@ pub struct Core {
     last_display: Option<f64>,
     initialized: bool,
     scratch: Vec<Gesture>,
+    /// The previous frame's targets, for input scripts that tap by name.
+    last_targets: Vec<crate::sprite::Target>,
     /// `PK_CAPTURE` path and `PK_CAPTURE_AT` seconds, read once (not every frame).
     capture: Option<(String, f32)>,
+    /// `PK_CAPTURE_FRAME`: frames to capture on the fixed clock.
+    plan: Option<CapturePlan>,
+    /// `PK_INPUT` and live-control commands.
+    player: Option<crate::script::Player>,
+    control: Option<crate::control::Control>,
+    perf: Option<Perf>,
+    /// Frames run so far; the frame being run is `index + 1`.
+    index: u64,
+    /// Fixed 1/60 s clock (captures by frame, input scripts, live control).
+    fixed: bool,
     /// `PK_BENCH=seconds`: frame-time statistics, then exit.
     bench: Option<Bench>,
-
-    #[cfg(target_os = "macos")]
-    capture_frame: Option<u64>,
-    #[cfg(target_os = "macos")]
-    capture_index: u64,
 }
 
 impl Core {
     pub fn new(game: Box<dyn Game>, ppp: f32) -> Core {
+        crate::log::install();
+        let capture_path = crate::platform::engine_env("CAPTURE");
+        let plan = capture_path.clone().and_then(CapturePlan::from_env);
+        let player = crate::platform::engine_env("INPUT").map(|src| {
+            let text = if src == "-" {
+                let mut s = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
+                s
+            } else {
+                std::fs::read_to_string(&src).unwrap_or_else(|e| panic!("PK_INPUT={src}: {e}"))
+            };
+            let cmds = crate::script::parse(&text).unwrap_or_else(|e| panic!("PK_INPUT={src}: {e}"));
+            println!("[script] {} commands from {src}", cmds.len());
+            crate::script::Player::new(cmds)
+        });
+        let control = crate::control::Control::from_env();
+        let fixed = plan.is_some() || player.is_some() || control.is_some();
         Core {
             game,
             gfx: None,
@@ -112,26 +200,33 @@ impl Core {
             last_display: None,
             initialized: false,
             scratch: Vec::new(),
-            capture: crate::platform::engine_env("CAPTURE").map(|path| {
+            last_targets: Vec::new(),
+            capture: capture_path.map(|path| {
                 let at = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).unwrap_or(20.0);
                 (path, at)
             }),
+            plan,
+            player,
+            control,
+            perf: crate::platform::engine_env("PERF").map(|_| Perf { last: None, printed: None, line: String::new(), fps: 0.0, frame_ms: 0.0, game_ms: 0.0 }),
+            index: 0,
+            fixed,
             bench: Bench::from_env(),
-
-            #[cfg(target_os = "macos")]
-            capture_frame: if crate::platform::engine_env("CAPTURE").is_some() {
-                crate::platform::engine_env("CAPTURE_FRAME").map(|v| {
-                    let frame = v.parse::<u64>().expect("invalid PK_CAPTURE_FRAME");
-                    assert!(frame > 0, "PK_CAPTURE_FRAME starts at 1");
-                    frame
-                })
-            } else {
-                None
-            },
-
-            #[cfg(target_os = "macos")]
-            capture_index: 0,
         }
+    }
+
+    /// Frames a headless run takes: the last frame to capture, `PK_CAPTURE_AT` seconds'
+    /// worth, or no limit under live control.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn headless_frames(&self) -> u64 {
+        if let Some(p) = &self.plan {
+            return p.last();
+        }
+        if self.control.is_some() {
+            return u64::MAX;
+        }
+        let at = self.capture.as_ref().map_or(20.0, |c| c.1).clamp(0.0, 3600.0);
+        ((at as f64 * 60.0).ceil() as u64).max(1)
     }
 
     /// Reset the frame clock (after resuming from background).
@@ -151,16 +246,30 @@ impl Core {
         self.tick_at((display > 0.0).then_some(display));
     }
 
-    /// Headless capture (Mac): step the game `frames` times on the fixed 1/60 s clock with
-    /// no window and capture the last. `draw_all` draws every frame offscreen, as a window
-    /// would, so what the game reads back from the renderer (`scene_drawn`, GPU times)
-    /// matches; otherwise only the captured frame is drawn. Never returns.
+    /// Headless (Mac): step the game `frames` times on the fixed 1/60 s clock with no
+    /// window. `draw_all` draws every frame offscreen, as a window would, so what the game
+    /// reads back from the renderer (`scene_drawn`, GPU times) matches; otherwise only
+    /// captured frames are drawn. Never returns: the capture or `quit` exits.
     #[cfg(target_os = "macos")]
     pub(crate) fn run_headless(&mut self, frames: u64, draw_all: bool) -> ! {
-        self.capture_frame = Some(frames.max(1));
+        self.fixed = true;
+        if let Some(c) = self.control.as_mut() {
+            c.headless = true;
+        }
+        // `PK_CAPTURE_AT` becomes a frame count on the fixed clock.
+        if self.plan.is_none() && self.control.is_none() {
+            if let Some((path, _)) = self.capture.clone() {
+                self.plan = Some(CapturePlan { frames: vec![frames], path, dump: crate::platform::engine_env("DUMP") });
+            }
+        }
         loop {
-            let last = self.capture_index + 1 >= frames;
-            self.step(None, draw_all || last);
+            let next = self.index + 1;
+            let wanted = self.plan.as_ref().is_some_and(|p| p.frames.contains(&next));
+            self.step(None, draw_all || wanted || self.control.is_some());
+            if self.index >= frames && self.control.is_none() {
+                // An input script that never quits and no capture left: stop.
+                std::process::exit(0);
+            }
         }
     }
 
@@ -168,9 +277,19 @@ impl Core {
         self.step(display, true);
     }
 
-    /// One frame: `Game::frame`, then (if `render`) draw it.
+    /// One frame: input scripts, `Game::frame`, then (if `render`) draw it, then captures,
+    /// dumps and live-control replies.
     fn step(&mut self, display: Option<f64>, render: bool) {
-        let Some(gfx) = self.gfx.as_mut() else { return };
+        if self.gfx.is_none() {
+            return;
+        }
+        if !self.poll_control() {
+            // Paused under live control: show the last frame again (keeps the window paced).
+            if let Some(g) = self.gfx.as_mut() {
+                g.render(&self.frame);
+            }
+            return;
+        }
         let now = Instant::now();
         let measured = now.duration_since(self.last).as_secs_f32();
         let dt = match (display, self.last_display) {
@@ -181,15 +300,23 @@ impl Core {
         if display.is_some() {
             self.last_display = display;
         }
-
-        #[cfg(target_os = "macos")]
-        let dt = if self.capture_frame.is_some() {
-            1.0 / 60.0
-        } else {
-            dt
-        };
-
+        let dt = if self.fixed { 1.0 / 60.0 } else { dt };
         self.last = now;
+        let n = self.index + 1;
+        crate::log::set_frame(n);
+        if self.fixed {
+            self.gestures.set_clock(Some(n as f64 / 60.0));
+        }
+        let mut after = Vec::new();
+        if let Some(p) = self.player.as_mut() {
+            after = p.apply(n, self.ppp, &self.last_targets, &mut self.gestures, &mut self.keyboard, &mut self.keys);
+            for e in p.errors.drain(..) {
+                eprintln!("[script] frame={n} {e}");
+            }
+        }
+
+        let recording = self.recording();
+        let Some(gfx) = self.gfx.as_mut() else { return };
         self.gestures.update();
         std::mem::swap(&mut self.scratch, &mut self.gestures.out);
         let keys = std::mem::take(&mut self.keys);
@@ -213,68 +340,281 @@ impl Core {
             self.game.init(&mut ctx);
             self.initialized = true;
         }
+        std::mem::swap(&mut self.last_targets, &mut self.frame.targets);
         self.frame.reset();
+        self.frame.record_text = recording;
         let t0 = Instant::now();
         self.game.frame(&mut ctx, &mut self.frame);
         let t1 = Instant::now();
+        if let Some(p) = self.perf.as_mut() {
+            p.update(now, (t1 - t0).as_secs_f32(), ctx.gfx, &self.frame);
+        }
         let shown = render && ctx.gfx.render(&self.frame);
         if let Some(b) = self.bench.as_mut() {
             let render = t1.elapsed().as_secs_f32();
             b.skipped += !shown as u32;
             b.record(now, (t1 - t0).as_secs_f32(), render, ctx.gfx, self.frame.sprites.len());
         }
+        self.index = n;
+        // The targets drawn this frame are what the next frame's script taps.
+        self.last_targets.clear();
+        self.last_targets.extend(self.frame.targets.iter().cloned());
 
-        #[cfg(target_os = "macos")]
-        {
-            self.capture_index += 1;
+        for a in after {
+            match a {
+                crate::script::After::Capture(p) => {
+                    self.write_png(&p);
+                }
+                crate::script::After::Dump(p) => self.write_dump(&p),
+                crate::script::After::Quit => {
+                    println!("[script] quit at frame {n}");
+                    std::process::exit(0);
+                }
+            }
         }
-
         self.capture_if_due();
+        if let Some(c) = self.control.as_mut() {
+            c.after_frame(n);
+        }
         self.scratch.clear();
         self.keyboard.end_frame();
         self.mouse.end_frame();
     }
 
-    /// `PK_CAPTURE=path [PK_CAPTURE_AT=seconds]`: write one offscreen frame
-    /// as a PNG once the app has run that long (default 20 s), then exit.
-    fn capture_if_due(&mut self) {
-        use std::sync::OnceLock;
-        static START: OnceLock<Instant> = OnceLock::new();
-        let start = *START.get_or_init(Instant::now);
-        let Some((path, at)) = &self.capture else { return };
-        let at = *at;
-        #[cfg(target_os = "macos")]
-        let due = match self.capture_frame {
-            Some(target) => self.capture_index == target,
-            None => start.elapsed().as_secs_f32() >= at,
-        };
+    /// Text and targets are recorded when something reads them.
+    fn recording(&self) -> bool {
+        self.control.is_some() || self.player.is_some() || crate::platform::engine_env("DUMP").is_some()
+    }
 
-        #[cfg(not(target_os = "macos"))]
-        let due = start.elapsed().as_secs_f32() >= at;
-
-        if !due {
-            return;
+    /// The frame as JSON: size, counts, targets, text drawn, GPU time, the game's state.
+    pub fn dump_json(&mut self) -> String {
+        use crate::json::{write_num, ObjWriter};
+        let mut targets = String::from("[");
+        for (i, t) in self.frame.targets.iter().enumerate() {
+            if i > 0 {
+                targets.push(',');
+            }
+            let mut w = ObjWriter::new(&mut targets);
+            w.str("name", &t.name);
+            let [cx, cy] = t.center();
+            w.raw("rect", &format!("[{},{},{},{}]", t.rect[0], t.rect[1], t.rect[2], t.rect[3])).raw("center", &format!("[{cx},{cy}]"));
+            if let Some(l) = &t.label {
+                w.str("label", l);
+            }
+            w.bool("enabled", t.enabled);
+            w.end();
         }
+        targets.push(']');
+        let mut texts = String::from("[");
+        for (i, t) in self.frame.texts.iter().enumerate() {
+            if i > 0 {
+                texts.push(',');
+            }
+            let mut w = ObjWriter::new(&mut texts);
+            w.str("text", &t.text).raw("rect", &format!("[{},{},{},{}]", t.rect[0], t.rect[1], t.rect[2], t.rect[3]));
+            w.end();
+        }
+        texts.push(']');
+        let mut s = String::new();
+        let mut w = ObjWriter::new(&mut s);
+        w.num("frame", self.index as f64).num("t", (self.index as f64 / 60.0 * 1000.0).round() / 1000.0).num("ppp", self.ppp as f64);
+        if let Some(g) = self.gfx.as_ref() {
+            let (sw, sh) = g.size();
+            w.raw("screen", &format!("[{sw},{sh}]"));
+            let st = g.stats();
+            w.num("textures", st.textures as f64).num("texture_bytes", st.texture_bytes as f64).num("draws", st.draws as f64);
+            if let Some(ms) = g.gpu_ms() {
+                w.num("gpu_ms", (ms as f64 * 1000.0).round() / 1000.0);
+            }
+        }
+        let si = self.safe;
+        w.raw("safe", &format!("[{},{},{},{}]", si.left, si.top, si.right, si.bottom));
+        w.num("sprites", self.frame.sprites.len() as f64).num("batches", self.frame.batches.len() as f64);
+        #[cfg(feature = "3d")]
+        if let Some(g) = self.gfx.as_ref() {
+            let (v, sh) = g.scene_drawn();
+            w.raw("scene_drawn", &format!("[{v},{sh}]"));
+        }
+        w.raw("targets", &targets).raw("texts", &texts);
+        match self.game.inspect() {
+            Some(j) if crate::json::Json::parse(&j).is_ok() => {
+                w.raw("game", &j);
+            }
+            Some(j) => {
+                w.str("game_invalid", &j);
+            }
+            None => {}
+        }
+        w.end();
+        let _ = write_num;
+        s
+    }
 
-        #[cfg(target_os = "macos")]
+    fn write_dump(&mut self, path: &str) {
+        let j = self.dump_json();
+        match std::fs::write(path, j + "\n") {
+            Ok(()) => println!("[dump] wrote {path}"),
+            Err(e) => eprintln!("[dump] failed {path}: {e}"),
+        }
+    }
+
+    /// Write the current frame as a PNG (it has already been drawn this frame).
+    pub(crate) fn write_png(&mut self, path: &str) -> bool {
+        if let Some(p) = &self.perf {
+            println!("{}", p.line);
+        }
         println!(
             "[capture] frame index={} fixed={} ppp={:.4} instances={} batches={}",
-            self.capture_index,
-            self.capture_frame.is_some(),
+            self.index,
+            self.fixed,
             self.ppp,
             self.frame.sprites.len(),
             self.frame.batches.len(),
         );
-        if let Some(gfx) = self.gfx.as_mut() {
-            match gfx.capture(&self.frame, std::path::Path::new(path)) {
-                Ok(()) => println!("[capture] wrote {path}"),
-                Err(e) => {
-                    eprintln!("[capture] failed {path}: {e}");
-                    std::process::exit(1);
-                }
+        let Some(gfx) = self.gfx.as_mut() else { return false };
+        match gfx.capture(&self.frame, std::path::Path::new(path)) {
+            Ok(()) => {
+                println!("[capture] wrote {path}");
+                true
+            }
+            Err(e) => {
+                eprintln!("[capture] failed {path}: {e}");
+                false
             }
         }
-        std::process::exit(0);
+    }
+
+    fn write_capture_and_exit(&mut self) -> ! {
+        let Some((path, _)) = self.capture.clone() else { std::process::exit(0) };
+        let ok = self.write_png(&path);
+        if let Some(d) = crate::platform::engine_env("DUMP") {
+            self.write_dump(&d);
+        }
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    /// `PK_CAPTURE` by frame number (`PK_CAPTURE_FRAME`) or after `PK_CAPTURE_AT` seconds of
+    /// real time (default 20): write the PNG (and `PK_DUMP`), and exit after the last.
+    fn capture_if_due(&mut self) {
+        use std::sync::OnceLock;
+        static START: OnceLock<Instant> = OnceLock::new();
+        let start = *START.get_or_init(Instant::now);
+        if let Some(plan) = &self.plan {
+            let n = self.index;
+            if !plan.frames.contains(&n) {
+                return;
+            }
+            let (png, dump, last) = (plan.path_for(&plan.path, n), plan.dump.as_ref().map(|d| plan.path_for(d, n)), n == plan.last());
+            let ok = self.write_png(&png);
+            if let Some(d) = dump {
+                self.write_dump(&d);
+            }
+            if !ok {
+                std::process::exit(1);
+            }
+            if last && self.control.is_none() {
+                std::process::exit(0);
+            }
+            return;
+        }
+        let Some((_, at)) = &self.capture else { return };
+        if self.control.is_none() && start.elapsed().as_secs_f32() >= *at {
+            self.write_capture_and_exit();
+        }
+    }
+
+    /// Live control: handle waiting commands; false while paused (no frame to run).
+    fn poll_control(&mut self) -> bool {
+        loop {
+            let Some(c) = self.control.as_mut() else { return true };
+            // A `step` runs to the end before the next command is read, so commands take
+            // effect in the order they were sent.
+            if c.steps > 0 {
+                c.steps -= 1;
+                c.ack = c.steps == 0;
+                return true;
+            }
+            if c.running {
+                if let Some(line) = c.try_recv() {
+                    self.control_command(&line);
+                    continue;
+                }
+                return true;
+            }
+            let line = if c.headless { c.recv() } else { c.try_recv() };
+            match line {
+                Some(l) => self.control_command(&l),
+                None => return false,
+            }
+        }
+    }
+
+    fn control_command(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        let reply = |m: &str| println!("[control] {m}");
+        match verb {
+            "step" => {
+                let n = rest.parse::<u64>().unwrap_or(1).max(1);
+                if let Some(c) = self.control.as_mut() {
+                    c.steps += n;
+                }
+            }
+            "run" => {
+                if let Some(c) = self.control.as_mut() {
+                    c.running = true;
+                }
+                reply(&format!("ok running frame={}", self.index));
+            }
+            "pause" => {
+                if let Some(c) = self.control.as_mut() {
+                    c.running = false;
+                    c.steps = 0;
+                }
+                reply(&format!("ok paused frame={}", self.index));
+            }
+            "frame" => reply(&format!("ok frame={}", self.index)),
+            "capture" if !rest.is_empty() => {
+                let path = rest.trim_matches('"').to_string();
+                if self.write_png(&path) {
+                    reply(&format!("ok wrote {path} frame={}", self.index));
+                } else {
+                    reply(&format!("error capture failed {path}"));
+                }
+            }
+            "dump" => {
+                let j = self.dump_json();
+                if rest.is_empty() || rest == "-" {
+                    reply(&j);
+                } else {
+                    let path = rest.trim_matches('"');
+                    match std::fs::write(path, j + "\n") {
+                        Ok(()) => reply(&format!("ok wrote {path} frame={}", self.index)),
+                        Err(e) => reply(&format!("error {path}: {e}")),
+                    }
+                }
+            }
+            "targets" => {
+                let names: Vec<String> = self.frame.targets.iter().map(|t| t.name.clone()).collect();
+                reply(&format!("ok {}", names.join(" ")));
+            }
+            "quit" | "exit" => {
+                reply("ok quit");
+                std::process::exit(0);
+            }
+            _ => match crate::script::parse_command(line) {
+                Ok(cmd) => {
+                    let at = self.index + 1;
+                    self.player.get_or_insert_with(|| crate::script::Player::new(Vec::new())).push(at, cmd);
+                    reply(&format!("ok queued for frame {at}"));
+                }
+                Err(e) => reply(&format!("error {e}")),
+            },
+        }
     }
 
     pub fn suspend(&mut self) {
@@ -284,6 +624,35 @@ impl Core {
     pub fn resume(&mut self) {
         self.reset_clock();
         self.game.resume();
+    }
+}
+
+impl Perf {
+    fn update(&mut self, now: Instant, game: f32, gfx: &mut Renderer, frame: &Frame) {
+        // Real time between frames, smoothed over about 20 frames (on a fixed clock this is
+        // how fast the machine runs the game, not 60).
+        if let Some(last) = self.last {
+            let ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            self.frame_ms = if self.frame_ms == 0.0 { ms } else { self.frame_ms * 0.95 + ms * 0.05 };
+            self.fps = if self.frame_ms > 0.0 { 1000.0 / self.frame_ms } else { 0.0 };
+        }
+        self.last = Some(now);
+        let g = game * 1000.0;
+        self.game_ms = if self.game_ms == 0.0 { g } else { self.game_ms * 0.95 + g * 0.05 };
+        let st = gfx.stats();
+        let gpu = gfx.gpu_ms().map_or("-".to_string(), |m| format!("{m:.2}"));
+        let lines = [
+            format!("FPS {:.0}  FRAME {:.2} MS", self.fps, self.frame_ms),
+            format!("GAME {:.2} MS  GPU {gpu} MS", self.game_ms),
+            format!("SPRITES {}  BATCHES {}  DRAWS {}", frame.sprites.len(), frame.batches.len(), st.draws),
+            format!("TEXTURES {}  {:.1} MB", st.textures, st.texture_bytes as f64 / 1048576.0),
+        ];
+        self.line = format!("[perf] frame={} fps={:.1} frame_ms={:.2} game_ms={:.2} gpu_ms={gpu} sprites={} batches={} draws={} textures={} texture_mb={:.1}", crate::log::frame(), self.fps, self.frame_ms, self.game_ms, frame.sprites.len(), frame.batches.len(), st.draws, st.textures, st.texture_bytes as f64 / 1048576.0);
+        if self.printed.is_none_or(|t| now.duration_since(t).as_secs_f32() >= 2.0) {
+            self.printed = Some(now);
+            println!("{}", self.line);
+        }
+        gfx.set_overlay(&lines);
     }
 }
 
