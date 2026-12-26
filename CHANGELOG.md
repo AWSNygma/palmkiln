@@ -29,7 +29,11 @@ Fixed:
 - **Music streams:** an empty or broken file set to loop no longer keeps a CPU core busy; the decoder wakes a quarter as often; `finished` no longer waits forever in muted runs.
 - **KTX2:** sizes in the file are checked before memory is taken for them.
 - **HTTP:** `forget` can't miss a result that arrives at the same moment.
-- **Physics:** a body added, or asleep and pushed, froze where it was for good if a `ray` or `bodies_at` came before the next step. `World::raw` counts as a change, so the next query sees what was done with it.
+- **Physics:** a `ray` or `bodies_at` between adding, pushing or removing bodies and the next step left them frozen: new ones never fell, and ones asleep on a removed floor never woke. Queries now only update their own tree. `rope` and `spring` to a removed body, and polygons of one point, no longer panic. `World::raw` counts as a change.
+- **Collisions:** a circle moved to where `sweep_circle_rect` said it hits can slide along or leave (every sweep after it hit again at 0); `ray_rect` from an edge likewise; `separate_rects` separates rectangles that lie inside or across each other; `SpatialHash::remove` frees empty cells.
+- **Synthesis:** `synth::add_tone` stays in tune on long sounds (440 Hz was 433 Hz after ten seconds). Sounds made with it change slightly.
+- **Toolkit:** `CameraRig::view_rect`, for drawing a tile map without bare edges in a shake; flow fields past enormous costs don't send units back and forth; `Timer::ticks` over a long time returns.
+- **Gestures:** a second finger landing sends `Cancel` for a first that hadn't moved yet, as documented.
 - **PBR:** posed models are culled by where the pose puts them; two nodes can draw one mesh with different skins; faded cut-out materials keep their holes and shadows; HDR skies with a sun brighter than 65,504 work; height fog reaches particles and decals; a `Model` from before `configure_pbr` never draws a newer one; `opacity` 0 draws nothing.
 - **3D:** `Scene::look` straight down works; `MeshData::append` with a mirror keeps faces outward; groups and LODs of a destroyed mesh draw nothing rather than the mesh that took its slot.
 - **UI:** a button held for more than a third of a second still clicks; the first arrow or Enter after a touch only shows the focus; a list doesn't fling after the finger rests; an empty slider range doesn't panic; the caret follows trailing spaces in TrueType fields; `list` shows `##` in items.

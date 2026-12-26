@@ -180,9 +180,8 @@ impl GestureRecognizer {
                 self.out.push(Gesture::Down { pos: p });
             }
             State::Pending { id: first, .. } | State::LongHeld { id: first, .. } | State::Dragging { id: first, .. } => {
-                if matches!(self.state, State::Dragging { .. } | State::LongHeld { .. }) {
-                    self.out.push(Gesture::Cancel);
-                }
+                // Also from `Pending`: the game has had `Down` and may show a button pressed.
+                self.out.push(Gesture::Cancel);
                 let a = self.pos(first).unwrap_or(p);
                 self.state = State::Pinching { a: first, b: id, center: (a + p) * 0.5, dist: a.dist(p).max(1.0), angle: angle(a, p) };
             }

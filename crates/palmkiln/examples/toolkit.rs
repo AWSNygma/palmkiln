@@ -141,7 +141,7 @@ impl Game for Toolkit {
         frame.world = self.rig.uniform(&self.cam, ctx.screen);
         frame.ui = ui_uniform(ctx.screen);
         frame.layer(art.tex, Cam::World);
-        self.map.draw(frame, &art.tiles, &self.cam, ctx.screen);
+        self.map.draw_rect(frame, &art.tiles, self.rig.view_rect(&self.cam, ctx.screen));
         for w in self.path.windows(2) {
             let (a, b) = (V2::new(w[0].0 as f32 + 0.5, w[0].1 as f32 + 0.5), V2::new(w[1].0 as f32 + 0.5, w[1].1 as f32 + 0.5));
             frame.line(a.x, a.y, b.x, b.y, 0.12, art.white, Rgba::new(255, 230, 120, 200));

@@ -3,3 +3,4 @@
 **/ios/build/
 **/ios/*.xcodeproj/
 .DS_Store
+__pycache__/

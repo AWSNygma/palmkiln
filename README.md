@@ -462,7 +462,7 @@ if let Some(hit) = world.ray(eye, dir, 600.0) { /* hit.body, hit.point, hit.norm
 world.debug_draw(frame, white_uv, 2.0);                      // collider outlines
 ```
 
-Gravity points down the screen. Positions, sizes, velocities and impulses are in world units; masses stay in kilograms (`density` is kg per square metre), so spring stiffness (N/m) and damping (N·s/m) mean the same at any scale. Kinematic bodies follow `set_position`, push dynamic ones and trigger sensors, fixed ones included. Contacts that a ray or point query finds between steps, and `Stopped` contacts of removed bodies, arrive with the next step; `hinge`, `rope` and `spring` join bodies. `World::raw` is the whole Rapier world (in metres) for anything else. [`crates/palmkiln/examples/physics.rs`](crates/palmkiln/examples/physics.rs) drops crates and balls down ramps.
+Gravity points down the screen. Positions, sizes, velocities and impulses are in world units; masses stay in kilograms (`density` is kg per square metre), so spring stiffness (N/m) and damping (N·s/m) mean the same at any scale. Kinematic bodies follow `set_position`, push dynamic ones and trigger sensors, fixed ones included. `Stopped` contacts of removed bodies arrive with the next step; `hinge`, `rope` and `spring` join bodies. `World::raw` is the whole Rapier world (in metres) for anything else. [`crates/palmkiln/examples/physics.rs`](crates/palmkiln/examples/physics.rs) drops crates and balls down ramps.
 
 ## Video
 

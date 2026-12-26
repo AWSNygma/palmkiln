@@ -130,14 +130,13 @@ pub struct World {
     /// World units per metre.
     ppm: f32,
     contacts: Vec<Contact>,
-    /// Events Rapier reported since the last step (from queries' `refresh` too), turned
-    /// into `contacts` by the next step.
+    /// Events Rapier reports during a step, turned into `contacts` at its end.
     events: Events,
     /// `Stopped` contacts of bodies removed since the last step.
     removed: Vec<Contact>,
     /// Bodies changed since the broad phase last ran; queries update it first.
     dirty: bool,
-    /// Bodies added, moved or pushed since the last step, for `refresh`.
+    /// Bodies added or moved since `refresh` or the last step.
     touched: Vec<RigidBodyHandle>,
     /// The game had the Rapier world in its hands (`raw`): any body may have changed.
     all_touched: bool,
@@ -181,7 +180,8 @@ impl World {
             Shape::Capsule(h, r) => ColliderBuilder::capsule_y(((h - 2.0 * r) / k * 0.5).max(0.0), r / k),
             Shape::Polygon(pts) => {
                 let pts: Vec<Vector> = pts.iter().map(|p| v(*p, k)).collect();
-                ColliderBuilder::convex_hull(&pts).unwrap_or_else(|| ColliderBuilder::ball(0.01))
+                // (Fewer than two points would panic in there.)
+                (pts.len() > 2).then(|| ColliderBuilder::convex_hull(&pts)).flatten().unwrap_or_else(|| ColliderBuilder::ball(0.01))
             }
             Shape::Chain(pts) => ColliderBuilder::polyline(pts.iter().map(|p| v(*p, k)).collect(), None),
         };
@@ -238,8 +238,8 @@ impl World {
         }
     }
 
-    /// Contacts that started or stopped in the last step (including ones found by a query
-    /// after the step before, and `Stopped` for bodies removed since).
+    /// Contacts that started or stopped in the last step (including `Stopped` for bodies
+    /// removed since the one before).
     pub fn contacts(&self) -> &[Contact] {
         &self.contacts
     }
@@ -256,7 +256,6 @@ impl World {
         let k = self.ppm;
         if let Some(b) = self.w.bodies.get_mut(id.0) {
             b.set_linvel(v(vel, k), true);
-            self.touched.push(id.0);
         }
     }
 
@@ -265,7 +264,6 @@ impl World {
         let k = self.ppm;
         if let Some(b) = self.w.bodies.get_mut(id.0) {
             b.apply_impulse(v(impulse, k), true);
-            self.touched.push(id.0);
         }
     }
 
@@ -293,23 +291,28 @@ impl World {
     /// Bring the broad phase up to date after adding, moving or removing bodies outside a
     /// step (queries do this themselves).
     pub fn refresh(&mut self) {
-        if self.dirty {
-            // Keep what this finds for the next step's contacts.
-            self.w.detect_collisions(&(), &self.events);
-            self.dirty = false;
-            // That clears Rapier's list of changed bodies without telling its islands of
-            // them: a new body, or a sleeping one that was pushed, would stay where it is for
-            // good. `get_mut` lists them again for the step, and `wake_up` (which does nothing
-            // to bodies that are new or awake) does what a push asked for.
-            let touched: Vec<RigidBodyHandle> = if self.all_touched { self.w.bodies.iter().map(|b| b.0).collect() } else { std::mem::take(&mut self.touched) };
-            for &h in &touched {
-                if self.w.bodies.get_mut(h).is_some_and(|b| !b.is_sleeping()) {
-                    self.w.islands.wake_up(&mut self.w.bodies, h, false);
+        if !self.dirty {
+            return;
+        }
+        // Only the tree that queries read. Running Rapier's collision detection here would
+        // use up its lists of what changed without telling its islands, which decide what
+        // moves: new bodies would never fall, and ones asleep on a removed floor never wake.
+        self.w.bodies.propagate_modified_body_positions_to_colliders(&mut self.w.colliders);
+        let mut touched = std::mem::take(&mut self.touched);
+        if self.all_touched {
+            touched = self.w.bodies.iter().map(|b| b.0).collect();
+        }
+        for h in touched.drain(..) {
+            for &c in self.w.bodies.get(h).map_or(&[][..], |b| b.colliders()) {
+                let Some(aabb) = self.w.colliders.get(c).map(|c| c.compute_aabb()) else { continue };
+                if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                    self.w.broad_phase.set_aabb(&self.w.integration_parameters, c, aabb);
                 }
             }
-            // A query after another change, before the step, lists them once more.
-            self.touched = touched;
         }
+        self.touched = touched;
+        self.all_touched = false;
+        self.dirty = false;
     }
 
     /// The first body a ray from `origin` along `dir` hits within `max` world units.
@@ -343,18 +346,27 @@ impl World {
         Some(JointId(self.w.insert_impulse_joint(a.0, b.0, j)))
     }
 
-    /// A rope: the bodies' centres stay at most `length` apart.
+    /// Rapier panics in its next step on a joint to a body that isn't there.
+    fn join(&mut self, a: BodyId, b: BodyId, j: impl Into<GenericJoint>) -> JointId {
+        if self.w.bodies.get(a.0).is_none() || self.w.bodies.get(b.0).is_none() {
+            return JointId(ImpulseJointHandle::invalid());
+        }
+        JointId(self.w.insert_impulse_joint(a.0, b.0, j))
+    }
+
+    /// A rope: the bodies' centres stay at most `length` apart. Does nothing (and returns an
+    /// id that names no joint) if either body has been removed.
     pub fn rope(&mut self, a: BodyId, b: BodyId, length: f32) -> JointId {
         let j = RopeJointBuilder::new(length / self.ppm);
-        JointId(self.w.insert_impulse_joint(a.0, b.0, j))
+        self.join(a, b, j)
     }
 
     /// A spring between the centres, resting at `length` (world units), with `stiffness` in
     /// N/m and `damping` in N·s/m. Neither has a length in it once masses are in kilograms,
-    /// so they mean the same at any `pixels_per_metre`.
+    /// so they mean the same at any `pixels_per_metre`. Removed bodies are as in `rope`.
     pub fn spring(&mut self, a: BodyId, b: BodyId, length: f32, stiffness: f32, damping: f32) -> JointId {
         let j = SpringJointBuilder::new(length / self.ppm, stiffness, damping);
-        JointId(self.w.insert_impulse_joint(a.0, b.0, j))
+        self.join(a, b, j)
     }
 
     pub fn remove_joint(&mut self, j: JointId) {
@@ -509,6 +521,33 @@ mod tests {
             w.step(1.0 / 60.0);
         }
         assert!(w.position(BodyId(h)).unwrap().0.y > 20.0);
+        // A ball added touching a floor, both after the first step: it rests there.
+        let mut w = World::new(50.0);
+        w.step(1.0 / 60.0);
+        let floor = w.add(&Body::fixed(Shape::Box(400.0, 20.0), V2::new(0.0, 100.0)));
+        let c = w.add(&Body::dynamic(Shape::Box(20.0, 20.0), V2::new(0.0, 80.1)));
+        assert_eq!(w.bodies_at(V2::new(0.0, 80.0)), [c], "found before any step");
+        let mut landed = false;
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+            landed |= w.contacts().iter().any(|c| c.started);
+            w.bodies_at(V2::new(0.0, 0.0));
+        }
+        assert!(landed && (w.position(c).unwrap().0.y - 80.0).abs() < 1.0);
+        // The floor goes, with a query before the step: the sleeping box still falls.
+        w.remove(floor);
+        assert!(w.bodies_at(V2::new(0.0, 100.0)).is_empty());
+        for _ in 0..60 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.position(c).unwrap().0.y > 150.0, "it falls: {:?}", w.position(c));
+        // A joint to a removed body, and a polygon without corners, are harmless.
+        w.remove(c);
+        let d = w.add(&Body::dynamic(Shape::Polygon(vec![V2::default()]), V2::default()));
+        let j = w.rope(d, c, 10.0);
+        w.spring(c, d, 10.0, 1.0, 1.0);
+        w.step(1.0 / 60.0);
+        w.remove_joint(j);
         // And one asleep, pushed, then a query.
         let mut w = World::new(50.0);
         w.set_gravity(V2::default());

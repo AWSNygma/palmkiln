@@ -156,6 +156,8 @@ impl Grid {
                 open.push(Node { f: 0.0, cell: g });
             }
         }
+        // The cell each one was reached from.
+        let mut from = vec![(0i8, 0i8); n];
         let mut nb = Vec::with_capacity(8);
         while let Some(Node { f, cell }) = open.pop() {
             let ci = self.idx(cell.0, cell.1);
@@ -171,6 +173,7 @@ impl Grid {
                 let d = f + step;
                 if d < dist[ni] {
                     dist[ni] = d;
+                    from[ni] = ((cell.0 - next.0) as i8, (cell.1 - next.1) as i8);
                     open.push(Node { f: d, cell: next });
                 }
             }
@@ -186,10 +189,10 @@ impl Grid {
                 // The step that gives this cell its distance: the neighbour's distance plus
                 // the cost of entering it, not the neighbour's distance alone (which would
                 // walk into mud that happens to be nearer the goal).
-                let best = nb.iter().min_by(|a, b| (dist[self.idx(a.0 .0, a.0 .1)] + a.1).total_cmp(&(dist[self.idx(b.0 .0, b.0 .1)] + b.1))).map(|&(c, _)| c);
-                if let Some(c) = best {
-                    dir[i] = ((c.0 - x) as i8, (c.1 - y) as i8);
-                }
+                // Only ever nearer the goal: past a huge cost, distances round to the same
+                // number, and equal neighbours would send a unit back and forth.
+                let best = nb.iter().filter(|a| dist[self.idx(a.0 .0, a.0 .1)] < dist[i]).min_by(|a, b| (dist[self.idx(a.0 .0, a.0 .1)] + a.1).total_cmp(&(dist[self.idx(b.0 .0, b.0 .1)] + b.1))).map(|&(c, _)| c);
+                dir[i] = best.map_or(from[i], |c| ((c.0 - x) as i8, (c.1 - y) as i8));
             }
         }
         FlowField { w: self.w, h: self.h, dist, dir }
@@ -367,5 +370,22 @@ mod tests {
         let field = g.flow_field(&[(6, 2)]);
         // The flow field's Dijkstra distance from start is the optimum.
         assert!((walk_cost(&g, &p) - field.cost(0, 2)).abs() < 1e-4, "{} vs {}", walk_cost(&g, &p), field.cost(0, 2));
+    }
+
+    #[test]
+    fn a_flow_field_gets_there_past_a_huge_cost() {
+        let mut g = Grid::new(12, 3, Moves::Four);
+        for y in 0..3 {
+            g.set_cost(4, y, 1.0e9);
+        }
+        let f = g.flow_field(&[(0, 1)]);
+        for start in [(8, 1), (11, 2), (5, 0)] {
+            let (mut x, mut y) = start;
+            for _ in 0..40 {
+                let d = f.step(x, y);
+                (x, y) = (x + d.0 as i32, y + d.1 as i32);
+            }
+            assert_eq!((x, y), (0, 1), "from {start:?}");
+        }
     }
 }
