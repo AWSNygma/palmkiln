@@ -31,6 +31,8 @@ class Game:
     def __init__(self, argv, cwd, env, prefix):
         self.prefix = prefix
         self.lines = queue.Queue()
+        # Replies to commands that timed out: they may still come, before later ones.
+        self.late = 0
         self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -54,14 +56,27 @@ class Game:
                 return line, other
             other.append(line)
 
-    def command(self, line):
-        """Send one live-control command; return its [control] reply and other output."""
+    def command(self, line, timeout=None):
+        """Send one live-control command; return its [control] reply and other output.
+
+        The game answers each line once and blank lines and comments not at all, so exactly
+        one real line goes out per call; otherwise replies and commands would fall out of step."""
+        line = line.strip()
+        if not line or line.startswith("#") or "\n" in line or "\r" in line:
+            raise ValueError("one command, not empty or a comment")
         if self.proc.poll() is not None:
             raise RuntimeError("the game is not running")
-        self.proc.stdin.write(line.strip() + "\n")
+        end = time.time() + (timeout or REPLY_TIMEOUT)
+        self.proc.stdin.write(line + "\n")
         self.proc.stdin.flush()
-        reply, other = self.wait_for(lambda l: l.startswith("[control] "))
-        return reply[len("[control] "):], other
+        self.late += 1
+        other = []
+        while True:
+            reply, more = self.wait_for(lambda l: l.startswith("[control] "), end - time.time())
+            other += more
+            self.late -= 1
+            if self.late == 0:
+                return reply[len("[control] "):], other
 
     def stop(self):
         if self.proc.poll() is None:
@@ -94,7 +109,7 @@ TOOLS = [
     {"name": "step", "description": "Run n frames (default 1) and return the frame number reached.", "inputSchema": {"type": "object", "properties": {"frames": {"type": "integer", "minimum": 1}}}},
     {
         "name": "send",
-        "description": "Send one live-control or input-script command: `tap menu.play`, `drag 900,500 300,500 20`, `pinch 850,400 1.5 15`, `key Space`, `type \"Mark\"`, `button A`, `memory`, `pause`. Input starts on the next frame; `step` to see it.",
+        "description": "Send a live-control or input-script command (or several, one a line): `tap menu.play`, `drag 900,500 300,500 20`, `pinch 850,400 1.5 15`, `key Space`, `type \"Mark\"`, `button A`, `memory`, `pause`. Input starts on the next frame; `step` to see it.",
         "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
     },
     {"name": "capture", "description": "The current frame as a PNG image.", "inputSchema": {"type": "object", "properties": {}}},
@@ -128,11 +143,20 @@ def call(name, args):
     if GAME is None:
         return text("no game running: call launch first", True)
     if name == "step":
-        reply, out = GAME.command(f"step {int(args.get('frames') or 1)}")
+        n = max(1, int(args.get("frames") or 1))
+        reply, out = GAME.command(f"step {n}", REPLY_TIMEOUT + n * 0.1)
         return text("\n".join(out + [reply]))
     if name == "send":
-        reply, out = GAME.command(args["command"])
-        return text("\n".join(out + [reply]), reply.startswith("error"))
+        lines = [l for l in (l.strip() for l in args["command"].splitlines()) if l and not l.startswith("#")]
+        if not lines:
+            return text("nothing to send", True)
+        shown = []
+        for line in lines:
+            reply, out = GAME.command(line)
+            shown += out + [reply]
+            if reply.startswith("error"):
+                return text("\n".join(shown), True)
+        return text("\n".join(shown))
     if name == "capture":
         path = os.path.join(tempfile.gettempdir(), f"palmkiln-mcp-{os.getpid()}.png")
         reply, out = GAME.command(f'capture "{path}"')
@@ -180,7 +204,7 @@ def main():
             msg = json.loads(line)
         except ValueError:
             continue
-        if "id" not in msg:
+        if not isinstance(msg, dict) or "id" not in msg:
             continue  # a notification (initialized, cancelled)
         try:
             out = {"jsonrpc": "2.0", "id": msg["id"], "result": handle(msg)}

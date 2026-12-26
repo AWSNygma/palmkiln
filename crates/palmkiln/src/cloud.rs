@@ -55,6 +55,17 @@ static CLOUD: OnceLock<Option<Cloud>> = OnceLock::new();
 static DOCS: Mutex<Option<PathBuf>> = Mutex::new(None);
 static DOCS_TRIED: AtomicBool = AtomicBool::new(false);
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// Names of uploads that failed, for `take_failed`.
+static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn failed(name: &str, why: &str) {
+    crate::log::warn(format!("[cloud] {name} not uploaded: {why}"));
+    if let Ok(mut f) = FAILED.lock() {
+        if !f.iter().any(|n| n == name) {
+            f.push(name.to_string());
+        }
+    }
+}
 
 fn backend() -> Option<Box<dyn Backend>> {
     #[cfg(target_os = "ios")]
@@ -106,8 +117,8 @@ fn worker(rx: mpsc::Receiver<Job>) {
                         }
                         c.backend.sync();
                     }
-                    Some(Err(e)) => eprintln!("[cloud] upload of {name} failed: {e}"),
-                    None => eprintln!("[cloud] no iCloud folder; {name} not uploaded"),
+                    Some(Err(e)) => failed(&name, &e.to_string()),
+                    None => failed(&name, "no iCloud folder"),
                 }
             }
             Job::Remove(name) => {
@@ -172,6 +183,12 @@ pub fn remove_key(key: &str) {
 /// Upload `bytes` as `name` in the cloud folder, then set `then` (queued).
 pub fn put(name: &str, bytes: Vec<u8>, then: Vec<(String, String)>) {
     queue(Job::Put(name.into(), bytes, then));
+}
+
+/// Files whose `put` failed since the last call (iCloud full or signed out), each once: `put`
+/// them again later. The copy already in iCloud, and the keys pointing at it, are untouched.
+pub fn take_failed() -> Vec<String> {
+    FAILED.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
 }
 
 /// Delete `name` from the cloud folder (queued).
@@ -311,9 +328,84 @@ impl Backend for DirBackend {
     }
 }
 
+/// Put the file `from` in place of `to`, which exists, as Apple asks for files in iCloud: a
+/// coordinated write, so the sync daemon sees one new version of the same document rather
+/// than a delete and a new file. On an error `to` still has its old contents.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn replace_coordinated(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    let other = |m: &str| std::io::Error::other(m.to_string());
+    let class = |n| AnyClass::get(n).ok_or_else(|| other("no Foundation"));
+    let (ns_string, ns_url, coordinator, manager) = (class(c"NSString")?, class(c"NSURL")?, class(c"NSFileCoordinator")?, class(c"NSFileManager")?);
+    let url = |p: &std::path::Path| -> std::io::Result<Retained<AnyObject>> {
+        let c = std::ffi::CString::new(p.to_string_lossy().as_bytes())?;
+        unsafe {
+            let s: Retained<AnyObject> = msg_send![ns_string, stringWithUTF8String: c.as_ptr()];
+            Ok(msg_send![ns_url, fileURLWithPath: &*s])
+        }
+    };
+    let describe = |e: *mut AnyObject, or: &str| -> String {
+        let text: *const std::ffi::c_char = unsafe {
+            if e.is_null() {
+                return or.to_string();
+            }
+            let d: *mut AnyObject = msg_send![e, localizedDescription];
+            if d.is_null() { std::ptr::null() } else { msg_send![d, UTF8String] }
+        };
+        if text.is_null() { or.to_string() } else { unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy().into_owned() }
+    };
+    objc2::rc::autoreleasepool(|_| {
+        let (from, to) = (url(from)?, url(to)?);
+        // The block runs before `coordinate...` returns, or not at all.
+        let result = std::cell::RefCell::new(Err("the write was not granted".to_string()));
+        let write = block2::StackBlock::new(|at: *mut AnyObject| {
+            let mut err: *mut AnyObject = std::ptr::null_mut();
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let no_url: *mut *mut AnyObject = std::ptr::null_mut();
+            let ok: bool = unsafe {
+                let m: Retained<AnyObject> = msg_send![manager, defaultManager];
+                msg_send![&*m, replaceItemAtURL: at, withItemAtURL: &*from, backupItemName: none, options: 0usize, resultingItemURL: no_url, error: &mut err]
+            };
+            *result.borrow_mut() = if ok { Ok(()) } else { Err(describe(err, "replace failed")) };
+        });
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        unsafe {
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let alloc: objc2::rc::Allocated<AnyObject> = msg_send![coordinator, alloc];
+            let c: Retained<AnyObject> = msg_send![alloc, initWithFilePresenter: none];
+            // NSFileCoordinatorWritingForReplacing.
+            let _: () = msg_send![&*c, coordinateWritingItemAtURL: &*to, options: 8usize, error: &mut err, byAccessor: &*write];
+        }
+        if !err.is_null() {
+            return Err(other(&describe(err, "not coordinated")));
+        }
+        let r = result.borrow().clone();
+        r.map_err(|e| other(&e))
+    })
+}
+
 #[cfg(all(test, not(target_os = "ios")))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_replace_keeps_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("pk-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("new save.sav"), dir.join("colony.sav"));
+        std::fs::write(&to, b"v1").unwrap();
+        assert!(replace_coordinated(&from, &to).is_err(), "nothing to put there");
+        assert_eq!(std::fs::read(&to).unwrap(), b"v1");
+        std::fs::write(&from, b"v2").unwrap();
+        replace_coordinated(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"v2");
+        assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn folder_backend_keys_documents_and_changes() {

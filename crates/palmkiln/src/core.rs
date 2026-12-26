@@ -527,12 +527,18 @@ impl Core {
         }
         w.raw("targets", &targets).raw("texts", &texts);
         match self.game.inspect() {
-            Some(j) if crate::json::Json::parse(&j).is_ok() => {
-                w.raw("game", &j);
-            }
-            Some(j) => {
-                w.str("game_invalid", &j);
-            }
+            Some(j) => match crate::json::Json::parse(&j) {
+                // A live-control reply is one line, so indented JSON is written compactly.
+                Ok(v) if j.contains(['\n', '\r']) => {
+                    w.raw("game", &v.to_string_compact());
+                }
+                Ok(_) => {
+                    w.raw("game", &j);
+                }
+                Err(_) => {
+                    w.str("game_invalid", &j);
+                }
+            },
             None => {}
         }
         w.end();
@@ -648,7 +654,9 @@ impl Core {
         let reply = |m: &str| println!("[control] {m}");
         match verb {
             "step" => {
-                let n = rest.parse::<u64>().unwrap_or(1).max(1);
+                let Some(n) = (if rest.is_empty() { Some(1) } else { rest.parse::<u64>().ok().filter(|&n| n > 0) }) else {
+                    return reply(&format!("error '{rest}' is not a number of frames"));
+                };
                 if let Some(c) = self.control.as_mut() {
                     c.steps += n;
                 }
@@ -883,7 +891,7 @@ mod tests {
             self.x = 100.0;
         }
         fn inspect(&self) -> Option<String> {
-            Some(format!("{{\"x\":{}}}", self.x))
+            Some(format!("{{\n  \"x\": {}\n}}", self.x))
         }
     }
 
@@ -906,6 +914,7 @@ mod tests {
         assert_eq!(c.targets()[0].rect[0], 2.0, "frame 3 drew the box at x = 2");
         assert!(c.targets_changed, "the box moves every frame");
         // The dump is JSON even with a NaN in a rect, and carries the game's state.
+        assert!(!c.dump_json().contains('\n'), "one line, though `inspect` is indented");
         let j = crate::json::Json::parse(&c.dump_json()).expect("valid JSON");
         assert_eq!(j.get("frame").and_then(|f| f.as_f64()), Some(3.0));
         assert_eq!(j.at(&["game", "x"]).and_then(|x| x.as_f64()), Some(3.0));

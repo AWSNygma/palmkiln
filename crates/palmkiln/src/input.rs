@@ -239,6 +239,18 @@ impl GestureRecognizer {
         }
     }
 
+    /// Forget every finger down (the window they were on is gone); a gesture in progress ends
+    /// with `Cancel`, a pinch with `PinchEnd`.
+    pub fn reset(&mut self) {
+        match self.state {
+            State::Idle | State::WaitAllUp => {}
+            State::Pinching { .. } => self.out.push(Gesture::PinchEnd),
+            _ => self.out.push(Gesture::Cancel),
+        }
+        self.touches.clear();
+        self.state = State::Idle;
+    }
+
     /// Advance timers (long press). Call once per frame.
     pub fn update(&mut self) {
         if let State::Pending { id, start, t0 } = self.state {

@@ -89,6 +89,9 @@ pub struct Renderer {
     draws: std::cell::Cell<u32>,
     overlay: Option<Overlay>,
     pub queue: wgpu::Queue,
+    /// Makes a new surface when the window is replaced (`replace_surface`).
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    instance: wgpu::Instance,
     /// `None` for an offscreen renderer (`Renderer::offscreen`).
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
@@ -681,6 +684,7 @@ impl Renderer {
             belt,
             device,
             queue,
+            instance,
             surface,
             config,
             pipeline,
@@ -714,6 +718,16 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
+    }
+
+    /// Draw to another surface from now on (iOS connected a new scene), keeping every texture
+    /// and pipeline.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn replace_surface(&mut self, make_surface: impl FnOnce(&wgpu::Instance) -> wgpu::Surface<'static>, width: u32, height: u32) {
+        // The old one first: its drawables are part of the memory iOS wanted back.
+        self.surface = None;
+        self.surface = Some(make_surface(&self.instance));
+        self.resize(width, height);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -868,10 +882,6 @@ impl Renderer {
         );
     }
 
-    /// Create a height-blended terrain (see `terrain.rs`). `materials` holds
-    /// `terrain::MATERIALS` square straight-RGBA8 layers of `mat_size`;
-    /// `splat` holds two `w x h` RGBA8 layers, one texel per tile. `repeat` is
-    /// tiles per material repeat. Returns the id for `Frame::terrain`.
     /// Compile a sprite fragment shader: WGSL defining `fn shade(f: Frag) -> vec4<f32>`,
     /// returning a premultiplied colour, with `sample(uv)`, `params.a`, `params.b`, `f.uv`,
     /// `f.color`, `f.local` (0..1 in the quad), `f.rect` (the sprite's texture region) and
@@ -914,6 +924,10 @@ impl Renderer {
         }
     }
 
+    /// Create a height-blended terrain (see `terrain.rs`). `materials` holds
+    /// `terrain::MATERIALS` square straight-RGBA8 layers of `mat_size`;
+    /// `splat` holds two `w x h` RGBA8 layers, one texel per tile. `repeat` is
+    /// tiles per material repeat. Returns the id for `Frame::terrain`.
     pub fn create_terrain(&mut self, mat_size: u32, materials: &[&[u8]], w: u32, h: u32, splat: &[u8], repeat: f32) -> u32 {
         self.create_terrain_with_relief(
             mat_size, materials, w, h, splat, repeat,
@@ -1901,7 +1915,6 @@ impl Renderer {
         println!("[gpu] capture frame x60 offscreen: record median={c:.3}ms p90={cp:.3}ms, record+GPU median={t:.3}ms p90={tp:.3}ms ({}x{})", self.config.width, self.config.height);
     }
 
-    /// A new encoder holding this frame's uploads: sprites, cameras, terrain uniform.
     /// Texture memory and the last frame's draw calls.
     pub fn stats(&self) -> RenderStats {
         let mut seen: Vec<*const wgpu::Texture> = Vec::new();
@@ -2016,6 +2029,7 @@ impl Renderer {
         Overlay { bind, font, white: Uv::from_px(wx + 1, wy + 1, 2, 2, 256, 128), cam, cam_bind, instances: Self::make_instances(&self.device, cap), cap, sprites: Vec::new() }
     }
 
+    /// A new encoder holding this frame's uploads: sprites, cameras, terrain uniform.
     fn upload(&mut self, frame: &Frame) -> wgpu::CommandEncoder {
         let n = frame.sprites.len() as u64;
         let render_world = frame.world;
@@ -2133,7 +2147,6 @@ impl Renderer {
         pass.draw(0..4, 0..1);
     }
 
-    /// Record the main pass (terrain, then the sprite layers) into `view`.
     /// Draw `frame.batches[range]` into `pass` with the sprite pipelines (the default one is
     /// set and the instance buffer bound here). Returns the draw calls.
     fn draw_batches(&self, pass: &mut wgpu::RenderPass, frame: &Frame, range: std::ops::Range<usize>, n: u64) -> u32 {
@@ -2195,6 +2208,7 @@ impl Renderer {
         draws
     }
 
+    /// Record the main pass (terrain, then the sprite layers) into `view`.
     fn draw(&self, frame: &Frame, view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder, timed: bool) {
         let n = (frame.sprites.len() as u64).min(self.capacity);
         let timer = if timed { self.timer.as_ref() } else { None };

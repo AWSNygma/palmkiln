@@ -337,7 +337,7 @@ impl Clip {
             return Err(format!("FLAC: {ch} channels, {bits} bits"));
         }
         let out_ch = ch.min(2);
-        let mut samples = Vec::with_capacity(info.samples.unwrap_or(0) as usize * out_ch as usize);
+        let mut samples = Vec::with_capacity((info.samples.unwrap_or(0) as usize).min(1 << 24) * out_ch as usize);
         let mut blocks = r.blocks();
         let mut buf = Vec::new();
         while let Some(block) = blocks.read_next_or_eof(buf).map_err(|e| format!("FLAC: {e}"))? {
