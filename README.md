@@ -139,9 +139,11 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `particles` | 2D particle emitters: rate and bursts, life, speed and spread, gravity, drag, size and colour over life, spin, velocity stretch |
 | `collide` | Circle, rectangle, segment and polygon tests, separation vectors, rays and swept circles, and a `SpatialHash` for neighbour queries |
 | `path` | Grid A* (4 or 8 directions, costs, no corner cutting), flow fields for crowds, path simplification |
-| `assets` | `asset_dir` (the app bundle on iOS, an `assets` folder on the Mac), `read_asset`, a background `Loader` (a panicking job reports `failed`), and a `Watcher` for hot reload on the Mac (with `Renderer::replace_sprite_shader`) |
+| `assets` | `asset_dir` (the app bundle on iOS, an `assets` folder on the Mac), `read_asset`, a background `Loader` (with `panic = "unwind"` a panicking job reports `failed`; with `"abort"`, as in the `hello` template, a panic ends the app, so return a `Result`), and a `Watcher` for hot reload on the Mac (with `Renderer::replace_sprite_shader`) |
 | `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV, FLAC (feature `flac`) and Ogg Vorbis (feature `ogg`) clips in mono or stereo, low-pass, high-pass and reverb on each bus (`audio_fx`), distance and pan for positional sound, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, music streamed from its file while it plays (`MusicStream`: WAV, FLAC, Ogg; about a second decoded ahead), sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
+| `save` | Save slots: each write checksummed and atomic, the save before kept as a backup that `load` falls back to when the newest is damaged; a version number for upgrading old saves; `pack` and `unpack` for bytes that go elsewhere (iCloud) |
+| `profile` | Named CPU timings (`profile::scope("ai")`) in the `PK_PERF` panel, its log lines and dumps; one flag check each when off |
 | `platform` | `configure`, data directory, atomic writes, low-memory warnings (`simulate_memory_warning` to test them), MetricKit crash and hang reports saved as JSON (`start_diagnostics`, `diagnostics`), haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, the share sheet, the clipboard, accessibility settings (Reduce Motion, text size, contrast, bold text, VoiceOver), screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions, hardware keyboards, the on-screen keyboard and its height, VoiceOver elements for named targets |
 | `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), headless captures (`PK_HEADLESS`), 10 fps while the window is covered, timer pacing below 60 fps |
@@ -262,7 +264,7 @@ audio.set_param(id, MusicStream::GAIN, 1.0);          // fade in; 0 to fade out,
 if handle.finished() { /* a track that doesn't loop has ended */ }
 ```
 
-A worker thread decodes about a second ahead into a ring buffer that the callback reads without locking or allocating (tested); `handle.underruns()` counts the times it fell behind. A file at another rate than the output is resampled linearly as it decodes.
+A worker thread decodes about a second ahead into a ring buffer that the callback reads without locking or allocating (tested); `handle.finished()` is also true for a one-shot track that was dropped unplayed, as in a muted run. `handle.underruns()` counts the times it fell behind. A file at another rate than the output is resampled linearly as it decodes.
 
 Clips are 16-bit in memory, mono or stereo, at any rate; the mixer resamples linearly per voice (for pitch), and `Clip::resampled` does a windowed-sinc conversion once for music. A minute of 48 kHz stereo is 11 MB. `play_music` crossfades with equal power; `MusicSource::Synth` is the procedural score, which plays at start, so a game that never calls `play_music` sounds as before. The audio callback still never allocates or frees: released clips go back to the game thread.
 
@@ -490,6 +492,7 @@ store::start(&["com.me.game.full"], &["com.me.game.coins100"]);   // in init: un
 store::buy("com.me.game.full");                                    // from a shop button
 for e in store::poll() { /* Purchased(id), Restored(id), Cancelled, Failed, Deferred, ... */ }
 store::finish("com.me.game.coins100");                            // a consumable, once its coins are saved
+for p in store::unfinished_purchases() { /* p.transaction: keep the ids paid out in the save, never pay twice */ }
 if store::owned("com.me.game.full") { /* unlocked, on this device or after restore() */ }
 
 notify::request_permission();
@@ -501,9 +504,10 @@ platform::share("I held the wall for 12 nights.", Some(&screenshot_png));
 if platform::accessibility().reduce_motion { shake = 0.0; }
 ```
 
-- **Store:** StoreKit 2 is Swift-only, so the engine uses StoreKit's original API (`SKPaymentQueue`), which still works on every iOS version. Unlocks are remembered in `store.txt` in the save folder, and their transaction is finished once that file is written. Consumables are only reported: the game saves what was bought, then calls `store::finish(id)`; until then StoreKit keeps the purchase and delivers it again at the next launch (`store::unfinished()` lists them). A stand-in store answers on the Mac and on iOS with `PK_STORE=fake` (`fail` and `cancel` test those paths), keeping its unlocks in `store-fake.txt`, so purchase flows can be scripted and captured. Real purchases need the products in App Store Connect and a device or a StoreKit configuration.
+- **Store:** StoreKit 2 is Swift-only, so the engine uses StoreKit's original API (`SKPaymentQueue`), which still works on every iOS version. Unlocks are remembered in `store.txt` in the save folder, and their transaction is finished once that file is written. Consumables are only reported: the game saves what was bought, then calls `store::finish(id)`; until then StoreKit keeps the purchase and delivers it again at the next launch (`store::unfinished()` lists them). If the app ends after saving and before `finish`, the purchase comes again: a game that must not pay twice saves the ids from `store::unfinished_purchases()` with the coins and finishes each with `finish_transaction`. A transaction StoreKit repeats within a run is reported once. A stand-in store answers on the Mac and on iOS with `PK_STORE=fake` (`fail` and `cancel` test those paths), keeping its unlocks in `store-fake.txt`, so purchase flows can be scripted and captured. Real purchases need the products in App Store Connect and a device or a StoreKit configuration.
 - **Notifications** show when the game isn't in front; `notify::pending()` lists what this run scheduled on every platform. Linked: UserNotifications.
 - **Haptics:** `Pattern::new().tap(t, intensity, sharpness).buzz(t, secs, intensity, sharpness)`, or `heartbeat`, `explosion`, `rumble`. iPhone only; off with `set_haptics(false)`.
+- **iCloud uploads that fail** (iCloud full, signed out) leave the copy already there and its keys untouched; `cloud::take_failed()` lists the files to `put` again.
 - **HTTP:** `http` and `https` URLs only (others fail at once). iOS needs `https` unless the Info.plist allows otherwise. Bodies are kept in memory until polled; `http::forget(req)` drops a result nobody will poll. The 30 s timeout is for silence, not for the whole request.
 - **Share and clipboard:** the share sheet takes text and a PNG; on the Mac, `share` copies the text and writes the image to the temporary folder.
 - **Accessibility:** `platform::accessibility()` returns `reduce_motion`, `reduce_transparency`, `increase_contrast`, `bold_text`, `voiceover` and `text_scale`; `PK_REDUCE_MOTION=1` and `PK_TEXT_SCALE=1.5` set them for captures.
@@ -512,6 +516,18 @@ if platform::accessibility().reduce_motion { shake = 0.0; }
 - **Crash and hang reports:** `platform::start_diagnostics()` subscribes to MetricKit (iOS 14+); iOS delivers crash, hang, CPU, disk-write and daily performance reports at a later launch, and each is saved as JSON in `platform::diagnostics_dir()` for the game to upload or show (`diagnostics()`, `clear_diagnostics()`). The Xcode project needs MetricKit (the `hello` template links it); without it this does nothing.
 
 [`crates/palmkiln/examples/services.rs`](crates/palmkiln/examples/services.rs) has a button for each (`PK_STORE=fake EXAMPLE=services FEATURES= scripts/ios_sim.sh "iPhone 17"`).
+
+### Saves
+
+```rust
+let slot = save::Slot::new("colony");
+slot.write(3, &world.to_bytes())?;                    // 3: this game's save version
+if let Some(s) = slot.load()? {                       // the newest good save, or the one before
+    world = World::read(s.version, &s.data)?;
+}
+```
+
+`load` gives `None` only when nothing was ever saved; files that are all damaged are an error, so a game doesn't start afresh over them. `unpack` returns `Damage::NotASave` for bytes from before a game used this, which it can then read the old way.
 
 ### Compressed sprite textures and hot reload
 
@@ -576,6 +592,8 @@ PK_HEADLESS=1 PK_MUTE=1 PK_INPUT=/tmp/play.txt PK_CAPTURE=/tmp/s.png PK_CAPTURE_
 
 Each command starts on a frame (`30`) or a number of frames after the last (`+40`). Points are drawable pixels (`400,220`), points (`200,110pt`) or a target's name. The commands are `tap`, `double`, `long P [secs]`, `drag A B [frames]`, `pinch P scale [frames]`, `key Name [frames]`, `type "text"`, `button A [frames]` and `stick left x,y [frames]` (a virtual controller), `tilt x,y` or `tilt off`, `memory` (a low-memory warning), `capture path`, `dump path`, `log text` and `quit` (see [`script.rs`](crates/palmkiln/src/script.rs)). A dump has the frame number, screen size, safe area, sprite, batch and draw counts, texture memory, GPU time, every target (name, rect, centre, label), every piece of text drawn and where, and the game's `inspect` JSON.
 
+To turn something a person did into a script, run with `PK_RECORD=/tmp/bug.txt` and play. Each frame's input is in the file before the game sees it, so a crash leaves the script that causes it: `PK_INPUT=/tmp/bug.txt` (with `PK_DEVICE` as the file's first line says) replays it exactly, provided the game seeds its random numbers and steps by `ctx.dt`.
+
 Live control takes the same commands one line at a time and answers each with a `[control]` line:
 
 ```sh
@@ -600,6 +618,7 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_CAPTURE_FRAME=n` or `n,m,...` | Capture these frames (from 1) on a fixed 1/60 s clock; with more than one, `shot.png` becomes `shot-30.png`, `shot-60.png`, ... Exits after the last |
 | `PK_CAPTURE_EVERY=n` | With `PK_CAPTURE_FRAME`: also every n-th frame up to the last (a flip-book) |
 | `PK_DUMP=path.json` | With each capture, the frame and the game's state as JSON (named like the PNGs) |
+| `PK_RECORD=script.txt` | Write what the player does (fingers, keys, typing, wheel) as an input script that `PK_INPUT` plays back frame for frame; turns on the fixed clock. Controllers and tilt aren't recorded |
 | `PK_INPUT=script.txt` | Play an input script (`-` reads stdin); turns on the fixed clock |
 | `PK_CONTROL=stdin` | Live control: commands on stdin, `[control]` replies on stdout; starts paused |
 | `PK_PERF=1` | Performance panel and `[perf]` lines |

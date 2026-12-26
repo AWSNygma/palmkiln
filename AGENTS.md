@@ -21,6 +21,8 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 ```sh
 cargo test --release                                   # all tests
 cargo test --release --all-features                    # with 3D, PNG and glTF
+cargo test --all-features                              # debug: Objective-C message types, overflow, Rapier's assertions
+python3 scripts/test_mcp.py                            # the MCP server
 cargo clippy --release --all-targets --all-features -- -D warnings
 cargo clippy --release --all-targets -- -D warnings    # must be clean (CI fails on warnings)
 IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release -p palmkiln -p hello --target aarch64-apple-ios -- -D warnings   # the iOS host too
@@ -50,6 +52,7 @@ A change isn't done until you have seen it work.
 - **Performance:** measure, don't guess. `PK_BENCH=8 PK_WINDOW=1920x1080 PK_MUTE=1 cargo run --release -p palmkiln --features 3d --example bench3d` prints frame, game, render-CPU and GPU milliseconds (avg, p50, p95, p99, max). If the screen is locked the window can't present and the line says `skipped=`; add `PK_BENCH_OFFSCREEN=1`. Light scenes on the Mac hit a ceiling of about 450-500 fps from window presentation; compare at loads above it. On the Mac, `xcrun xctrace record --template 'Time Profiler' --launch -- target/release/hello` and compare main-thread samples before and after. For the GPU, `PK_GPU_TIMING=1` logs the main pass's GPU time every 2 s (real-time runs, not `PK_CAPTURE_FRAME`). A lightly loaded GPU runs at a low clock, so compare only runs at similar load, and keep the window uncovered: a covered window presents without waiting for the display and frame times stop meaning anything. Simulator numbers are not phone numbers; say which you measured.
 - **Shaders:** `cargo test` validates the WGSL with naga (`gfx::tests::shaders_validate`, `gfx3d::tests`, `pbr_gpu::tests::pbr_shaders_validate`); add new shaders there.
 - **Services:** `PK_HEADLESS=1 PK_INPUT=script.txt ... cargo run --release -p palmkiln --example services` taps each button by name (`tap buy_full`, `tap notify`); the stand-in store, `notify::pending()` and the logged share make them scriptable on the Mac. Its Copy button writes the Mac's real clipboard. In the simulator (`PK_STORE=fake`) the share sheet and the notification prompt appear in screenshots and HTTP reaches the network.
+- **Recording:** `PK_RECORD=/tmp/r.txt` then `PK_INPUT=/tmp/r.txt`; `core::tests::a_recording_plays_back_exactly` covers every kind of input. New input kinds need a script command and a line in `script::Recorder`.
 - **MCP server:** pipe JSON-RPC lines into `python3 scripts/palmkiln_mcp.py` (`initialize`, then `tools/call` with `launch` `{"command": "target/release/hello"}`, `step`, `capture`, `quit`) and check each reply; a capture comes back as a base64 PNG.
 - **Memory warnings:** the script command `memory` or `platform::simulate_memory_warning()` delivers one on the Mac; `core::tests` checks it reaches `Game::memory_warning`.
 - **Device-only behaviour** (haptics and haptic patterns, Game Center, iCloud, real purchases, notifications arriving, VoiceOver, thermal state, MetricKit reports, real memory warnings, Core Motion tilt) can't be checked in CI or the simulator. Say so when you report.
@@ -60,6 +63,7 @@ A change isn't done until you have seen it work.
 - **Games depend on this API.** Deadwall is on the App Store. Don't rename or remove a public item, or change what a flag does, without a note in `CHANGELOG.md` saying how a game updates. Prefer adding.
 - **Saves must keep loading.** Don't change `platform::data_dir`, `write_atomic` or the cloud key and file layout in a way that loses a player's data. `Config::data_dir_name` must stay what a shipped game set.
 - **Objective-C class names** (`PKAppDelegate`, `PKSceneDelegate`, ...) are referenced from each game's `Info.plist`. Renaming one breaks every game's launch.
+- **Objective-C messages.** `msg_send!` return and argument types must be the method's own (`*const c_void` for `const void *`, not `*const u8`): debug builds panic on a mismatch, release builds don't look. Run the debug tests after touching any.
 - **Main thread on iOS.** UIKit calls must run on the main thread. Callbacks that may arrive on another thread (audio interruptions, iCloud notifications) only set a flag that the next frame reads.
 - **No allocation in the audio callback.** The mixer pre-allocates its voices and mixes on the stack; commands it handles there (`Play`, ...) must not allocate or free either. Freeing counts: the command channel is bounded (`sync_channel`) because an unbounded `mpsc` channel frees on the receiving side. Allocation tests must send commands at a game's rate (dozens a callback), not one or two.
 - **Metal only.** Don't add wgpu backends or platform crates without asking; app size and build time matter.

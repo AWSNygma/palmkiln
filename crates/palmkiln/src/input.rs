@@ -81,7 +81,23 @@ enum State {
     WaitAllUp,
 }
 
+/// One raw input the hosts send, as `PK_RECORD` writes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Raw {
+    Down(u64, V2),
+    /// Down and held at once (shift-click on the Mac).
+    DownLong(u64, V2),
+    Move(u64, V2),
+    Up(u64, V2),
+    Cancel(u64, V2),
+    Wheel(V2, f32),
+    Twist(f32),
+}
+
 pub struct GestureRecognizer {
+    /// While recording: input waits here for the frame it will be written under, so a replay
+    /// sees it at the same time to the tick.
+    queue: Option<Vec<Raw>>,
     touches: Vec<(u64, V2)>,
     state: State,
     last_tap: Option<(f64, V2)>,
@@ -104,6 +120,7 @@ pub struct GestureRecognizer {
 impl GestureRecognizer {
     pub fn new(pixels_per_point: f32) -> Self {
         GestureRecognizer {
+            queue: None,
             touches: Vec::new(),
             state: State::Idle,
             last_tap: None,
@@ -130,7 +147,31 @@ impl GestureRecognizer {
         self.touches.iter().find(|t| t.0 == id).map(|t| t.1)
     }
 
+    /// Hold input back (`Some`) or take it as it comes; returns what was waiting.
+    pub(crate) fn hold(&mut self, on: bool) -> Vec<Raw> {
+        std::mem::replace(&mut self.queue, on.then(Vec::new)).unwrap_or_default()
+    }
+
+    pub(crate) fn feed(&mut self, r: Raw) {
+        match r {
+            Raw::Down(id, p) => self.touch_down(id, p),
+            Raw::DownLong(id, p) => self.touch_down_long(id, p),
+            Raw::Move(id, p) => self.touch_move(id, p),
+            Raw::Up(id, p) => self.touch_up(id, p, false),
+            Raw::Cancel(id, p) => self.touch_up(id, p, true),
+            Raw::Wheel(at, scale) => self.wheel(at, scale),
+            Raw::Twist(a) => self.twist_by(a),
+        }
+    }
+
+    fn held_back(&mut self, r: Raw) -> bool {
+        self.queue.as_mut().map(|q| q.push(r)).is_some()
+    }
+
     pub fn touch_down(&mut self, id: u64, p: V2) {
+        if self.held_back(Raw::Down(id, p)) {
+            return;
+        }
         self.touches.retain(|t| t.0 != id);
         self.touches.push((id, p));
         match self.state {
@@ -151,6 +192,9 @@ impl GestureRecognizer {
 
     /// Begin directly in "long held" mode (desktop: shift+click to box select).
     pub fn touch_down_long(&mut self, id: u64, p: V2) {
+        if self.held_back(Raw::DownLong(id, p)) {
+            return;
+        }
         self.touches.retain(|t| t.0 != id);
         self.touches.push((id, p));
         if let State::Idle = self.state {
@@ -161,6 +205,9 @@ impl GestureRecognizer {
     }
 
     pub fn touch_move(&mut self, id: u64, p: V2) {
+        if self.held_back(Raw::Move(id, p)) {
+            return;
+        }
         let Some(t) = self.touches.iter_mut().find(|t| t.0 == id) else { return };
         t.1 = p;
         match self.state {
@@ -198,6 +245,9 @@ impl GestureRecognizer {
     }
 
     pub fn touch_up(&mut self, id: u64, p: V2, cancelled: bool) {
+        if self.held_back(if cancelled { Raw::Cancel(id, p) } else { Raw::Up(id, p) }) {
+            return;
+        }
         self.touches.retain(|t| t.0 != id);
         match self.state {
             State::Pending { id: tid, .. } if tid == id => {
@@ -248,6 +298,9 @@ impl GestureRecognizer {
             _ => self.out.push(Gesture::Cancel),
         }
         self.touches.clear();
+        if let Some(q) = &mut self.queue {
+            q.clear();
+        }
         self.state = State::Idle;
     }
 
@@ -263,12 +316,18 @@ impl GestureRecognizer {
 
     /// Scroll-wheel zoom (desktop testing).
     pub fn wheel(&mut self, at: V2, scale: f32) {
+        if self.held_back(Raw::Wheel(at, scale)) {
+            return;
+        }
         self.out.push(Gesture::Pinch { center: at, scale, pan: V2::default() });
         self.out.push(Gesture::PinchEnd);
     }
 
     /// Trackpad or Alt+wheel rotation on the Mac host (radians, counter-clockwise positive).
     pub fn twist_by(&mut self, radians: f32) {
+        if self.held_back(Raw::Twist(radians)) {
+            return;
+        }
         self.twist += radians;
     }
 

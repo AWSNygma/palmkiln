@@ -137,6 +137,10 @@ pub struct World {
     removed: Vec<Contact>,
     /// Bodies changed since the broad phase last ran; queries update it first.
     dirty: bool,
+    /// Bodies added, moved or pushed since the last step, for `refresh`.
+    touched: Vec<RigidBodyHandle>,
+    /// The game had the Rapier world in its hands (`raw`): any body may have changed.
+    all_touched: bool,
 }
 
 fn v(p: V2, k: f32) -> Vector {
@@ -152,7 +156,7 @@ impl World {
     pub fn new(pixels_per_metre: f32) -> World {
         let mut w = PhysicsWorld::new();
         w.gravity = Vector::new(0.0, 9.81);
-        World { w, ppm: pixels_per_metre.max(1e-3), contacts: Vec::new(), events: Events::default(), removed: Vec::new(), dirty: false }
+        World { w, ppm: pixels_per_metre.max(1e-3), contacts: Vec::new(), events: Events::default(), removed: Vec::new(), dirty: false, touched: Vec::new(), all_touched: false }
     }
 
     /// Gravity in world units per second squared.
@@ -188,6 +192,7 @@ impl World {
             col = col.active_collision_types(ActiveCollisionTypes::all());
         }
         let (h, _) = self.w.insert(rb, col);
+        self.touched.push(h);
         self.dirty = true;
         BodyId(h)
     }
@@ -216,6 +221,8 @@ impl World {
     pub fn step(&mut self, dt: f32) {
         self.w.integration_parameters.dt = dt.max(1e-4);
         self.w.step_with_events(&(), &self.events);
+        self.touched.clear();
+        self.all_touched = false;
         self.dirty = false;
         self.contacts.clear();
         self.contacts.append(&mut self.removed);
@@ -249,6 +256,7 @@ impl World {
         let k = self.ppm;
         if let Some(b) = self.w.bodies.get_mut(id.0) {
             b.set_linvel(v(vel, k), true);
+            self.touched.push(id.0);
         }
     }
 
@@ -257,6 +265,7 @@ impl World {
         let k = self.ppm;
         if let Some(b) = self.w.bodies.get_mut(id.0) {
             b.apply_impulse(v(impulse, k), true);
+            self.touched.push(id.0);
         }
     }
 
@@ -271,6 +280,7 @@ impl World {
                 b.set_translation(v(pos, k), true);
                 b.set_rotation(Rotation::from_angle(angle), true);
             }
+            self.touched.push(id.0);
         }
         self.dirty = true;
     }
@@ -287,6 +297,18 @@ impl World {
             // Keep what this finds for the next step's contacts.
             self.w.detect_collisions(&(), &self.events);
             self.dirty = false;
+            // That clears Rapier's list of changed bodies without telling its islands of
+            // them: a new body, or a sleeping one that was pushed, would stay where it is for
+            // good. `get_mut` lists them again for the step, and `wake_up` (which does nothing
+            // to bodies that are new or awake) does what a push asked for.
+            let touched: Vec<RigidBodyHandle> = if self.all_touched { self.w.bodies.iter().map(|b| b.0).collect() } else { std::mem::take(&mut self.touched) };
+            for &h in &touched {
+                if self.w.bodies.get_mut(h).is_some_and(|b| !b.is_sleeping()) {
+                    self.w.islands.wake_up(&mut self.w.bodies, h, false);
+                }
+            }
+            // A query after another change, before the step, lists them once more.
+            self.touched = touched;
         }
     }
 
@@ -355,6 +377,8 @@ impl World {
 
     /// The Rapier world, for everything this layer doesn't cover (in metres).
     pub fn raw(&mut self) -> &mut PhysicsWorld {
+        self.dirty = true;
+        self.all_touched = true;
         &mut self.w
     }
 
@@ -465,6 +489,40 @@ mod tests {
         w.remove(d);
         w.step(1.0 / 60.0);
         assert!(w.contacts().iter().any(|c| !c.started && (c.a == d || c.b == d)), "{:?}", w.contacts());
+    }
+
+    #[test]
+    fn a_query_before_the_first_step_does_not_freeze_a_body() {
+        // Dropped with a ray cast in between (a line-of-sight check after spawning).
+        let mut w = World::new(50.0);
+        let a = w.add(&Body::dynamic(Shape::Circle(5.0), V2::new(0.0, 0.0)));
+        let _ = w.ray(V2::new(0.0, 300.0), V2::new(1.0, 0.0), 10.0);
+        for _ in 0..30 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.position(a).unwrap().0.y > 20.0, "it falls: {:?}", w.position(a));
+        // The same for one added through `raw`.
+        let mut w = World::new(50.0);
+        let (h, _) = w.raw().insert(RigidBodyBuilder::dynamic(), ColliderBuilder::ball(0.1));
+        let _ = w.ray(V2::new(0.0, 300.0), V2::new(1.0, 0.0), 10.0);
+        for _ in 0..30 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.position(BodyId(h)).unwrap().0.y > 20.0);
+        // And one asleep, pushed, then a query.
+        let mut w = World::new(50.0);
+        w.set_gravity(V2::default());
+        let b = w.add(&Body::dynamic(Shape::Circle(5.0), V2::new(0.0, 0.0)));
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        w.set_velocity(b, V2::new(100.0, 0.0));
+        w.add(&Body::fixed(Shape::Circle(5.0), V2::new(0.0, 900.0)));
+        w.bodies_at(V2::new(0.0, 300.0));
+        for _ in 0..30 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.position(b).unwrap().0.x > 20.0, "it moves: {:?}", w.position(b));
     }
 
     #[test]

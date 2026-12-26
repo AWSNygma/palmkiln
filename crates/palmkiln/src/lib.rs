@@ -19,6 +19,7 @@
 //! - `camera`: 2D camera.
 //! - `audio`, `synth`: 40-voice mixer, procedural music, offline synthesis helpers.
 //! - `cloud`: iCloud key-value store and documents (a plain folder on the Mac).
+//! - `save`: checksummed save slots with a backup; `profile`: named CPU timings.
 //! - `platform`: config, data directory, atomic writes, haptics, frame rate, power
 //!   state, environment flags, Game Center.
 //! - `core`: the platform-neutral frame loop; `app` (macOS) and `ios` (UIKit) host it.
@@ -72,7 +73,9 @@ pub mod actions;
 pub mod motion;
 pub mod path;
 pub mod platform;
+pub mod profile;
 pub mod rng;
+pub mod save;
 pub mod script;
 pub mod synth;
 #[cfg(target_os = "ios")]
