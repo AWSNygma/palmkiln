@@ -23,12 +23,16 @@
 //! +1  quit
 //! ```
 //!
+//! `PK_RECORD=file.txt` writes what a person does as such a script, in the raw commands `down`,
+//! `downlong`, `move`, `up` and `cancel` (a finger's number, then the point), `wheel P scale`,
+//! `twist radians`, `keydown` and `keyup`, which can be written by hand too.
+//!
 //! `PK_INPUT=script.txt` (or `PK_INPUT=-` to read it from stdin) runs one at start-up. Live
 //! control (`PK_CONTROL`) takes the same commands without the frame prefix.
 
 use crate::core::Key;
 use crate::pads::{Button, Raw};
-use crate::input::{GestureRecognizer, KeyCode, Keyboard, V2};
+use crate::input::{GestureRecognizer, KeyCode, Keyboard, Raw as Touch, V2};
 use crate::sprite::Target;
 
 /// Touch ids the script uses (well away from UIKit pointers and the Mac's mouse id).
@@ -51,6 +55,12 @@ pub enum Command {
     Drag(Point, Point, u32),
     Pinch(Point, f32, u32),
     Key(KeyCode, u32),
+    /// A key going down (true) or up.
+    KeyEdge(KeyCode, bool),
+    /// Raw finger, wheel and twist input, as recorded.
+    Finger(Finger, u64, Point),
+    Wheel(Point, f32),
+    Twist(f32),
     Type(String),
     /// A button on a virtual controller (pad 1), held for frames.
     Button(Button, u32),
@@ -64,6 +74,18 @@ pub enum Command {
     /// A low-memory warning, as iOS sends (`Game::memory_warning`).
     MemoryWarning,
     Quit,
+}
+
+/// What a finger does in a recorded script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finger {
+    Down,
+    /// Down and long-pressed at once.
+    DownLong,
+    Move,
+    Up,
+    /// Up, without counting as a tap or the end of a drag.
+    Cancel,
 }
 
 /// What the host does after a frame, for commands that aren't input.
@@ -111,6 +133,23 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             let name = args.first().ok_or("key: missing a key name")?;
             Command::Key(KeyCode::from_name(name).ok_or_else(|| format!("key: unknown key '{name}'"))?, frames(1, 1)?)
         }
+        "keydown" | "keyup" => {
+            let name = args.first().ok_or_else(|| format!("{verb}: missing a key name"))?;
+            Command::KeyEdge(KeyCode::from_name(name).ok_or_else(|| format!("{verb}: unknown key '{name}'"))?, verb.eq_ignore_ascii_case("keydown"))
+        }
+        v @ ("down" | "downlong" | "move" | "up" | "cancel") => {
+            let id = args.first().and_then(|a| a.parse::<u64>().ok()).ok_or_else(|| format!("{v}: missing a finger number"))?;
+            let f = match v {
+                "down" => Finger::Down,
+                "downlong" => Finger::DownLong,
+                "move" => Finger::Move,
+                "up" => Finger::Up,
+                _ => Finger::Cancel,
+            };
+            Command::Finger(f, id, point(1)?)
+        }
+        "wheel" => Command::Wheel(point(0)?, num(1, 1.0)?),
+        "twist" => Command::Twist(num(0, 0.0)?),
         "type" => Command::Type(unquote(rest)),
         "button" | "pad" => {
             let name = args.first().ok_or("button: missing a button name")?;
@@ -181,13 +220,15 @@ fn tokens(s: &str) -> Vec<(String, bool)> {
 pub fn strip_comment(line: &str) -> &str {
     let mut quoted = false;
     let mut prev_space = true;
+    let mut escaped = false;
     for (i, c) in line.char_indices() {
         match c {
-            '"' => quoted = !quoted,
+            '"' if !(quoted && escaped) => quoted = !quoted,
             '#' if !quoted && prev_space => return &line[..i],
             _ => {}
         }
         prev_space = c.is_whitespace();
+        escaped = c == '\\' && !escaped;
     }
     line
 }
@@ -213,7 +254,21 @@ fn vec2(s: &str) -> Result<V2, String> {
 fn unquote(s: &str) -> String {
     let s = s.trim();
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        s[1..s.len() - 1].replace("\\n", "\n").replace("\\\"", "\"")
+        let mut out = String::new();
+        let mut chars = s[1..s.len() - 1].chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, chars.peek()) {
+                ('\\', Some('n')) => out.push('\n'),
+                ('\\', Some('"')) => out.push('"'),
+                ('\\', Some('\\')) => out.push('\\'),
+                _ => {
+                    out.push(c);
+                    continue;
+                }
+            }
+            chars.next();
+        }
+        out
     } else {
         s.to_string()
     }
@@ -265,6 +320,7 @@ enum Low {
     Down(u64, V2),
     Move(u64, V2),
     Up(u64, V2),
+    Raw(Touch),
     KeyDown(KeyCode),
     KeyUp(KeyCode),
     Text(String),
@@ -284,6 +340,101 @@ pub struct Player {
     pad: Option<Raw>,
     /// Problems to report (a target that wasn't on screen), drained by the host.
     pub errors: Vec<String>,
+}
+
+/// A modifier key also sets `Keyboard::mods`, as a real one does.
+fn set_mod(kb: &mut Keyboard, k: KeyCode, down: bool) {
+    match k {
+        KeyCode::Shift => kb.mods.shift = down,
+        KeyCode::Control => kb.mods.ctrl = down,
+        KeyCode::Alt => kb.mods.alt = down,
+        KeyCode::Super => kb.mods.cmd = down,
+        _ => {}
+    }
+}
+
+/// `PK_RECORD`: writes the player's input as a script that plays it back frame for frame.
+/// Each frame's lines are in the file before the game runs that frame, so after a crash the
+/// recording has what led to it.
+pub(crate) struct Recorder {
+    file: std::fs::File,
+    path: String,
+    /// Fingers down, by the host's id: their number in the script is their place here.
+    fingers: Vec<Option<u64>>,
+    /// Keys down at the end of the last frame.
+    held: Vec<KeyCode>,
+}
+
+impl Recorder {
+    pub fn create(path: &str) -> std::io::Result<Recorder> {
+        let file = std::fs::File::create(path)?;
+        Ok(Recorder { file, path: path.to_string(), fingers: Vec::new(), held: Vec::new() })
+    }
+
+    fn finger(&mut self, id: u64) -> usize {
+        let at = self.fingers.iter().position(|f| *f == Some(id)).or_else(|| self.fingers.iter().position(Option::is_none));
+        let i = at.unwrap_or_else(|| {
+            self.fingers.push(None);
+            self.fingers.len() - 1
+        });
+        self.fingers[i] = Some(id);
+        i
+    }
+
+    /// The input frame `n` is about to see.
+    pub fn frame(&mut self, n: u64, screen: (u32, u32), ppp: f32, touches: &[Touch], kb: &Keyboard) {
+        use std::fmt::Write;
+        let mut s = String::new();
+        if n == 1 {
+            let _ = writeln!(s, "# recorded at {}x{}@{ppp}; replay with PK_INPUT={} and PK_DEVICE={}x{}@{ppp}", screen.0, screen.1, self.path, screen.0, screen.1);
+        }
+        for t in touches {
+            let (verb, id, p) = match *t {
+                Touch::Down(id, p) => ("down", id, p),
+                Touch::DownLong(id, p) => ("downlong", id, p),
+                Touch::Move(id, p) => ("move", id, p),
+                Touch::Up(id, p) => ("up", id, p),
+                Touch::Cancel(id, p) => ("cancel", id, p),
+                Touch::Wheel(p, scale) => {
+                    let _ = writeln!(s, "{n} wheel {},{} {scale}", p.x, p.y);
+                    continue;
+                }
+                Touch::Twist(a) => {
+                    let _ = writeln!(s, "{n} twist {a}");
+                    continue;
+                }
+            };
+            let i = self.finger(id);
+            let _ = writeln!(s, "{n} {verb} {i} {},{}", p.x, p.y);
+            if matches!(t, Touch::Up(..) | Touch::Cancel(..)) {
+                self.fingers[i] = None;
+            }
+        }
+        // Presses in order; a key let go and pressed again within the frame is both.
+        for p in kb.presses.iter().filter(|p| !p.repeat) {
+            if self.held.contains(&p.code) {
+                let _ = writeln!(s, "{n} keyup {:?}", p.code);
+            } else {
+                self.held.push(p.code);
+            }
+            let _ = writeln!(s, "{n} keydown {:?}", p.code);
+        }
+        self.held.retain(|&k| {
+            let down = kb.held(k);
+            if !down {
+                let _ = writeln!(s, "{n} keyup {k:?}");
+            }
+            down
+        });
+        if !kb.text.is_empty() {
+            let _ = writeln!(s, "{n} type \"{}\"", kb.text.replace('\\', "\\\\").replace('"', "\\\""));
+        }
+        if !s.is_empty() {
+            if let Err(e) = std::io::Write::write_all(&mut self.file, s.as_bytes()) {
+                eprintln!("[record] {}: {e}", self.path);
+            }
+        }
+    }
 }
 
 fn pad_raw() -> Raw {
@@ -397,6 +548,29 @@ impl Player {
                     self.low.push((f, Low::KeyDown(code)));
                     self.low.push((f + held as u64, Low::KeyUp(code)));
                 }
+                Command::KeyEdge(code, down) => self.low.push((f, if down { Low::KeyDown(code) } else { Low::KeyUp(code) })),
+                Command::Finger(what, id, p) => {
+                    if let Some(p) = self.resolve(&p, ppp, targets) {
+                        // Recorded fingers count from 0; keep them clear of the script's own.
+                        let id = SCRIPT_TOUCH + (1 << 32) + id;
+                        self.low.push((
+                            f,
+                            Low::Raw(match what {
+                                Finger::Down => Touch::Down(id, p),
+                                Finger::DownLong => Touch::DownLong(id, p),
+                                Finger::Move => Touch::Move(id, p),
+                                Finger::Up => Touch::Up(id, p),
+                                Finger::Cancel => Touch::Cancel(id, p),
+                            }),
+                        ));
+                    }
+                }
+                Command::Wheel(p, scale) => {
+                    if let Some(p) = self.resolve(&p, ppp, targets) {
+                        self.low.push((f, Low::Raw(Touch::Wheel(p, scale))));
+                    }
+                }
+                Command::Twist(a) => self.low.push((f, Low::Raw(Touch::Twist(a)))),
                 Command::Type(t) => self.low.push((f, Low::Text(t))),
                 Command::Button(b, n) => {
                     self.low.push((f, Low::PadDown(b)));
@@ -426,13 +600,18 @@ impl Player {
                 Low::Down(id, p) => g.touch_down(id, p),
                 Low::Move(id, p) => g.touch_move(id, p),
                 Low::Up(id, p) => g.touch_up(id, p, false),
+                Low::Raw(r) => g.feed(r),
                 Low::KeyDown(k) => {
+                    set_mod(kb, k, true);
                     kb.key(k, true, false);
                     if let Some(old) = crate::core::legacy_key(k) {
                         keys.push(old);
                     }
                 }
-                Low::KeyUp(k) => kb.key(k, false, false),
+                Low::KeyUp(k) => {
+                    set_mod(kb, k, false);
+                    kb.key(k, false, false);
+                }
                 Low::Text(t) => kb.text.push_str(&t),
                 Low::PadDown(b) => self.pad.get_or_insert_with(pad_raw).buttons |= 1 << b as u32,
                 Low::PadUp(b) => self.pad.get_or_insert_with(pad_raw).buttons &= !(1 << b as u32),

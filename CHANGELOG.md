@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+### Second review: fixes, save slots, input recording, CPU timings (docs/REVIEW_2.md)
+
+A game has to change something only if it matches exhaustively on `script::Command`, or relied on one of these:
+
+- `store::Purchased` for a product in neither of `start`'s lists is now kept unfinished until `finish`ed, and isn't recorded as an owned unlock.
+- PBR models drawn at a scale other than 1 get their normal maps at full strength (weaker or stronger before, with the scale). Mirrored ones show their outside.
+- Nodes outside a GLB's default scene are no longer drawn by `PbrScene::draw_model`.
+- `EnvId`s aren't used again after `destroy_environment`.
+- `Clip`s and GLBs that used to panic return errors.
+
+New:
+
+- `save::Slot` (`write`, `load`, `exists`, `delete`), `save::pack` and `unpack`: checksummed, versioned saves with a backup.
+- `PK_RECORD=file`: the player's input as a script, played back exactly by `PK_INPUT`. Script commands `down`, `downlong`, `move`, `up`, `cancel`, `wheel`, `twist`, `keydown`, `keyup`. Modifier keys in scripts set `Keyboard::mods`; `\\` in typed text is a backslash.
+- `profile::scope`, `time`, `scopes`: named CPU timings in the `PK_PERF` panel and `[perf]` lines, and `profile_ms` in dumps.
+- `store::unfinished_purchases`, `finish_transaction`, `Purchase`; `cloud::take_failed`; `Loader::CATCHES_PANICS`; `GestureRecognizer::reset`.
+
+Fixed:
+
+- **Store:** an unlock that couldn't be saved was finished on its second delivery, and lost at the next launch. A transaction StoreKit repeats is reported once.
+- **iCloud:** `cloud::remove` keeps a file that a key still names. A game that puts each save under a new name and then removes the one before (Deadwall does) lost both when the upload failed.
+- **iCloud:** uploading over an existing file replaces it in one coordinated step. It used to delete the copy in iCloud first, so a failed upload lost it. Needs a check on a device.
+- **iOS scenes:** a scene connected again after iOS dropped it shows the running game (it panicked with "game already started"). `set_preferred_fps` before the first frame is kept.
+- **Debug builds** on iOS crashed on exit after a capture, and on the Mac and iOS panicked on every HTTP response, video frame and MetricKit report (wrong message types).
+- **Video:** clips recorded in portrait play upright, and `size` says so; clips whose pixels aren't square show instead of staying blank.
+- **Music streams:** an empty or broken file set to loop no longer keeps a CPU core busy; the decoder wakes a quarter as often; `finished` no longer waits forever in muted runs.
+- **KTX2:** sizes in the file are checked before memory is taken for them.
+- **HTTP:** `forget` can't miss a result that arrives at the same moment.
+- **Physics:** a `ray` or `bodies_at` between adding, pushing or removing bodies and the next step left them frozen: new ones never fell, and ones asleep on a removed floor never woke. Queries now only update their own tree. `rope` and `spring` to a removed body, and polygons of one point, no longer panic. `World::raw` counts as a change.
+- **Collisions:** a circle moved to where `sweep_circle_rect` said it hits can slide along or leave (every sweep after it hit again at 0); `ray_rect` from an edge likewise; `separate_rects` separates rectangles that lie inside or across each other; `SpatialHash::remove` frees empty cells.
+- **Synthesis:** `synth::add_tone` stays in tune on long sounds (440 Hz was 433 Hz after ten seconds). Sounds made with it change slightly.
+- **Toolkit:** `CameraRig::view_rect`, for drawing a tile map without bare edges in a shake; flow fields past enormous costs don't send units back and forth; `Timer::ticks` over a long time returns.
+- **Gestures:** a second finger landing sends `Cancel` for a first that hadn't moved yet, as documented.
+- **PBR:** posed models are culled by where the pose puts them; two nodes can draw one mesh with different skins; faded cut-out materials keep their holes and shadows; HDR skies with a sun brighter than 65,504 work; height fog reaches particles and decals; a `Model` from before `configure_pbr` never draws a newer one; `opacity` 0 draws nothing.
+- **3D:** `Scene::look` straight down works; `MeshData::append` with a mirror keeps faces outward; groups and LODs of a destroyed mesh draw nothing rather than the mesh that took its slot.
+- **UI:** a button held for more than a third of a second still clicks; the first arrow or Enter after a touch only shows the focus; a list doesn't fling after the finger rests; an empty slider range doesn't panic; the caret follows trailing spaces in TrueType fields; `list` shows `##` in items.
+- **Text:** a glyph page used in this frame isn't cleared in it, which changed text already drawn.
+- **2D lights:** spotlights narrower than about 23 degrees reach full brightness.
+- **Actions:** an action left without bindings stays so after `load_text`.
+- **Mac host:** no hover once the cursor leaves the window; the drag threshold follows the display's scale.
+- **MCP server and live control:** `send` takes several lines; blank lines and comments answer at once; a late reply isn't taken for the next command's; `inspect` JSON may be indented; `step` with a bad number is an error.
+- CI runs the tests in debug as well, and the MCP server's.
+
 ### Streaming music, fallback fonts and shaping, compressed sprites, memory warnings, crash reports, hot reload, MCP server
 
 Nothing a game has to change. `Game::memory_warning` is a new trait method with a default. `model::TextureData`, `TexelFormat`, `srgb_to_linear` and `linear_to_srgb` now live in `ktx2` and are re-exported from `model` as before; `TextureCaps` moved from `pbr_gpu` to `ktx2` (still `palmkiln::TextureCaps`).

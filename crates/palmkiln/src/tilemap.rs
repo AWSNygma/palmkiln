@@ -90,6 +90,8 @@ impl TileMap {
     }
 
     /// Draw the tiles inside the view (world camera, on the current layer). Returns tiles drawn.
+    /// With a `CameraRig` that shakes, use `draw_rect` with `CameraRig::view_rect`, or a shake
+    /// shows bare edges.
     pub fn draw(&self, frame: &mut Frame, set: &TileSet, cam: &Camera2D, screen: V2) -> u32 {
         let (x0, y0, x1, y1) = cam.view_rect(screen);
         self.draw_rect(frame, set, (x0, y0, x1, y1))

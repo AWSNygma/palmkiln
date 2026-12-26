@@ -13,7 +13,7 @@ concurrency:
 jobs:
   check:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       PK_MUTE: "1"
@@ -38,6 +38,14 @@ jobs:
         run: |
           cargo test --release --locked
           cargo test --release --locked --all-features
+
+      # Debug builds check every Objective-C message's types, integer overflow and Rapier's
+      # own assertions, which release builds skip.
+      - name: Tests (debug)
+        run: cargo test --locked --all-features
+
+      - name: MCP server
+        run: python3 scripts/test_mcp.py
 
       - name: Clippy
         run: |

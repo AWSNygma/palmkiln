@@ -194,6 +194,8 @@ pub struct Core {
     /// `PK_INPUT` and live-control commands.
     player: Option<crate::script::Player>,
     control: Option<crate::control::Control>,
+    /// `PK_RECORD`: the player's input, written as a script.
+    recorder: Option<crate::script::Recorder>,
     perf: Option<Perf>,
     /// Frames run so far; the frame being run is `index + 1`.
     index: u64,
@@ -224,7 +226,22 @@ impl Core {
             crate::script::Player::new(cmds)
         });
         let control = crate::control::Control::from_env();
-        let fixed = plan.is_some() || player.is_some() || control.is_some();
+        let recorder = crate::platform::engine_env("RECORD").and_then(|p| match crate::script::Recorder::create(&p) {
+            Ok(r) => {
+                println!("[record] writing input to {p}");
+                Some(r)
+            }
+            Err(e) => {
+                eprintln!("[record] {p}: {e}");
+                None
+            }
+        });
+        // A recording runs on the fixed clock too, or a replay wouldn't match it.
+        let fixed = plan.is_some() || player.is_some() || control.is_some() || recorder.is_some();
+        let perf = crate::platform::engine_env("PERF").map(|_| Perf { last: None, printed: None, line: String::new(), fps: 0.0, frame_ms: 0.0, game_ms: 0.0 });
+        if perf.is_some() {
+            crate::profile::enable();
+        }
         Core {
             game,
             gfx: None,
@@ -252,7 +269,8 @@ impl Core {
             plan,
             player,
             control,
-            perf: crate::platform::engine_env("PERF").map(|_| Perf { last: None, printed: None, line: String::new(), fps: 0.0, frame_ms: 0.0, game_ms: 0.0 }),
+            recorder,
+            perf,
             index: 0,
             fixed,
             bench: Bench::from_env(),
@@ -351,6 +369,13 @@ impl Core {
         if self.fixed {
             self.gestures.set_clock(Some(n as f64 / 60.0));
         }
+        let live = self.gestures.hold(false);
+        for r in &live {
+            self.gestures.feed(*r);
+        }
+        if let (Some(rec), Some(g)) = (self.recorder.as_mut(), self.gfx.as_ref()) {
+            rec.frame(n, g.size(), self.ppp, &live, &self.keyboard);
+        }
         let mut after = Vec::new();
         if let Some(p) = self.player.as_mut() {
             after = p.apply(n, self.ppp, &self.last_targets, &mut self.gestures, &mut self.keyboard, &mut self.keys);
@@ -376,6 +401,7 @@ impl Core {
         std::mem::swap(&mut self.scratch, &mut self.gestures.out);
         let keys = std::mem::take(&mut self.keys);
         let twist = self.gestures.take_twist();
+        self.gestures.hold(self.recorder.is_some());
         let (w, h) = gfx.size();
         let mut ctx = Ctx {
             gfx,
@@ -406,6 +432,7 @@ impl Core {
         self.game.frame(&mut ctx, &mut self.frame);
         let t1 = Instant::now();
         crate::ui::after_frame(n);
+        crate::profile::end_frame();
         if let Some(p) = self.perf.as_mut() {
             p.update(now, (t1 - t0).as_secs_f32(), ctx.gfx, &self.frame);
         }
@@ -526,13 +553,29 @@ impl Core {
             w.raw("scene_drawn", &format!("[{v},{sh}]"));
         }
         w.raw("targets", &targets).raw("texts", &texts);
+        let scopes = crate::profile::scopes();
+        if !scopes.is_empty() {
+            let mut t = String::new();
+            let mut o = ObjWriter::new(&mut t);
+            for (name, ms) in scopes {
+                o.num(name, (ms as f64 * 1000.0).round() / 1000.0);
+            }
+            o.end();
+            w.raw("profile_ms", &t);
+        }
         match self.game.inspect() {
-            Some(j) if crate::json::Json::parse(&j).is_ok() => {
-                w.raw("game", &j);
-            }
-            Some(j) => {
-                w.str("game_invalid", &j);
-            }
+            Some(j) => match crate::json::Json::parse(&j) {
+                // A live-control reply is one line, so indented JSON is written compactly.
+                Ok(v) if j.contains(['\n', '\r']) => {
+                    w.raw("game", &v.to_string_compact());
+                }
+                Ok(_) => {
+                    w.raw("game", &j);
+                }
+                Err(_) => {
+                    w.str("game_invalid", &j);
+                }
+            },
             None => {}
         }
         w.end();
@@ -648,7 +691,9 @@ impl Core {
         let reply = |m: &str| println!("[control] {m}");
         match verb {
             "step" => {
-                let n = rest.parse::<u64>().unwrap_or(1).max(1);
+                let Some(n) = (if rest.is_empty() { Some(1) } else { rest.parse::<u64>().ok().filter(|&n| n > 0) }) else {
+                    return reply(&format!("error '{rest}' is not a number of frames"));
+                };
                 if let Some(c) = self.control.as_mut() {
                     c.steps += n;
                 }
@@ -735,13 +780,17 @@ impl Perf {
         self.game_ms = if self.game_ms == 0.0 { g } else { self.game_ms * 0.95 + g * 0.05 };
         let st = gfx.stats();
         let gpu = gfx.gpu_ms().map_or("-".to_string(), |m| format!("{m:.2}"));
-        let lines = [
+        let mut lines = vec![
             format!("FPS {:.0}  FRAME {:.2} MS", self.fps, self.frame_ms),
             format!("GAME {:.2} MS  GPU {gpu} MS", self.game_ms),
             format!("SPRITES {}  BATCHES {}  DRAWS {}", frame.sprites.len(), frame.batches.len(), st.draws),
             format!("TEXTURES {}  {:.1} MB", st.textures, st.texture_bytes as f64 / 1048576.0),
         ];
         self.line = format!("[perf] frame={} fps={:.1} frame_ms={:.2} game_ms={:.2} gpu_ms={gpu} sprites={} batches={} draws={} textures={} texture_mb={:.1}", crate::log::frame(), self.fps, self.frame_ms, self.game_ms, frame.sprites.len(), frame.batches.len(), st.draws, st.textures, st.texture_bytes as f64 / 1048576.0);
+        for (name, ms) in crate::profile::scopes().into_iter().take(6) {
+            lines.push(format!("  {} {ms:.2} MS", name.to_uppercase()));
+            self.line.push_str(&format!(" {}_ms={ms:.2}", name.replace(char::is_whitespace, "_")));
+        }
         if self.printed.is_none_or(|t| now.duration_since(t).as_secs_f32() >= 2.0) {
             self.printed = Some(now);
             println!("{}", self.line);
@@ -883,8 +932,95 @@ mod tests {
             self.x = 100.0;
         }
         fn inspect(&self) -> Option<String> {
-            Some(format!("{{\"x\":{}}}", self.x))
+            Some(format!("{{\n  \"x\": {}\n}}", self.x))
         }
+    }
+
+    /// Notes everything the player does, frame by frame.
+    struct Notes(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+    impl Game for Notes {
+        fn init(&mut self, _: &mut Ctx) {}
+        fn frame(&mut self, ctx: &mut Ctx, _: &mut Frame) {
+            let k = ctx.keyboard;
+            let touches: Vec<V2> = ctx.touches.iter().map(|t| t.1).collect();
+            self.0.borrow_mut().push(format!("{:?} {} {touches:?} {:?} {:?} {:?} {}", ctx.gestures, ctx.twist, k.presses, k.text, k.mods, k.held(crate::KeyCode::W)));
+        }
+    }
+
+    #[test]
+    fn a_recording_plays_back_exactly() {
+        use crate::KeyCode as K;
+        if !crate::gfx::tests_gpu() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("pk-record-{}.txt", std::process::id()));
+        let notes = || std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let core = |n: &std::rc::Rc<std::cell::RefCell<Vec<String>>>| {
+            let mut c = Core::new(Box::new(Notes(n.clone())), 2.0);
+            c.gfx = Some(Renderer::offscreen(64, 32));
+            c.fixed = true;
+            c
+        };
+        let played = notes();
+        let mut c = core(&played);
+        c.recorder = Some(crate::script::Recorder::create(path.to_str().unwrap()).unwrap());
+        for f in 0..80u32 {
+            // What a host sends between frames.
+            let (g, k) = (&mut c.gestures, &mut c.keyboard);
+            let p = V2::new(10.1 + f as f32 * 3.3, 20.0 / 3.0);
+            match f {
+                2 | 9 => g.touch_down(7000, p),
+                3 => g.touch_up(7000, p, false),
+                10..=20 => g.touch_move(7000, p),
+                21 => {
+                    g.touch_down(9000, V2::new(300.0, 9.0));
+                    g.touch_move(9000, V2::new(310.0, 40.0));
+                }
+                22 => g.touch_up(9000, p, false),
+                23 => g.touch_up(7000, p, true),
+                // Held just long enough: the frame a long press lands on depends on the clock.
+                30 => g.touch_down(5, p),
+                55 => g.touch_up(5, p, false),
+                60 => {
+                    g.wheel(p, 1.12);
+                    g.twist_by(0.3);
+                    g.touch_down_long(1, p);
+                }
+                61 => g.touch_up(1, p, false),
+                65 => {
+                    k.mods.shift = true;
+                    k.key(K::Shift, true, false);
+                    k.key(K::W, true, false);
+                    k.text.push_str("W\\n \"#\" é");
+                }
+                70 => {
+                    // Up and down again within a frame.
+                    k.key(K::W, false, false);
+                    k.key(K::W, true, false);
+                }
+                72 => {
+                    k.key(K::W, false, false);
+                    k.key(K::Shift, false, false);
+                    k.mods.shift = false;
+                }
+                _ => {}
+            }
+            c.step(None, false);
+        }
+        let script = std::fs::read_to_string(&path).unwrap();
+        assert!(script.starts_with("# recorded at 64x32@2;"), "{script}");
+        let again = notes();
+        let mut c = core(&again);
+        c.player = Some(crate::script::Player::new(crate::script::parse(&script).unwrap()));
+        for _ in 0..80 {
+            c.step(None, false);
+        }
+        assert!(played.borrow().iter().any(|l| l.contains("LongPress")) && played.borrow().iter().any(|l| l.contains("Pinch")));
+        for (i, (a, b)) in played.borrow().iter().zip(again.borrow().iter()).enumerate() {
+            assert_eq!(a, b, "frame {}\n{script}", i + 1);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -906,6 +1042,7 @@ mod tests {
         assert_eq!(c.targets()[0].rect[0], 2.0, "frame 3 drew the box at x = 2");
         assert!(c.targets_changed, "the box moves every frame");
         // The dump is JSON even with a NaN in a rect, and carries the game's state.
+        assert!(!c.dump_json().contains('\n'), "one line, though `inspect` is indented");
         let j = crate::json::Json::parse(&c.dump_json()).expect("valid JSON");
         assert_eq!(j.get("frame").and_then(|f| f.as_f64()), Some(3.0));
         assert_eq!(j.at(&["game", "x"]).and_then(|x| x.as_f64()), Some(3.0));

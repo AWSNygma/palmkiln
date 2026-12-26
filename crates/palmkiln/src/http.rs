@@ -10,7 +10,7 @@
 //! iOS allows only `https` unless the app's Info.plist adds an App Transport Security
 //! exception. Responses up to the whole body are kept in memory.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// A request in flight (`get`, `post`, `send`).
@@ -36,30 +36,33 @@ impl Response {
 }
 
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static DONE: Mutex<Option<HashMap<u64, Result<Response, String>>>> = Mutex::new(None);
-/// Requests whose results nobody will poll (`forget`), dropped when they finish.
-static FORGOTTEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static STATE: Mutex<State> = Mutex::new(State { waiting: BTreeMap::new(), done: BTreeMap::new() });
+
+/// One lock over both lists, so `forget` and an arriving result can't miss each other.
+struct State {
+    /// Requests in flight; true once `forget`ten (the result is dropped when it arrives).
+    waiting: BTreeMap<u64, bool>,
+    done: BTreeMap<u64, Result<Response, String>>,
+}
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn finish(id: u64, r: Result<Response, String>) {
-    if let Ok(mut f) = FORGOTTEN.lock() {
-        if let Some(i) = f.iter().position(|&x| x == id) {
-            f.swap_remove(i);
-            return;
-        }
-    }
-    if let Ok(mut d) = DONE.lock() {
-        d.get_or_insert_with(HashMap::new).insert(id, r);
+    let mut s = state();
+    if s.waiting.remove(&id) == Some(false) {
+        s.done.insert(id, r);
     }
 }
 
 /// Drop this request's result when it arrives (or now, if it has): for requests the game
 /// never polls, such as analytics posts, so their bodies don't stay in memory.
 pub fn forget(r: Request) {
-    let done = DONE.lock().ok().and_then(|mut d| d.as_mut().and_then(|m| m.remove(&r.0))).is_some();
-    if !done {
-        if let Ok(mut f) = FORGOTTEN.lock() {
-            f.push(r.0);
-        }
+    let mut s = state();
+    s.done.remove(&r.0);
+    if let Some(forgotten) = s.waiting.get_mut(&r.0) {
+        *forgotten = true;
     }
 }
 
@@ -72,7 +75,7 @@ fn is_http(url: &str) -> bool {
 
 /// The result once the request has finished (then it is forgotten), else `None`.
 pub fn poll(r: Request) -> Option<Result<Response, String>> {
-    DONE.lock().ok()?.as_mut()?.remove(&r.0)
+    state().done.remove(&r.0)
 }
 
 pub fn get(url: &str) -> Request {
@@ -88,6 +91,7 @@ pub fn post(url: &str, body: &[u8], content_type: &str) -> Request {
 /// once). Fails if no data arrives for 30 s; a slow but steady response can take longer.
 pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state().waiting.insert(id, false);
     if !is_http(url) {
         finish(id, Err(format!("http: not an http or https URL: {url}")));
         return Request(id);
@@ -161,9 +165,9 @@ mod apple {
                 let mut body = Vec::new();
                 if !data.is_null() {
                     let n: usize = msg_send![data, length];
-                    let p: *const u8 = msg_send![data, bytes];
+                    let p: *const std::ffi::c_void = msg_send![data, bytes];
                     if !p.is_null() && n > 0 {
-                        body.extend_from_slice(std::slice::from_raw_parts(p, n));
+                        body.extend_from_slice(std::slice::from_raw_parts(p as *const u8, n));
                     }
                 }
                 super::finish(id, Ok(super::Response { status: status.clamp(0, u16::MAX as isize) as u16, body }));
@@ -227,7 +231,8 @@ mod tests {
     fn get_and_post_to_a_local_server() {
         let port = serve();
         let base = format!("http://127.0.0.1:{port}/");
-        let r = wait(get(&base)).expect("get");
+        let r2 = get(&base);
+        let r = wait(r2).expect("get");
         assert_eq!(r.status, 201);
         assert_eq!(r.json().unwrap().get("method").and_then(|m| m.as_str()), Some("GET"));
         let r = wait(post(&base, b"hi", "text/plain")).expect("post");
@@ -243,6 +248,9 @@ mod tests {
         forget(f);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(poll(f).is_none());
-        assert!(DONE.lock().unwrap().as_ref().is_none_or(|m| !m.contains_key(&f.0)));
+        assert!(!state().done.contains_key(&f.0) && !state().waiting.contains_key(&f.0));
+        // Forgetting one that was already polled keeps no record of it.
+        forget(r2);
+        assert!(!state().waiting.contains_key(&r2.0));
     }
 }

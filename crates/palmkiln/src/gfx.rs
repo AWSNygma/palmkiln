@@ -89,6 +89,9 @@ pub struct Renderer {
     draws: std::cell::Cell<u32>,
     overlay: Option<Overlay>,
     pub queue: wgpu::Queue,
+    /// Makes a new surface when the window is replaced (`replace_surface`).
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    instance: wgpu::Instance,
     /// `None` for an offscreen renderer (`Renderer::offscreen`).
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
@@ -681,6 +684,7 @@ impl Renderer {
             belt,
             device,
             queue,
+            instance,
             surface,
             config,
             pipeline,
@@ -714,6 +718,16 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
+    }
+
+    /// Draw to another surface from now on (iOS connected a new scene), keeping every texture
+    /// and pipeline.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn replace_surface(&mut self, make_surface: impl FnOnce(&wgpu::Instance) -> wgpu::Surface<'static>, width: u32, height: u32) {
+        // The old one first: its drawables are part of the memory iOS wanted back.
+        self.surface = None;
+        self.surface = Some(make_surface(&self.instance));
+        self.resize(width, height);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -868,10 +882,6 @@ impl Renderer {
         );
     }
 
-    /// Create a height-blended terrain (see `terrain.rs`). `materials` holds
-    /// `terrain::MATERIALS` square straight-RGBA8 layers of `mat_size`;
-    /// `splat` holds two `w x h` RGBA8 layers, one texel per tile. `repeat` is
-    /// tiles per material repeat. Returns the id for `Frame::terrain`.
     /// Compile a sprite fragment shader: WGSL defining `fn shade(f: Frag) -> vec4<f32>`,
     /// returning a premultiplied colour, with `sample(uv)`, `params.a`, `params.b`, `f.uv`,
     /// `f.color`, `f.local` (0..1 in the quad), `f.rect` (the sprite's texture region) and
@@ -914,6 +924,10 @@ impl Renderer {
         }
     }
 
+    /// Create a height-blended terrain (see `terrain.rs`). `materials` holds
+    /// `terrain::MATERIALS` square straight-RGBA8 layers of `mat_size`;
+    /// `splat` holds two `w x h` RGBA8 layers, one texel per tile. `repeat` is
+    /// tiles per material repeat. Returns the id for `Frame::terrain`.
     pub fn create_terrain(&mut self, mat_size: u32, materials: &[&[u8]], w: u32, h: u32, splat: &[u8], repeat: f32) -> u32 {
         self.create_terrain_with_relief(
             mat_size, materials, w, h, splat, repeat,
@@ -1901,7 +1915,6 @@ impl Renderer {
         println!("[gpu] capture frame x60 offscreen: record median={c:.3}ms p90={cp:.3}ms, record+GPU median={t:.3}ms p90={tp:.3}ms ({}x{})", self.config.width, self.config.height);
     }
 
-    /// A new encoder holding this frame's uploads: sprites, cameras, terrain uniform.
     /// Texture memory and the last frame's draw calls.
     pub fn stats(&self) -> RenderStats {
         let mut seen: Vec<*const wgpu::Texture> = Vec::new();
@@ -2016,6 +2029,7 @@ impl Renderer {
         Overlay { bind, font, white: Uv::from_px(wx + 1, wy + 1, 2, 2, 256, 128), cam, cam_bind, instances: Self::make_instances(&self.device, cap), cap, sprites: Vec::new() }
     }
 
+    /// A new encoder holding this frame's uploads: sprites, cameras, terrain uniform.
     fn upload(&mut self, frame: &Frame) -> wgpu::CommandEncoder {
         let n = frame.sprites.len() as u64;
         let render_world = frame.world;
@@ -2133,7 +2147,6 @@ impl Renderer {
         pass.draw(0..4, 0..1);
     }
 
-    /// Record the main pass (terrain, then the sprite layers) into `view`.
     /// Draw `frame.batches[range]` into `pass` with the sprite pipelines (the default one is
     /// set and the instance buffer bound here). Returns the draw calls.
     fn draw_batches(&self, pass: &mut wgpu::RenderPass, frame: &Frame, range: std::ops::Range<usize>, n: u64) -> u32 {
@@ -2195,6 +2208,7 @@ impl Renderer {
         draws
     }
 
+    /// Record the main pass (terrain, then the sprite layers) into `view`.
     fn draw(&self, frame: &Frame, view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder, timed: bool) {
         let n = (frame.sprites.len() as u64).min(self.capacity);
         let timer = if timed { self.timer.as_ref() } else { None };
@@ -2526,6 +2540,57 @@ mod tests {
 
     /// ASTC and RGBA8 texture data become sprites: compressed where the GPU samples it,
     /// decoded on the CPU where it doesn't, the same picture either way.
+    #[cfg(feature = "3d")]
+    #[test]
+    fn a_group_of_a_destroyed_mesh_does_not_draw_the_next_one() {
+        if !gpu() {
+            return;
+        }
+        let mut r = super::Renderer::offscreen(32, 32);
+        let mut b = crate::mesh::MeshBuilder::new();
+        b.cube(glam::Vec3::ZERO, glam::Vec3::ONE, [255; 4]);
+        let cube = b.finish();
+        let first = r.upload_mesh(&cube);
+        let group = r.create_instance_group(first, &[crate::gfx3d::Instance { model: glam::Mat4::IDENTITY.to_cols_array_2d(), tint: [1.0; 4] }]);
+        let drawn = |r: &mut super::Renderer| {
+            let mut f = crate::sprite::Frame::default();
+            f.scene.enabled = true;
+            f.scene.look(glam::Vec3::new(0.0, 2.0, 8.0), glam::Vec3::ZERO, 0.8, 1.0);
+            f.scene.draw_group(group);
+            r.render(&f);
+            r.scene_drawn().0
+        };
+        assert_eq!(drawn(&mut r), 1);
+        r.destroy_mesh(first);
+        assert_eq!(r.upload_mesh(&cube), first, "the slot is used again");
+        assert_eq!(drawn(&mut r), 0);
+    }
+
+    #[test]
+    fn narrow_spotlights_are_bright_inside() {
+        use crate::{post2d::Light2D, Cam, Frame, Rgba, Uv, V2};
+        if !gpu() {
+            return;
+        }
+        let mut r = super::Renderer::offscreen(200, 100);
+        let white = r.create_texture(1, 1, &[255; 4], super::Filter::Nearest);
+        let mut lit = |half: f32| {
+            let mut f = Frame::default();
+            f.world = crate::camera::ui_uniform(V2::new(200.0, 100.0));
+            f.layer(white, Cam::World);
+            f.rect(0.0, 0.0, 200.0, 100.0, Uv::FULL, Rgba::rgb(200, 200, 200));
+            f.lights.enabled = true;
+            f.lights.ambient = [0.0; 3];
+            f.lights.add(Light2D::spot(V2::new(10.0, 50.0), 400.0, [1.0; 3], 1.0, 0.0, half));
+            let im = r.capture_image(&f);
+            let px = |x: usize, y: usize| im.data[(y * 200 + x) * 4];
+            (px(100, 50), px(100, 95))
+        };
+        let (wide, narrow) = (lit(0.8), lit(0.17));
+        assert!(narrow.0.abs_diff(wide.0) < 6, "{narrow:?} {wide:?}");
+        assert_eq!(narrow.1, 0, "and dark outside");
+    }
+
     #[cfg(feature = "ktx2")]
     #[test]
     fn compressed_sprite_textures_draw() {

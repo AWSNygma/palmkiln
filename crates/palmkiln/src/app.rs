@@ -356,18 +356,20 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if self.device.is_none() {
-                    self.core.ppp = scale_factor as f32;
+                    let s = scale_factor as f32;
+                    if self.core.ppp > 0.0 {
+                        // In pixels: the same distance in points on the new display.
+                        self.core.gestures.slop *= s / self.core.ppp;
+                    }
+                    self.core.ppp = s;
                 }
             }
             WindowEvent::Focused(false) => self.core.keyboard.release_all(),
             WindowEvent::CursorLeft { .. } => self.core.mouse.pos = None,
             WindowEvent::RedrawRequested if self.benching => {}
             WindowEvent::RedrawRequested => {
-                self.core.hover = if self.capture_isolated || self.mouse_down {
-                    None
-                } else {
-                    Some(self.mouse)
-                };
+                // Nothing is under the cursor while it's outside the window.
+                self.core.hover = self.core.mouse.pos.filter(|_| !self.capture_isolated && !self.mouse_down);
                 let start = Instant::now();
                 self.core.tick();
                 // Full rate: the display paces presentation (Fifo). Below it (menus at 30 fps,

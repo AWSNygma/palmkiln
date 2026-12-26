@@ -283,6 +283,8 @@ struct ScrollState {
     offset: f32,
     vel: f32,
     content: f32,
+    /// Seconds a finger has rested on it since it last moved.
+    still: f32,
 }
 
 /// What a drag in progress belongs to.
@@ -491,6 +493,10 @@ impl<'a> Ui<'a> {
                 activate = nav.activate && pos.is_some() && !first;
             }
             st.focus_visible = st.focus.is_some();
+            if first {
+                // This press only shows where the focus is; it doesn't act on it unseen.
+                nav = Nav { activate: false, left: false, right: false, ..nav };
+            }
         }
         let theme_pt = theme.text_pt;
         let mut names = std::mem::take(&mut st.scratch_names);
@@ -736,8 +742,9 @@ impl<'a> Ui<'a> {
 
     fn tapped(&self, r: Option<Rect>) -> Option<V2> {
         let r = r?;
+        // Holding a button before letting go still presses it.
         self.input.gestures.iter().find_map(|g| match g {
-            Gesture::Tap { pos } if r.contains(*pos) => Some(*pos),
+            Gesture::Tap { pos } | Gesture::LongPressEnd { pos } if r.contains(*pos) => Some(*pos),
             _ => None,
         })
     }
@@ -951,7 +958,8 @@ impl<'a> Ui<'a> {
         if adjust != 0 {
             *value += step * 2.0 * adjust as f32;
         }
-        *value = value.clamp(lo, hi);
+        // Not `clamp`, which panics when the range is empty (a list with nothing in it).
+        *value = value.max(lo).min(hi.max(lo));
         if !shown.is_empty() {
             let c = self.theme.text;
             let lr = Rect::new(r.x, r.y, r.w, lh);
@@ -981,7 +989,7 @@ impl<'a> Ui<'a> {
         let vis = self.visible(r);
         let mut res = FieldResult::default();
         let editing = self.st.editing.as_deref() == Some(name.as_str());
-        if (self.tapped(vis).is_some() || (focused && self.nav.activate)) && !editing {
+        if (self.tapped(vis).is_some() || (focused && self.activate)) && !editing {
             self.st.editing = Some(name.clone());
             self.st.focus = Some(name.clone());
             self.st.time = 0.0;
@@ -1008,7 +1016,7 @@ impl<'a> Ui<'a> {
                 self.st.editing = None;
             }
             // A tap anywhere else ends editing.
-            let elsewhere = self.input.gestures.iter().any(|g| matches!(g, Gesture::Tap { pos } if !r.contains(*pos)));
+            let elsewhere = self.input.gestures.iter().any(|g| matches!(g, Gesture::Tap { pos } | Gesture::LongPressEnd { pos } if !r.contains(*pos)));
             if elsewhere {
                 self.st.editing = None;
             }
@@ -1022,7 +1030,9 @@ impl<'a> Ui<'a> {
         let s = s.to_string();
         // Text longer than the field is clipped to it; while typing, it slides left so the
         // end (and the caret) stay in view.
-        let tw = self.text_size(&s).x;
+        // A TrueType line is measured without its trailing spaces, which the caret should
+        // follow: measure them against a full stop.
+        let tw = if s.ends_with(' ') { self.text_size(&format!("{s}.")).x - self.text_size(".").x } else { self.text_size(&s).x };
         let shift = if editing && !text.is_empty() { (tw + self.pt(4.0) - inner.w).max(0.0) } else { 0.0 };
         let clip = match self.clip {
             Some(c) => inner.intersection(c),
@@ -1040,7 +1050,7 @@ impl<'a> Ui<'a> {
             self.layer();
         }
         if editing {
-            let w = if text.is_empty() { 0.0 } else { self.text_size(text).x - shift };
+            let w = if text.is_empty() { 0.0 } else { tw - shift };
             let blink = (self.st.time * 2.0).fract() < 0.6;
             if blink {
                 let ch = self.text_size("M").y * 1.2;
@@ -1090,15 +1100,19 @@ impl<'a> Ui<'a> {
         let dt = self.input.dt.max(1e-4);
         let mut s = self.st.scroll.get(&name).copied().unwrap_or_default();
         if self.st.drag.as_ref() == Some(&DragOwner::Scroll(name.clone())) {
-            for g in self.input.gestures {
-                match g {
-                    Gesture::Drag { delta, .. } => {
-                        s.offset -= delta.y;
-                        s.vel = -delta.y / dt;
-                    }
-                    Gesture::DragEnd { .. } => {}
-                    _ => {}
+            let moved: Vec<f32> = self.input.gestures.iter().filter_map(|g| if let Gesture::Drag { delta, .. } = g { Some(delta.y) } else { None }).collect();
+            if moved.is_empty() {
+                // Resting before letting go doesn't fling. A frame or two without movement is
+                // only the touch screen and the display out of step.
+                s.still += dt;
+                if s.still > 0.05 {
+                    s.vel = 0.0;
                 }
+            } else {
+                let dy: f32 = moved.iter().sum();
+                s.offset -= dy;
+                s.vel = -dy / dt;
+                s.still = 0.0;
             }
         } else if s.vel.abs() > 1.0 {
             s.offset += s.vel * dt;
@@ -1163,7 +1177,9 @@ impl<'a> Ui<'a> {
             ui.scope(&n, |ui| {
                 let row = ui.pt(ui.theme.row_pt);
                 for (i, it) in items.iter().enumerate() {
-                    let (shown, name) = ui.name_of(&format!("{}##{i}", it.as_ref()));
+                    // The item is shown as it is, `##` and all.
+                    let shown = it.as_ref().to_string();
+                    let (_, name) = ui.name_of(&format!("##{i}"));
                     // Rows scrolled out of view take their space and their place in the
                     // focus order, but aren't measured or drawn.
                     if let Some(r) = ui.peek_column(row) {
@@ -1205,7 +1221,7 @@ impl<'a> Ui<'a> {
                 _ => {}
             }
         }
-        if self.input.gestures.iter().any(|g| matches!(g, Gesture::Tap { .. })) && self.st.editing.as_ref().is_some_and(|e| !self.order.contains(e)) {
+        if self.input.gestures.iter().any(|g| matches!(g, Gesture::Tap { .. } | Gesture::LongPressEnd { .. })) && self.st.editing.as_ref().is_some_and(|e| !self.order.contains(e)) {
             self.st.editing = None;
         }
         // The field being edited is no longer drawn (the screen changed): stop editing.
@@ -1478,6 +1494,76 @@ mod tests {
         }
         let (_, f) = run(&mut st, &[], &mut sel);
         assert_eq!(f.targets.last().unwrap().name, "saves.29");
+    }
+
+    #[test]
+    fn a_resting_finger_does_not_fling() {
+        let items: Vec<String> = (0..30).map(|i| format!("Base ##{i}")).collect();
+        let mut st = UiState::default();
+        let kb = Keyboard::default();
+        let mut sel = None;
+        let mut run = |st: &mut UiState, g: &[Gesture]| {
+            let mut frame = Frame::default();
+            let th = theme();
+            let mut font = Mono;
+            let mut ui = Ui::new(input(g, &kb), &mut frame, st, &mut font, &th);
+            ui.list("saves", 200.0, &items, &mut sel);
+            drop(ui);
+            frame
+        };
+        let f = run(&mut st, &[]);
+        assert_eq!(f.targets[3].label.as_deref(), Some("Base ##3"), "an item is text, not a label with a name");
+        let p = V2::new(100.0, 150.0);
+        run(&mut st, &[Gesture::DragStart { start: p, pos: p, long: false }]);
+        // Two moves in one frame count together.
+        let d = V2::new(0.0, -30.0);
+        run(&mut st, &[Gesture::Drag { pos: p + d, delta: d, long: false }, Gesture::Drag { pos: p + d * 2.0, delta: d, long: false }]);
+        assert!((st.scroll["saves"].vel - 3600.0).abs() < 1.0, "{}", st.scroll["saves"].vel);
+        run(&mut st, &[]);
+        assert!(st.scroll["saves"].vel > 0.0, "one frame without a move isn't a stop");
+        for _ in 0..5 {
+            run(&mut st, &[]);
+        }
+        let at = st.scroll["saves"].offset;
+        run(&mut st, &[Gesture::DragEnd { pos: p + d * 2.0, long: false }]);
+        run(&mut st, &[]);
+        assert_eq!(st.scroll["saves"].offset, at);
+    }
+
+    #[test]
+    fn long_presses_press_and_hidden_focus_only_shows() {
+        let mut st = UiState::default();
+        let kb = Keyboard::default();
+        let (mut music, mut vol, mut name) = (true, 0.5, String::new());
+        let (_, f) = menu(&mut st, &[], &kb, &mut music, &mut vol, &mut name);
+        let at = |n: &str| {
+            let [x, y] = f.find_target(n).unwrap().center();
+            V2::new(x, y)
+        };
+        let (play, _) = menu(&mut st, &[Gesture::LongPressEnd { pos: at("menu.play") }], &kb, &mut music, &mut vol, &mut name);
+        assert!(play, "held a moment, then let go");
+        // The focus was left on the toggle, unseen since the last touch.
+        st.focus = Some("menu.music".into());
+        st.focus_visible = false;
+        let mut right = Keyboard::default();
+        right.key(KeyCode::Right, true, false);
+        menu(&mut st, &[], &right, &mut music, &mut vol, &mut name);
+        assert!(music && st.focus_visible, "the first press shows the focus");
+        menu(&mut st, &[], &right, &mut music, &mut vol, &mut name);
+        assert!(!music, "the second acts");
+        // A field that was typed in doesn't start again on a hidden Enter.
+        st.focus = Some("menu.name".into());
+        st.focus_visible = false;
+        let mut enter = Keyboard::default();
+        enter.key(KeyCode::Enter, true, false);
+        menu(&mut st, &[], &enter, &mut music, &mut vol, &mut name);
+        assert!(st.editing.is_none());
+        // An empty range doesn't panic.
+        let mut frame = Frame::default();
+        let (th, mut font, mut v) = (theme(), Mono, 3.0);
+        let mut ui = Ui::new(input(&[], &kb), &mut frame, &mut st, &mut font, &th);
+        ui.slider("Slot", &mut v, 0.0..=-1.0);
+        assert_eq!(v, 0.0);
     }
 
     #[test]
