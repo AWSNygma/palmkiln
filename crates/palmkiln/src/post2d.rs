@@ -247,7 +247,9 @@ fn fs_light(i: LOut) -> @location(0) vec4<f32> {
     f = f * f;
     if (i.cone.w > 0.5) {
         let c = dot(normalize(i.d + vec2<f32>(1e-5, 0.0)), i.cone.xy);
-        f = f * smoothstep(i.cone.z, i.cone.z + 0.08, c);
+        // A soft edge, narrower in a narrow beam, which has to reach full brightness inside.
+        let full = max(min(i.cone.z + 0.08, mix(i.cone.z, 1.0, 0.8)), i.cone.z + 1e-4);
+        f = f * smoothstep(i.cone.z, full, c);
     }
     return vec4<f32>(i.color.rgb * f, 0.0);
 }

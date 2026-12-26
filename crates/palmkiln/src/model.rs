@@ -584,6 +584,7 @@ impl ModelData {
                     out.warnings.push(format!("mesh {}: primitive mode {:?} skipped", m.name, prim.mode()));
                     continue;
                 }
+                crate::mesh::check_primitive(&prim).map_err(|e| format!("mesh {}: {e}", m.name))?;
                 let reader = prim.reader(|b| match b.source() {
                     gltf::buffer::Source::Bin => blob,
                     _ => None,
@@ -823,6 +824,12 @@ pub struct ModelInfo {
     pub bounds: (Vec3, Vec3),
     pub sphere: (Vec3, f32),
     pub skinned: bool,
+    /// Per node: reachable from `ModelData::roots` (every node when that is empty). Others
+    /// can still be joints, but their meshes aren't drawn.
+    pub(crate) in_scene: Vec<bool>,
+    /// Spheres that move with a node, for `posed_sphere`: (node, centre and radius in its
+    /// space). A rigid mesh has one; a skinned one has one for each joint it follows.
+    reach: Vec<(usize, Vec3, f32)>,
 }
 
 impl ModelInfo {
@@ -919,7 +926,16 @@ impl ModelInfo {
             bounds: (Vec3::ZERO, Vec3::ZERO),
             sphere: (Vec3::ZERO, 0.0),
             skinned: !d.skins.is_empty(),
+            in_scene: vec![d.roots.is_empty(); d.nodes.len()],
+            reach: Vec::new(),
         };
+        let mut stack = d.roots.clone();
+        while let Some(i) = stack.pop() {
+            if i < d.nodes.len() && !std::mem::replace(&mut info.in_scene[i], true) {
+                stack.extend(&d.nodes[i].children);
+            }
+        }
+        info.reach = reach(d, &info.in_scene);
         let rest = info.rest_pose();
         let mut world = Vec::new();
         info.world_matrices(&rest, &mut world);
@@ -929,7 +945,7 @@ impl ModelInfo {
         let mut lo = Vec3::splat(f32::MAX);
         let mut hi = Vec3::splat(f32::MIN);
         for (ni, n) in d.nodes.iter().enumerate() {
-            let Some(mi) = n.mesh else { continue };
+            let Some(mi) = n.mesh.filter(|_| info.in_scene[ni]) else { continue };
             let mut mlo = Vec3::splat(f32::MAX);
             let mut mhi = Vec3::splat(f32::MIN);
             for p in &d.meshes[mi].primitives {
@@ -970,6 +986,21 @@ impl ModelInfo {
         info
     }
 
+    /// A sphere (model space) around the model posed so that its nodes are at `world`
+    /// (`world_matrices`). Skinned vertices are blends of where their joints carry them, so
+    /// they stay inside the joints' spheres.
+    pub fn posed_sphere(&self, world: &[Mat4]) -> (Vec3, f32) {
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for &(node, c, r) in &self.reach {
+            let m = &world[node];
+            let scale = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+            let (c, r) = (m.transform_point3(c), Vec3::splat(r * scale));
+            lo = lo.min(c - r);
+            hi = hi.max(c + r);
+        }
+        if lo.x > hi.x { self.sphere } else { sphere_of(lo, hi) }
+    }
+
     pub fn node(&self, name: &str) -> Option<usize> {
         self.nodes.iter().position(|n| n.name == name)
     }
@@ -999,6 +1030,55 @@ impl ModelInfo {
             o.extend(p.joints.iter().zip(&p.inverse_bind).map(|(&j, ibm)| world[j] * *ibm));
         }
     }
+}
+
+/// `ModelInfo::reach`. Morph targets are counted at full weight.
+fn reach(d: &ModelData, in_scene: &[bool]) -> Vec<(usize, Vec3, f32)> {
+    let mut out = Vec::new();
+    for (ni, n) in d.nodes.iter().enumerate() {
+        let Some(mi) = n.mesh.filter(|_| in_scene[ni]) else { continue };
+        let skin = n.skin.and_then(|s| d.skins.get(s));
+        // Box around the vertices each joint moves, in the joint's space; the last is the
+        // node's own, for primitives without a skin.
+        let joints = skin.map_or(0, |s| s.joints.len());
+        let mut boxes = vec![(Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)); joints + 1];
+        let mut morph = 0.0f32;
+        let mut add = |k: usize, p: Vec3| {
+            boxes[k].0 = boxes[k].0.min(p);
+            boxes[k].1 = boxes[k].1.max(p);
+        };
+        for p in &d.meshes[mi].primitives {
+            morph = morph.max(p.targets.iter().map(|t| t.positions.iter().map(|&v| Vec3::from(v).length()).fold(0.0, f32::max)).sum());
+            for (vi, v) in p.vertices.iter().enumerate() {
+                let pos = Vec3::from(v.pos);
+                match (skin, p.skin.get(vi)) {
+                    (Some(s), Some(sv)) => {
+                        for k in 0..4 {
+                            let j = sv.joints[k] as usize;
+                            if sv.weights[k] > 0.0 && j < joints {
+                                add(j, s.inverse_bind[j].transform_point3(pos));
+                            }
+                        }
+                    }
+                    _ => add(joints, pos),
+                }
+            }
+        }
+        for (k, &(lo, hi)) in boxes.iter().enumerate() {
+            if lo.x <= hi.x {
+                let (c, r) = sphere_of(lo, hi);
+                let (node, grow) = match skin {
+                    Some(s) if k < joints => {
+                        let m = &s.inverse_bind[k];
+                        (s.joints[k], m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length()))
+                    }
+                    _ => (ni, 1.0),
+                };
+                out.push((node, c, r + morph * grow));
+            }
+        }
+    }
+    out
 }
 
 /// Bounding sphere of an axis-aligned box.

@@ -154,8 +154,12 @@ fn deform(v: VIn, i: IIn) -> Deformed {
     let det = dot(m3[0], cross(m3[1], m3[2]));
     var o: Deformed;
     o.world = (m * vec4<f32>(p, 1.0)).xyz;
-    o.normal = cof * n * select(1.0, -1.0, det < 0.0);
-    o.tangent = vec4<f32>(m3 * v.tangent.xyz, v.tangent.w * select(1.0, -1.0, det < 0.0));
+    // Unit length here, at the vertices, as MikkTSpace expects: otherwise the model's scale
+    // would weaken or strengthen its normal maps.
+    let nw = cof * n * select(1.0, -1.0, det < 0.0);
+    let tw = m3 * v.tangent.xyz;
+    o.normal = nw * inverseSqrt(max(dot(nw, nw), 1e-30));
+    o.tangent = vec4<f32>(tw * inverseSqrt(max(dot(tw, tw), 1e-30)), v.tangent.w * select(1.0, -1.0, det < 0.0));
     return o;
 }
 
@@ -181,6 +185,8 @@ struct SOut {
     @location(0) uv: vec2<f32>,
     @location(1) alpha: f32,
     @location(2) uv1: vec2<f32>,
+    // DrawOpts::opacity, which `alpha` has in it.
+    @location(3) @interpolate(flat) opacity: f32,
 };
 
 fn pick_uv(which: f32, uv0: vec2<f32>, uv1: vec2<f32>) -> vec2<f32> {
@@ -195,13 +201,14 @@ fn vs_shadow(v: VIn, i: IIn) -> SOut {
     o.uv = v.uv + i.params.zw;
     o.uv1 = v.uv1;
     o.alpha = v.color.a * i.tint.a;
+    o.opacity = bitcast<f32>(i.idx1.w);
     return o;
 }
 
 @fragment
 fn fs_shadow_mask(i: SOut) {
     let a = mat.base.a * i.alpha * textureSample(base_tex, mat_samp, pick_uv(mat.sets.x, i.uv, i.uv1)).a;
-    if (a < mat.alpha.x) {
+    if (a < mat.alpha.x * i.opacity) {
         discard;
     }
 }
@@ -502,9 +509,13 @@ fn fs_blend(in: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     return c;
 }
 
-// Depth only (colour writes are masked off).
+// Depth only (colour writes are masked off), with the holes `fs_blend` leaves.
 @fragment
 fn fs_depth(in: VOut) -> @location(0) vec4<f32> {
+    let a = base_color(in).a;
+    if (u32(mat.alpha.w + 0.5) == 1u && a < mat.alpha.x * in.opacity) {
+        discard;
+    }
     return vec4<f32>(0.0);
 }
 
@@ -556,12 +567,7 @@ fn vs_quad(q: QIn) -> QOut {
     o.clip = view.view_proj * vec4<f32>(p, 1.0);
     o.uv = mix(q.uv.xy, q.uv.zw, corner);
     o.color = q.color;
-    var f = 0.0;
-    if (view.fog_color.a > 0.0) {
-        let d = distance(p, view.cam_pos.xyz);
-        f = saturate((d - view.fog.x) / max(view.fog.y - view.fog.x, 1e-4)) * view.fog_color.a;
-    }
-    o.fog = f;
+    o.fog = fog_factor(p);
     return o;
 }
 

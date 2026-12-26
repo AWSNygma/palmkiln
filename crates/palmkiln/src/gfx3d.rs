@@ -205,14 +205,16 @@ impl Scene {
 
     /// `look` with its own near and far clip distances.
     pub fn look_range(&mut self, eye: Vec3, target: Vec3, fov_y: f32, aspect: f32, near: f32, far: f32) {
-        let view = look_at_mat4(eye, target, Vec3::Y);
+        let fwd = (target - eye).normalize_or(Vec3::NEG_Z);
+        // Straight up or down, Y is no guide to which way is up on screen.
+        let up = if fwd.y.abs() > 0.9999 { Vec3::Z } else { Vec3::Y };
+        let view = look_at_mat4(eye, if target == eye { eye + fwd } else { target }, up);
         let proj = directx::perspective(fov_y, aspect.max(0.01), near, far);
         self.view_proj = proj * view;
         self.cam_pos = eye;
         self.near = near;
         self.far = far;
-        let fwd = (target - eye).normalize();
-        self.cam_right = fwd.cross(Vec3::Y).normalize();
+        self.cam_right = fwd.cross(up).normalize();
         self.cam_up = self.cam_right.cross(fwd).normalize();
     }
 
@@ -837,6 +839,15 @@ impl Renderer3D {
         if let Some(m) = self.meshes.get_mut(id.0 as usize) {
             *m = None;
         }
+        // Its slot will be used again: groups and LODs that named it draw nothing from now on.
+        for g in self.groups.iter_mut().flatten().filter(|g| g.mesh == id) {
+            g.mesh = MeshId(u32::MAX);
+        }
+        for l in self.meshes.iter_mut().flatten().flat_map(|m| &mut m.lods) {
+            if l.1 == Some(id) {
+                l.1 = None;
+            }
+        }
     }
 
     /// Sort `instances` into spatial clusters (Morton order of their bounding-sphere
@@ -1342,6 +1353,15 @@ mod tests {
         assert_eq!(std::mem::size_of::<Instance>(), 80);
         assert_eq!(std::mem::size_of::<Fx>(), 52);
         assert_eq!(std::mem::size_of::<Globals>(), 2 * 64 + 11 * 16);
+    }
+
+    #[test]
+    fn a_camera_looking_straight_down_sees() {
+        let mut s = Scene::default();
+        s.look(Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO, 0.8, 1.5);
+        let p = s.view_proj.project_point3(Vec3::ZERO);
+        assert!(p.is_finite() && p.x.abs() < 1e-4 && p.y.abs() < 1e-4, "{p}");
+        assert!((s.cam_right.length() - 1.0).abs() < 1e-4 && (s.cam_up.length() - 1.0).abs() < 1e-4);
     }
 
     #[test]

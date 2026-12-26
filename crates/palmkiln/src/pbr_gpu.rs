@@ -128,6 +128,8 @@ struct PipeKey {
     kind: Kind,
     double_sided: bool,
     alpha: bool,
+    /// Front faces wind clockwise (a mirrored transform).
+    mirrored: bool,
 }
 
 struct GpuPrim {
@@ -135,7 +137,8 @@ struct GpuPrim {
     index_count: u32,
     base_vertex: u32,
     vertex_count: u32,
-    skin_offset: u32,
+    /// Joint indices and weights for each skin the mesh is drawn with: (skin, offset).
+    skins: Vec<(u32, u32)>,
     morph_offset: u32,
     skinned: bool,
     morphs: bool,
@@ -263,7 +266,6 @@ pub(crate) struct PbrRenderer {
     default_material: GpuMaterial,
     _default_mat_buf: wgpu::Buffer,
     models: Vec<Option<GpuModel>>,
-    generation: u32,
     envs: Vec<Option<GpuEnv>>,
     black_env: wgpu::BindGroup,
     targets: HashMap<Option<u32>, ViewTargets>,
@@ -711,7 +713,6 @@ impl PbrRenderer {
             default_material: GpuMaterial { bind: default_bind, alpha: AlphaMode::Opaque, double_sided: false },
             _default_mat_buf: default_mat_buf,
             models: Vec::new(),
-            generation: 0,
             envs: Vec::new(),
             black_env,
             targets: HashMap::new(),
@@ -984,9 +985,15 @@ impl PbrRenderer {
                 idx32.extend_from_slice(&p.indices);
             }
             let skinned = !p.skin.is_empty() && p.skin.len() == p.vertices.len();
-            let skin_offset = words.len() as u32;
-            if skinned {
-                let remap = info.meshes[*mi].skin.map(|s| &info.skin_palette[s].1);
+            // Two nodes may draw one mesh with different skins, whose joints sit in different
+            // places in the palette.
+            let mut skins: Vec<(u32, u32)> = Vec::new();
+            let mut used: Vec<usize> = data.nodes.iter().filter(|n| skinned && n.mesh == Some(*mi)).filter_map(|n| n.skin).collect();
+            used.sort_unstable();
+            used.dedup();
+            for skin in used {
+                skins.push((skin as u32, words.len() as u32));
+                let remap = info.skin_palette.get(skin).map(|s| &s.1);
                 for s in &p.skin {
                     let j = s.joints.map(|j| remap.and_then(|r| r.get(j as usize).copied()).unwrap_or(j));
                     words.push(j[0] as u32 | ((j[1] as u32) << 16));
@@ -1010,7 +1017,7 @@ impl PbrRenderer {
                 index_count: p.indices.len() as u32,
                 base_vertex,
                 vertex_count: p.vertices.len() as u32,
-                skin_offset,
+                skins,
                 morph_offset,
                 skinned,
                 morphs: !p.targets.is_empty(),
@@ -1038,9 +1045,11 @@ impl PbrRenderer {
         for w in warnings {
             eprintln!("[pbr] {w}");
         }
-        self.generation += 1;
+        // Never repeated, by another renderer (`configure_pbr`) either.
+        static GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let gm = GpuModel {
-            generation: self.generation,
+            generation,
             vbuf,
             ibuf,
             index: if small { wgpu::IndexFormat::Uint16 } else { wgpu::IndexFormat::Uint32 },
@@ -1059,7 +1068,7 @@ impl PbrRenderer {
                 self.models.len() - 1
             }
         };
-        Model { id: ModelId { slot: slot as u32, generation: self.generation }, info }
+        Model { id: ModelId { slot: slot as u32, generation }, info }
     }
 
     pub(crate) fn destroy_model(&mut self, id: ModelId) {
@@ -1100,6 +1109,9 @@ impl PbrRenderer {
                 (w, h, std::borrow::Cow::Owned(v))
             }
         };
+        // The sun in an unclipped HDR photograph is past what a half float holds, and one
+        // infinite texel would spread over the whole environment.
+        let rgb: Vec<f32> = rgb.iter().map(|v| if v.is_nan() { 0.0 } else { v.clamp(0.0, 65504.0) }).collect();
         let sh = sh9(w, h, &rgb);
         // Source with box-filtered mips, as 16-bit float.
         let src_levels = 32 - w.max(h).leading_zeros();
@@ -1113,7 +1125,7 @@ impl PbrRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let mut level: Vec<f32> = rgb.into_owned();
+        let mut level = rgb;
         let (mut lw, mut lh) = (w, h);
         for mip in 0..src_levels {
             let px: Vec<u16> = level.chunks_exact(3).flat_map(|c| [f16_bits(c[0]), f16_bits(c[1]), f16_bits(c[2]), f16_bits(1.0)]).collect();
@@ -1211,16 +1223,10 @@ impl PbrRenderer {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&cube_view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.env_samp) }],
         });
         let env = GpuEnv { bind, sh, max_mip: (mips - 1) as f32 };
-        match self.envs.iter().position(|e| e.is_none()) {
-            Some(i) => {
-                self.envs[i] = Some(env);
-                EnvId(i as u32)
-            }
-            None => {
-                self.envs.push(Some(env));
-                EnvId(self.envs.len() as u32 - 1)
-            }
-        }
+        // A new slot each time: `PbrScene::environment` lasts from frame to frame, and one
+        // still naming a destroyed environment must not pick up its successor.
+        self.envs.push(Some(env));
+        EnvId(self.envs.len() as u32 - 1)
     }
 
     pub(crate) fn destroy_environment(&mut self, id: EnvId) {
@@ -1253,6 +1259,7 @@ impl PbrRenderer {
             stencil: Default::default(),
             bias,
         };
+        let front_face = if key.mirrored { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw };
         let cull = if key.double_sided { None } else { Some(wgpu::Face::Back) };
         let shader = &self.shader;
         let pipe = match key.kind {
@@ -1269,7 +1276,7 @@ impl PbrRenderer {
                     label: Some("pbr mesh"),
                     layout: Some(&self.mesh_pl),
                     vertex: wgpu::VertexState { module: shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &mesh_buffers },
-                    primitive: wgpu::PrimitiveState { cull_mode: cull, ..Default::default() },
+                    primitive: wgpu::PrimitiveState { cull_mode: cull, front_face, ..Default::default() },
                     depth_stencil: Some(depth(write, Default::default(), wgpu::CompareFunction::GreaterEqual)),
                     multisample: wgpu::MultisampleState { count: msaa, mask: !0, alpha_to_coverage_enabled: a2c },
                     fragment: Some(wgpu::FragmentState {
@@ -1405,7 +1412,7 @@ impl PbrRenderer {
             (_, true) => Kind::ShadowMask,
             (_, false) => Kind::ShadowOpaque,
         };
-        PipeKey { kind, double_sided: mat.double_sided && pass < 2, alpha: alpha && pass < 2 }
+        PipeKey { kind, double_sided: mat.double_sided && pass < 2, alpha: alpha && pass < 2, mirrored: it.mirrored && pass < 2 }
     }
 
     /// Cull, sort and upload every view's draws. `views`: offscreen scenes (with their
@@ -1540,7 +1547,7 @@ impl PbrRenderer {
                     order.sort_by_cached_key(|&k| {
                         let it = &items[k as usize];
                         let pk = self.key_of(it, pass, alpha);
-                        (pk.kind as u8, pk.double_sided, it.model.slot, it.material, it.prim)
+                        (pk.kind as u8, pk.double_sided, pk.mirrored, it.model.slot, it.material, it.prim)
                     });
                     self.order = order;
                 }
@@ -1557,8 +1564,9 @@ impl PbrRenderer {
                     }
                     let gp = &self.model(it.model).expect("live model").prims[it.prim as usize];
                     let mut inst = it.inst;
-                    inst.idx0[0] = if gp.skinned && inst.idx0[0] != NO_JOINTS { inst.idx0[0] + palette_base } else { NO_JOINTS };
-                    inst.idx0[1] = gp.skin_offset;
+                    let skin = gp.skins.iter().find(|s| s.0 == it.skin).filter(|_| gp.skinned && inst.idx0[0] != NO_JOINTS);
+                    inst.idx0[0] = if skin.is_some() { inst.idx0[0] + palette_base } else { NO_JOINTS };
+                    inst.idx0[1] = skin.map_or(0, |s| s.1);
                     inst.idx0[2] = gp.morph_offset;
                     inst.idx0[3] = gp.vertex_count;
                     inst.idx1[0] += weights_base;
@@ -1622,7 +1630,7 @@ impl PbrRenderer {
             self.quads.extend_from_slice(&scene.quads);
             self.batches.extend(scene.quad_batches.iter().map(|b| Batch { tex: b.tex, start: b.start + qbase, end: b.end + qbase }));
             if self.batches.len() > decal_start {
-                self.pipeline(device, PipeKey { kind: Kind::Quad, double_sided: true, alpha });
+                self.pipeline(device, PipeKey { kind: Kind::Quad, double_sided: true, alpha, mirrored: false });
             }
             let t = self.targets.get(&key).expect("targets");
             let bloom_on = scene.post.bloom.intensity > 0.0;
@@ -1749,7 +1757,7 @@ impl PbrRenderer {
         if batches.is_empty() {
             return;
         }
-        let Some(p) = self.pipes.get(&PipeKey { kind: Kind::Quad, double_sided: true, alpha }) else { return };
+        let Some(p) = self.pipes.get(&PipeKey { kind: Kind::Quad, double_sided: true, alpha, mirrored: false }) else { return };
         pass.set_pipeline(p);
         pass.set_bind_group(0, &self.view_bind, &[view_offset]);
         pass.set_vertex_buffer(0, self.quad_buf.slice(..));
@@ -1920,5 +1928,167 @@ mod tests {
         let sh = sh9(w, h, &top);
         let eval = |n: Vec3| sh[0][0] * 0.282095 + sh[1][0] * 0.488603 * n.y + sh[2][0] * 0.488603 * n.z + sh[3][0] * 0.488603 * n.x + sh[6][0] * 0.315392 * (3.0 * n.z * n.z - 1.0) + sh[8][0] * 0.546274 * (n.x * n.x - n.y * n.y);
         assert!(eval(Vec3::Y) > 0.9 && eval(Vec3::NEG_Y) < 0.1, "{} {}", eval(Vec3::Y), eval(Vec3::NEG_Y));
+    }
+
+    use glam::Mat4;
+
+    /// A 2 x 2 square facing +Z.
+    fn square() -> crate::model::Primitive {
+        let v = |x: f32, y: f32| crate::model::Vertex { pos: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [x * 0.5 + 0.5, 0.5 - y * 0.5], ..Default::default() };
+        crate::model::Primitive::new(vec![v(-1.0, -1.0), v(1.0, -1.0), v(1.0, 1.0), v(-1.0, 1.0)], vec![0, 1, 2, 0, 2, 3])
+    }
+
+    /// `f` draws into a scene seen from +Z at 10 units, lit from the right; the 64 x 64 picture.
+    fn picture(r: &mut crate::Renderer, f: impl FnOnce(&mut PbrScene)) -> crate::image::Image {
+        let mut frame = crate::Frame::default();
+        let s = &mut frame.pbr;
+        s.enabled = true;
+        s.look(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, 0.8, 1.0);
+        s.sun.direction = Vec3::new(0.7, 0.0, 0.7).normalize();
+        s.shadow.strength = 0.0;
+        s.post.dither = false;
+        s.post.bloom.intensity = 0.0;
+        f(s);
+        r.capture_image(&frame)
+    }
+
+    fn px(im: &crate::image::Image, x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * im.w + x) * 4) as usize;
+        [im.data[i], im.data[i + 1], im.data[i + 2]]
+    }
+
+    #[test]
+    fn mirrored_and_scaled_models_look_right() {
+        use crate::model::{Material, ModelData, TexRef, TextureData};
+        if !crate::gfx::tests_gpu() {
+            return;
+        }
+        let mut r = crate::Renderer::offscreen(64, 64);
+        // A normal map leaning toward the light.
+        let mut m = ModelData::single("square", square(), Material { normal_tex: Some(TexRef::new(0)), ..Default::default() });
+        m.add_image(TextureData::solid([200, 128, 220, 255], false));
+        let model = r.upload_model(&m);
+        let at = |r: &mut crate::Renderer, t: Mat4, ambient: f32| {
+            let im = picture(r, |s| {
+                // Grazing light only, so the slope the map gives decides the brightness.
+                s.sun.direction = Vec3::new(1.0, 0.0, 0.1).normalize();
+                s.ambient = Vec3::splat(ambient);
+                s.draw_model(&model, t, &Default::default());
+            });
+            px(&im, 32, 32)
+        };
+        let plain = at(&mut r, Mat4::IDENTITY, 0.0);
+        assert!(plain[0] > 20, "{plain:?}");
+        // The same surface, so the same colour, at any size.
+        for scale in [0.4, 3.0] {
+            let c = at(&mut r, Mat4::from_scale(Vec3::splat(scale)), 0.0);
+            assert!(c.iter().zip(&plain).all(|(a, b)| a.abs_diff(*b) <= 2), "scale {scale}: {c:?} for {plain:?}");
+        }
+        // Mirrored: still facing us, not culled.
+        let flipped = at(&mut r, Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)), 300.0);
+        assert!(flipped[0] > 5, "mirrored: {flipped:?}");
+        // Its back is what's culled.
+        let away = at(&mut r, Mat4::from_rotation_y(std::f32::consts::PI) * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)), 300.0);
+        assert_eq!(away, [0, 0, 0]);
+    }
+
+    #[test]
+    fn faded_masks_keep_their_holes() {
+        use crate::model::{AlphaMode, Material, ModelData, TexRef, TextureData};
+        if !crate::gfx::tests_gpu() {
+            return;
+        }
+        let mut r = crate::Renderer::offscreen(64, 64);
+        // Left half cut out.
+        let texels = [0u8, 255].iter().flat_map(|&a| [255, 255, 255, a]).collect();
+        let mut clamp = TexRef::new(0);
+        clamp.wrap = [crate::model::Wrap::Clamp; 2];
+        clamp.nearest = true;
+        let mut m = ModelData::single("leaf", square(), Material { base_color_tex: Some(clamp), alpha: AlphaMode::Mask(0.5), ..Default::default() });
+        m.add_image(TextureData::rgba8("half", 2, 1, texels, true));
+        m.images[0].levels.truncate(1);
+        let leaf = r.upload_model(&m);
+        let dot = r.create_texture(1, 1, &[255; 4], crate::Filter::Nearest);
+        let mut show = |opacity: f32| {
+            picture(&mut r, |s| {
+                s.draw_model(&leaf, Mat4::from_scale(Vec3::splat(3.0)), &crate::DrawOpts { opacity, ..Default::default() });
+                // Behind it, over the whole picture.
+                s.particle(dot, Vec3::new(0.0, 0.0, -2.0), 8.0, 0.0, crate::Uv::FULL, [0.0, 50.0, 0.0, 1.0]);
+            })
+        };
+        for opacity in [1.0, 0.5] {
+            let im = show(opacity);
+            assert!(px(&im, 20, 32)[1] > 100, "seen through the hole at opacity {opacity}: {:?}", px(&im, 20, 32));
+        }
+        let im = show(0.0);
+        assert!(px(&im, 44, 32)[1] > 100, "gone, it hides nothing");
+    }
+
+    #[test]
+    fn posed_models_are_seen_where_they_are() {
+        use crate::model::{Material, ModelData, Node, Skin, SkinVertex};
+        if !crate::gfx::tests_gpu() {
+            return;
+        }
+        let mut r = crate::Renderer::offscreen(64, 64);
+        // A lift far below the view at rest, up in front of us when posed.
+        let mut m = ModelData::single("lift", square(), Material::default());
+        m.nodes[0].local.t.y = -100.0;
+        let lift = r.upload_model(&m);
+        let mut pose = lift.info().rest_pose();
+        pose.local[0].t.y = 0.0;
+        let im = picture(&mut r, |s| s.draw_model(&lift, Mat4::IDENTITY, &crate::DrawOpts { pose: Some(&pose), ..Default::default() }));
+        assert!(px(&im, 32, 32)[0] > 5);
+        // One mesh on two skeletons, each moved its own way.
+        let mut p = square();
+        p.skin = vec![SkinVertex { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] }; 4];
+        let mut m = ModelData::single("twin", p, Material::default());
+        m.nodes[0].skin = Some(0);
+        m.nodes.push(Node { mesh: Some(0), skin: Some(1), ..Default::default() });
+        for x in [-2.0, 2.0] {
+            let mut n = Node::default();
+            n.local.t.x = x;
+            m.skins.push(Skin { joints: vec![m.nodes.len()], inverse_bind: vec![Mat4::IDENTITY], ..Default::default() });
+            m.nodes.push(n);
+        }
+        m.roots = vec![0, 1, 2, 3];
+        let twin = r.upload_model(&m);
+        let (c, radius) = twin.info().posed_sphere(&twin.info().rest_world);
+        assert!(c.length() < 1e-4 && radius >= 3.0, "{c} {radius}");
+        let im = picture(&mut r, |s| s.draw_model(&twin, Mat4::IDENTITY, &Default::default()));
+        let (left, right) = (px(&im, 17, 32), px(&im, 47, 32));
+        assert!(left[0] > 5 && right[0] > 5, "one on each side: {left:?} {right:?}");
+        assert_eq!(px(&im, 32, 32), [0, 0, 0]);
+        // A node outside the scene isn't drawn.
+        m.roots = vec![0, 2, 3];
+        let one = r.upload_model(&m);
+        let im = picture(&mut r, |s| s.draw_model(&one, Mat4::IDENTITY, &Default::default()));
+        assert!(px(&im, 17, 32)[0] > 5 && px(&im, 47, 32) == [0, 0, 0]);
+        // A handle from before `configure_pbr` never draws what was uploaded after.
+        r.configure_pbr(Default::default());
+        let after = r.upload_model(&m);
+        assert!(after.id() != one.id() && r.model_bytes(&one) == 0);
+    }
+
+    #[test]
+    fn a_blazing_sun_does_not_spoil_the_environment() {
+        if !crate::gfx::tests_gpu() {
+            return;
+        }
+        let mut r = crate::Renderer::offscreen(64, 64);
+        let ball = r.upload_model(&crate::ModelData::single("square", square(), crate::Material { metallic: 1.0, roughness: 0.3, ..Default::default() }));
+        let mut rgb = vec![0.2f32; 32 * 16 * 3];
+        // Suns all round, so that one is in the reflection wherever it points.
+        for x in (0..32).step_by(4) {
+            rgb[(8 * 32 + x) * 3..][..3].copy_from_slice(&[4.0e5, f32::INFINITY, f32::NAN]);
+        }
+        let env = r.create_environment(&crate::EnvSource::Equirect { width: 32, height: 16, rgb: &rgb }, 32);
+        let im = picture(&mut r, |s| {
+            s.sun.illuminance = 0.0;
+            s.ambient = Vec3::ZERO;
+            s.environment = Some(env);
+            s.draw_model(&ball, Mat4::IDENTITY, &Default::default());
+        });
+        assert!(px(&im, 32, 32)[0] > 150 && px(&im, 32, 32)[1] > 150, "{:?}", px(&im, 32, 32));
     }
 }
