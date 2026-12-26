@@ -12,6 +12,7 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 - `crates/palmkiln/examples/bench2d.rs`, `bench3d.rs`: Bevy's `bevymark` and `many_cubes` scenes, for `PK_BENCH` runs. `benches/godot/` is the same pair in Godot; `scripts/compare_engines.sh` runs all three (`docs/BENCHMARKS.md`).
 - `crates/palmkiln/examples/model_viewer.rs`: the PBR example (feature `pbr`). `pbr.wgsl` (meshes, shadows, quads), `pbr_post.wgsl` (bloom, finish) and `pbr_env.wgsl` (environment prefilter) are its shaders; `pbr.rs` is the scene API, `pbr_gpu.rs` the renderer.
 - `examples/hello/`: a complete game plus its iOS project (`ios/`), the template for new games.
+- `examples/hello/tests/replays/`: a recording with its accepted state and pictures, played by `cargo test`.
 - `scripts/ios_sim.sh`: build, install and launch an example on a simulator.
 - `scripts/check_deadwall.sh`: Deadwall's tests and iOS build against this engine (needs `~/swarmfall`).
 - `scripts/palmkiln_mcp.py`: an MCP server over live control, for agents that speak MCP (Python standard library).
@@ -53,6 +54,7 @@ A change isn't done until you have seen it work.
 - **Shaders:** `cargo test` validates the WGSL with naga (`gfx::tests::shaders_validate`, `gfx3d::tests`, `pbr_gpu::tests::pbr_shaders_validate`); add new shaders there.
 - **Services:** `PK_HEADLESS=1 PK_INPUT=script.txt ... cargo run --release -p palmkiln --example services` taps each button by name (`tap buy_full`, `tap notify`); the stand-in store, `notify::pending()` and the logged share make them scriptable on the Mac. Its Copy button writes the Mac's real clipboard. In the simulator (`PK_STORE=fake`) the share sheet and the notification prompt appear in screenshots and HTTP reaches the network.
 - **Recording:** `PK_RECORD=/tmp/r.txt` then `PK_INPUT=/tmp/r.txt`; `core::tests::a_recording_plays_back_exactly` covers every kind of input. New input kinds need a script command and a line in `script::Recorder`.
+- **Replay tests:** `cargo test -p hello --test replays` plays `examples/hello/tests/replays/`. When one fails, read the message and look at the pictures in `target/replays/` before accepting anything with `PK_UPDATE_GOLDEN=1`; an engine change that alters them needs a reason. Fixing a bug someone recorded? Keep the recording as a test. Anything new that reaches a game from outside (a clock, a sensor, a thread) has to stand still under `platform::repeatable()`.
 - **MCP server:** pipe JSON-RPC lines into `python3 scripts/palmkiln_mcp.py` (`initialize`, then `tools/call` with `launch` `{"command": "target/release/hello"}`, `step`, `capture`, `quit`) and check each reply; a capture comes back as a base64 PNG.
 - **Memory warnings:** the script command `memory` or `platform::simulate_memory_warning()` delivers one on the Mac; `core::tests` checks it reaches `Game::memory_warning`.
 - **Device-only behaviour** (haptics and haptic patterns, Game Center, iCloud, real purchases, notifications arriving, VoiceOver, thermal state, MetricKit reports, real memory warnings, Core Motion tilt) can't be checked in CI or the simulator. Say so when you report.

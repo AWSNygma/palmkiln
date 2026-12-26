@@ -1,0 +1,8 @@
+# screen 1704x786@2 safe 0,0,0,0 lang en time 1766700000
+10 tap box
++20 check dropped
++1 drag 900,400 600,300 10
++15 pinch 850,400 1.5 10
++15 check zoomed
++5 double box
++10 check cleared

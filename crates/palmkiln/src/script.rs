@@ -20,19 +20,21 @@
 //! +10 capture /tmp/shot.png    # keep running
 //! +0  dump /tmp/state.json
 //! +60 log reached the battle
+//! +1  check shop_open            # compare this frame in a replay test (`replay`)
 //! +1  quit
 //! ```
 //!
 //! `PK_RECORD=file.txt` writes what a person does as such a script, in the raw commands `down`,
 //! `downlong`, `move`, `up` and `cancel` (a finger's number, then the point), `wheel P scale`,
-//! `twist radians`, `keydown` and `keyup`, which can be written by hand too.
+//! `twist radians`, `keydown`, `keyup` and `mouse` (position or `off`, wheel, buttons, right
+//! drag), which can be written by hand too.
 //!
 //! `PK_INPUT=script.txt` (or `PK_INPUT=-` to read it from stdin) runs one at start-up. Live
 //! control (`PK_CONTROL`) takes the same commands without the frame prefix.
 
 use crate::core::Key;
 use crate::pads::{Button, Raw};
-use crate::input::{GestureRecognizer, KeyCode, Keyboard, Raw as Touch, V2};
+use crate::input::{GestureRecognizer, KeyCode, Keyboard, Mouse, Raw as Touch, V2};
 use crate::sprite::Target;
 
 /// Touch ids the script uses (well away from UIKit pointers and the Mac's mouse id).
@@ -70,6 +72,11 @@ pub enum Command {
     Tilt(Option<V2>),
     Capture(String),
     Dump(String),
+    /// Compare the state and picture after this frame, in a replay test (`replay`); the name
+    /// is empty for the frame's number. Elsewhere it does nothing.
+    Check(String),
+    /// The Mac's mouse, as recorded.
+    Mouse(Mouse),
     Log(String),
     /// A low-memory warning, as iOS sends (`Game::memory_warning`).
     MemoryWarning,
@@ -93,7 +100,39 @@ pub enum Finger {
 pub enum After {
     Capture(String),
     Dump(String),
+    Check(String),
     Quit,
+}
+
+/// How the run a recording was made in was set up, from its first line: `# screen
+/// 2622x1206@3 safe 62,0,62,21 lang en-GB time 1766700000`. Any part may be missing, and a
+/// script written by hand may have the line too.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Setup {
+    /// As `PK_DEVICE` and `PK_DEVICE_SAFE` have them.
+    pub screen: Option<String>,
+    pub safe: Option<String>,
+    pub lang: Option<String>,
+    /// Seconds since the Unix epoch when it started.
+    pub time: Option<u64>,
+}
+
+impl Setup {
+    pub fn of(script: &str) -> Setup {
+        let mut s = Setup::default();
+        let Some(line) = script.lines().next().and_then(|l| l.strip_prefix("# screen ")) else { return s };
+        let mut w = line.split_whitespace();
+        s.screen = w.next().map(str::to_string);
+        while let (Some(k), Some(v)) = (w.next(), w.next()) {
+            match k {
+                "safe" => s.safe = Some(v.to_string()),
+                "lang" => s.lang = Some(v.to_string()),
+                "time" => s.time = v.parse().ok(),
+                _ => {}
+            }
+        }
+        s
+    }
 }
 
 /// Parse one command (no frame prefix).
@@ -171,6 +210,14 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         },
         "capture" => Command::Capture(unquote(rest)),
         "dump" => Command::Dump(unquote(rest)),
+        "check" => Command::Check(unquote(rest)),
+        "mouse" => {
+            let v = |i: usize| vec2(args.get(i).ok_or("mouse: missing a value")?);
+            let b = args.get(2).ok_or("mouse: missing its buttons, or -")?;
+            let pos = if args.first() == Some(&"off") { None } else { Some(v(0)?) };
+            let has = |c: char| b.contains(c);
+            Command::Mouse(Mouse { pos, wheel: v(1)?, left: has('l'), right: has('r'), middle: has('m'), right_pressed: has('P'), right_released: has('R'), right_drag: v(3)? })
+        }
         "log" => Command::Log(rest.to_string()),
         "quit" | "exit" => Command::Quit,
         "memory" => Command::MemoryWarning,
@@ -338,6 +385,8 @@ pub struct Player {
     touch: u64,
     /// The virtual controller, once a script uses it.
     pad: Option<Raw>,
+    /// The mouse for this frame, taken by the host.
+    pub(crate) mouse: Option<Mouse>,
     /// Problems to report (a target that wasn't on screen), drained by the host.
     pub errors: Vec<String>,
 }
@@ -363,12 +412,14 @@ pub(crate) struct Recorder {
     fingers: Vec<Option<u64>>,
     /// Keys down at the end of the last frame.
     held: Vec<KeyCode>,
+    /// The mouse at the end of the last frame.
+    mouse: Mouse,
 }
 
 impl Recorder {
     pub fn create(path: &str) -> std::io::Result<Recorder> {
         let file = std::fs::File::create(path)?;
-        Ok(Recorder { file, path: path.to_string(), fingers: Vec::new(), held: Vec::new() })
+        Ok(Recorder { file, path: path.to_string(), fingers: Vec::new(), held: Vec::new(), mouse: Mouse::default() })
     }
 
     fn finger(&mut self, id: u64) -> usize {
@@ -381,13 +432,23 @@ impl Recorder {
         i
     }
 
-    /// The input frame `n` is about to see.
-    pub fn frame(&mut self, n: u64, screen: (u32, u32), ppp: f32, touches: &[Touch], kb: &Keyboard) {
+    /// The first line: see `Setup`.
+    pub fn begin(&mut self, screen: (u32, u32), ppp: f32, safe: crate::core::Insets) {
+        let i = [safe.left, safe.top, safe.right, safe.bottom].map(|v| (v / ppp).to_string()).join(",");
+        let lang = crate::platform::preferred_languages().join(",");
+        self.write(&format!("# screen {}x{}@{ppp} safe {i} lang {lang} time {}\n", screen.0, screen.1, crate::platform::now_unix()));
+    }
+
+    fn write(&mut self, s: &str) {
+        if let Err(e) = std::io::Write::write_all(&mut self.file, s.as_bytes()) {
+            eprintln!("[record] {}: {e}", self.path);
+        }
+    }
+
+    /// The input frame `n` is about to see, and whether to check what it shows.
+    pub fn frame(&mut self, n: u64, touches: &[Touch], kb: &Keyboard, mouse: &Mouse, check: bool) {
         use std::fmt::Write;
         let mut s = String::new();
-        if n == 1 {
-            let _ = writeln!(s, "# recorded at {}x{}@{ppp}; replay with PK_INPUT={} and PK_DEVICE={}x{}@{ppp}", screen.0, screen.1, self.path, screen.0, screen.1);
-        }
         for t in touches {
             let (verb, id, p) = match *t {
                 Touch::Down(id, p) => ("down", id, p),
@@ -429,10 +490,22 @@ impl Recorder {
         if !kb.text.is_empty() {
             let _ = writeln!(s, "{n} type \"{}\"", kb.text.replace('\\', "\\\\").replace('"', "\\\""));
         }
-        if !s.is_empty() {
-            if let Err(e) = std::io::Write::write_all(&mut self.file, s.as_bytes()) {
-                eprintln!("[record] {}: {e}", self.path);
+        if *mouse != self.mouse {
+            let m = mouse;
+            let pos = m.pos.map_or("off".to_string(), |p| format!("{},{}", p.x, p.y));
+            let mut b: String = [(m.left, 'l'), (m.right, 'r'), (m.middle, 'm'), (m.right_pressed, 'P'), (m.right_released, 'R')].iter().filter(|b| b.0).map(|b| b.1).collect();
+            if b.is_empty() {
+                b.push('-');
             }
+            let _ = writeln!(s, "{n} mouse {pos} {},{} {b} {},{}", m.wheel.x, m.wheel.y, m.right_drag.x, m.right_drag.y);
+            self.mouse = *m;
+            self.mouse.end_frame();
+        }
+        if check {
+            let _ = writeln!(s, "{n} check");
+        }
+        if !s.is_empty() {
+            self.write(&s);
         }
     }
 }
@@ -583,6 +656,8 @@ impl Player {
                 Command::Tilt(t) => crate::motion::set_scripted(t),
                 Command::Capture(p) => after.push(After::Capture(p)),
                 Command::Dump(p) => after.push(After::Dump(p)),
+                Command::Check(name) => after.push(After::Check(if name.is_empty() { frame.to_string() } else { name })),
+                Command::Mouse(m) => self.mouse = Some(m),
                 Command::Log(m) => println!("[script] frame={frame} {m}"),
                 Command::MemoryWarning => crate::platform::simulate_memory_warning(),
                 Command::Quit => after.push(After::Quit),

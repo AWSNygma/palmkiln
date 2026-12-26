@@ -97,7 +97,8 @@ impl Loader {
     pub const CATCHES_PANICS: bool = cfg!(panic = "unwind");
 
     /// Run `f` on a worker; poll the returned handle each frame. Return a `Result` for files
-    /// that may be bad: a panic is only caught when `CATCHES_PANICS`.
+    /// that may be bad: a panic is only caught when `CATCHES_PANICS`. While recording input,
+    /// and in replays, `f` runs before this returns, so that both take the same frames.
     pub fn load<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Pending<T> {
         let (tx, rx) = channel();
         let job: Job = Box::new(move || {
@@ -106,7 +107,10 @@ impl Loader {
             }
             // On a panic `tx` drops unsent, which the `Pending` sees as a failure.
         });
-        if let Some(q) = &self.tx {
+        if crate::platform::repeatable().is_some() {
+            // On a thread it would be ready in a different frame each time.
+            job();
+        } else if let Some(q) = &self.tx {
             let _ = q.send(job);
         }
         Pending { rx, done: None, failed: false, received: false }

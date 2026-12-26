@@ -196,6 +196,8 @@ pub struct Core {
     control: Option<crate::control::Control>,
     /// `PK_RECORD`: the player's input, written as a script.
     recorder: Option<crate::script::Recorder>,
+    /// A replay test is playing (`replay`): what it has met so far.
+    test: Option<Replayed>,
     perf: Option<Perf>,
     /// Frames run so far; the frame being run is `index + 1`.
     index: u64,
@@ -203,6 +205,15 @@ pub struct Core {
     fixed: bool,
     /// `PK_BENCH=seconds`: frame-time statistics, then exit.
     bench: Option<Bench>,
+}
+
+/// What the frames of a replay test asked for.
+#[derive(Default)]
+struct Replayed {
+    /// `check` commands of the frame just run.
+    checks: Vec<String>,
+    errors: Vec<String>,
+    quit: bool,
 }
 
 impl Core {
@@ -228,7 +239,8 @@ impl Core {
         let control = crate::control::Control::from_env();
         let recorder = crate::platform::engine_env("RECORD").and_then(|p| match crate::script::Recorder::create(&p) {
             Ok(r) => {
-                println!("[record] writing input to {p}");
+                println!("[record] writing input to {p}; F12 marks a frame to check in a replay test");
+                keep_saves(&p);
                 Some(r)
             }
             Err(e) => {
@@ -261,7 +273,7 @@ impl Core {
             targets_changed: false,
             suspended: false,
             dump_flag: crate::platform::engine_env("DUMP").is_some(),
-            real_pads: crate::platform::engine_env("HEADLESS").is_none() && crate::platform::engine_env("CAPTURE_ISOLATE").is_none(),
+            real_pads: crate::platform::engine_env("HEADLESS").is_none() && crate::platform::engine_env("CAPTURE_ISOLATE").is_none() && crate::platform::repeatable().is_none(),
             capture: capture_path.map(|path| {
                 let at = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).unwrap_or(20.0);
                 (path, at)
@@ -270,6 +282,7 @@ impl Core {
             player,
             control,
             recorder,
+            test: None,
             perf,
             index: 0,
             fixed,
@@ -335,6 +348,65 @@ impl Core {
         }
     }
 
+    /// A replay test (`replay`): play `PK_INPUT` to its end and `settle` frames more, writing
+    /// into `out` each check's state (`<name>.json`) and picture (`.png`), a hash of every
+    /// frame's state (`trace.txt`), what went wrong in the script (`errors.txt`), and `done`.
+    #[cfg(all(feature = "png", target_os = "macos"))]
+    pub(crate) fn replay(&mut self, out: &std::path::Path, settle: u64) {
+        use std::io::Write;
+        self.fixed = true;
+        self.test = Some(Replayed::default());
+        let mut trace = std::fs::File::create(out.join("trace.txt")).expect("trace.txt");
+        let mut seen = std::collections::HashSet::new();
+        let mut errors = Vec::new();
+        let mut left = settle;
+        loop {
+            self.step(None, true);
+            let last = left == 0 || self.test.as_ref().is_some_and(|t| t.quit);
+            if self.player.as_ref().is_none_or(|p| p.done()) {
+                left = left.saturating_sub(1);
+            }
+            let state = self.replay_state();
+            // Flushed as it goes: how many lines there are says where a crash was.
+            let _ = writeln!(trace, "{:016x}", state.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)));
+            let t = self.test.as_mut().expect("set above");
+            errors.append(&mut t.errors);
+            let mut checks = std::mem::take(&mut t.checks);
+            if last {
+                checks.push("end".into());
+            }
+            for name in checks {
+                if name.contains(['/', '\\']) || name.starts_with('.') {
+                    errors.push(format!("check '{name}': not a file name"));
+                } else if !seen.insert(name.to_lowercase()) {
+                    errors.push(format!("frame {}: another check is called '{name}' already", self.index));
+                } else {
+                    std::fs::write(out.join(format!("{name}.json")), &state).expect("write state");
+                    let gfx = self.gfx.as_mut().expect("renderer");
+                    std::fs::write(out.join(format!("{name}.png")), gfx.capture_image(&self.frame).to_png_rgb()).expect("write picture");
+                }
+            }
+            if last {
+                break;
+            }
+        }
+        if !errors.is_empty() {
+            std::fs::write(out.join("errors.txt"), errors.join("\n") + "\n").expect("errors.txt");
+        }
+        std::fs::write(out.join("done"), self.index.to_string()).expect("done");
+    }
+
+    /// What a replay compares: what the player sees and the game says, without the engine's
+    /// own counts and timings, which an optimization may change.
+    #[cfg(all(feature = "png", target_os = "macos"))]
+    fn replay_state(&mut self) -> String {
+        let mut v = crate::json::Json::parse(&self.dump_json()).expect("a dump is JSON");
+        if let crate::json::Json::Obj(m) = &mut v {
+            m.retain(|k, _| matches!(k.as_str(), "frame" | "screen" | "safe" | "ppp" | "targets" | "texts" | "game" | "game_invalid"));
+        }
+        crate::replay::pretty(&v)
+    }
+
     fn tick_at(&mut self, display: Option<f64>) {
         self.step(display, true);
     }
@@ -374,13 +446,31 @@ impl Core {
             self.gestures.feed(*r);
         }
         if let (Some(rec), Some(g)) = (self.recorder.as_mut(), self.gfx.as_ref()) {
-            rec.frame(n, g.size(), self.ppp, &live, &self.keyboard);
+            // F12 is the recorder's: the game doesn't see it, as it won't in the replay.
+            let f12 = crate::input::KeyCode::F12;
+            let check = self.keyboard.pressed(f12);
+            self.keyboard.presses.retain(|p| p.code != f12);
+            self.keyboard.key(f12, false, false);
+            if check {
+                println!("[record] frame {n} will be checked");
+            }
+            if n == 1 {
+                rec.begin(g.size(), self.ppp, self.safe);
+            }
+            rec.frame(n, &live, &self.keyboard, &self.mouse, check);
         }
         let mut after = Vec::new();
         if let Some(p) = self.player.as_mut() {
             after = p.apply(n, self.ppp, &self.last_targets, &mut self.gestures, &mut self.keyboard, &mut self.keys);
+            if let Some(m) = p.mouse.take() {
+                self.mouse = m;
+                self.hover = m.pos.filter(|_| !m.left);
+            }
             for e in p.errors.drain(..) {
                 eprintln!("[script] frame={n} {e}");
+                if let Some(t) = self.test.as_mut() {
+                    t.errors.push(format!("frame {n}: {e}"));
+                }
             }
         }
 
@@ -452,7 +542,17 @@ impl Core {
 
         let mut quit = false;
         for a in after {
+            if let Some(t) = self.test.as_mut() {
+                match a {
+                    crate::script::After::Check(name) => t.checks.push(name),
+                    crate::script::After::Quit => t.quit = true,
+                    // Their paths are from whoever wrote the script.
+                    crate::script::After::Capture(_) | crate::script::After::Dump(_) => {}
+                }
+                continue;
+            }
             match a {
+                crate::script::After::Check(_) => {}
                 crate::script::After::Capture(p) => {
                     self.write_png(&p);
                 }
@@ -766,6 +866,42 @@ impl Core {
     }
 }
 
+/// Copy the saves a recording starts from beside it (`shop.data` for `shop.txt`), since what
+/// happens next depends on them. Replay tests start from the copy.
+fn keep_saves(script: &str) {
+    let to = std::path::Path::new(script).with_extension("data");
+    let from = crate::platform::data_dir();
+    if to.exists() {
+        // From an earlier recording under the same name.
+        if let Err(e) = std::fs::rename(&to, to.with_extension("data.old")).or_else(|_| {
+            std::fs::remove_dir_all(to.with_extension("data.old"))?;
+            std::fs::rename(&to, to.with_extension("data.old"))
+        }) {
+            return eprintln!("[record] {}: {e}", to.display());
+        }
+    }
+    fn copy(from: &std::path::Path, to: &std::path::Path, left: &mut u64) -> std::io::Result<()> {
+        for e in std::fs::read_dir(from)?.flatten() {
+            let (p, t, kind) = (e.path(), to.join(e.file_name()), e.file_type()?);
+            if kind.is_dir() {
+                if e.file_name() != "diagnostics" {
+                    copy(&p, &t, left)?;
+                }
+            } else if kind.is_file() {
+                *left = left.checked_sub(e.metadata()?.len()).ok_or_else(|| std::io::Error::other("over 64 MB of saves"))?;
+                std::fs::create_dir_all(to)?;
+                std::fs::copy(&p, &t)?;
+            }
+        }
+        Ok(())
+    }
+    match copy(&from, &to, &mut (64 << 20)) {
+        Ok(()) if to.exists() => println!("[record] saves it starts from copied to {}", to.display()),
+        Ok(()) => {}
+        Err(e) => eprintln!("[record] saves not copied, so a replay starts without them: {e}"),
+    }
+}
+
 impl Perf {
     fn update(&mut self, now: Instant, game: f32, gfx: &mut Renderer, frame: &Frame) {
         // Real time between frames, smoothed over about 20 frames (on a fixed clock this is
@@ -944,7 +1080,7 @@ mod tests {
         fn frame(&mut self, ctx: &mut Ctx, _: &mut Frame) {
             let k = ctx.keyboard;
             let touches: Vec<V2> = ctx.touches.iter().map(|t| t.1).collect();
-            self.0.borrow_mut().push(format!("{:?} {} {touches:?} {:?} {:?} {:?} {}", ctx.gestures, ctx.twist, k.presses, k.text, k.mods, k.held(crate::KeyCode::W)));
+            self.0.borrow_mut().push(format!("{:?} {} {touches:?} {:?} {:?} {:?} {} {:?} {:?}", ctx.gestures, ctx.twist, k.presses, k.text, k.mods, k.held(crate::KeyCode::W), ctx.mouse, ctx.hover));
         }
     }
 
@@ -1004,12 +1140,31 @@ mod tests {
                     k.key(K::Shift, false, false);
                     k.mods.shift = false;
                 }
+                73 | 74 => {
+                    c.mouse.pos = Some(p);
+                    c.mouse.wheel = V2::new(0.0, -40.5);
+                    c.mouse.right = true;
+                    c.mouse.right_pressed = f == 73;
+                    c.mouse.right_drag = V2::new(1.5, 2.0);
+                    c.hover = Some(p);
+                }
+                75 => {
+                    c.mouse.right = false;
+                    c.mouse.right_released = true;
+                    k.key(K::F12, true, false);
+                }
+                76 => {
+                    c.mouse.pos = None;
+                    c.hover = None;
+                }
                 _ => {}
             }
             c.step(None, false);
         }
         let script = std::fs::read_to_string(&path).unwrap();
-        assert!(script.starts_with("# recorded at 64x32@2;"), "{script}");
+        assert!(script.starts_with("# screen 64x32@2 safe 0,0,0,0 lang "), "{script}");
+        assert!(crate::script::Setup::of(&script).time.is_some());
+        assert!(script.contains("76 check\n") && !script.contains("F12"), "{script}");
         let again = notes();
         let mut c = core(&again);
         c.player = Some(crate::script::Player::new(crate::script::parse(&script).unwrap()));

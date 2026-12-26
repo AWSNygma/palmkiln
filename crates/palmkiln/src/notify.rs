@@ -28,6 +28,9 @@ static PENDING: Mutex<Vec<Scheduled>> = Mutex::new(Vec::new());
 static PERMISSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn now() -> f64 {
+    if crate::platform::repeatable().is_some() {
+        return crate::platform::now_unix() as f64;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 

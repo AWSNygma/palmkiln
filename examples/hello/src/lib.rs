@@ -202,9 +202,12 @@ fn hsv(h: f32, s: f32, v: f32) -> Rgba {
     Rgba::rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
 }
 
+/// Set before anything else; the replay tests need it too.
+pub const CONFIG: Config = Config { data_dir_name: "Hello", env_prefix: "PK" };
+
 /// Shared by the desktop binary and the iOS entry point.
 pub fn run() {
-    palmkiln::configure(Config { data_dir_name: "Hello", env_prefix: "PK" });
+    palmkiln::configure(CONFIG);
     palmkiln::run("Hello", Hello::new());
 }
 
