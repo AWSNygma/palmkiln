@@ -24,7 +24,7 @@ Fixed:
 - **Store:** an unlock that couldn't be saved was finished on its second delivery, and lost at the next launch. A transaction StoreKit repeats is reported once.
 - **iCloud:** uploading over an existing file replaces it in one coordinated step. It used to delete the copy in iCloud first, so a failed upload lost it. Needs a check on a device.
 - **iOS scenes:** a scene connected again after iOS dropped it shows the running game (it panicked with "game already started"). `set_preferred_fps` before the first frame is kept.
-- **Debug builds** panicked on every HTTP response, video frame and MetricKit report (wrong message types).
+- **Debug builds** on iOS crashed on exit after a capture, and on the Mac and iOS panicked on every HTTP response, video frame and MetricKit report (wrong message types).
 - **Video:** clips recorded in portrait play upright, and `size` says so; clips whose pixels aren't square show instead of staying blank.
 - **Music streams:** an empty or broken file set to loop no longer keeps a CPU core busy; the decoder wakes a quarter as often; `finished` no longer waits forever in muted runs.
 - **KTX2:** sizes in the file are checked before memory is taken for them.

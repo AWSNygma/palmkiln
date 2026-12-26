@@ -22,7 +22,8 @@ before it was fixed. `CHANGELOG.md` lists the fixes. This file is what else is w
   255, from the spotlight edge) and `model_viewer` (its on-screen timing, and single levels in
   a few pixels).
 - `scripts/check_deadwall.sh` passes.
-- Simulator: `hello` through a forced scene reconnection.
+- Simulator: `hello` through a forced scene reconnection, and `services` making an HTTP request
+  in a debug build.
 
 ## Needs a device
 

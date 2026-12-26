@@ -24,7 +24,9 @@ use std::cell::RefCell;
 
 thread_local! {
     static PENDING: RefCell<Option<Box<dyn Game>>> = const { RefCell::new(None) };
-    static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
+    /// Never dropped: `exit` (a capture, `quit`) destroys thread locals, and the renderer can't
+    /// be taken down once wgpu's own are gone.
+    static CORE: RefCell<Option<std::mem::ManuallyDrop<Core>>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Retained<UIWindow>>> = const { RefCell::new(None) };
     static LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
     /// The screen's native points-to-pixels scale (before `platform::screen_scale`).
@@ -822,7 +824,7 @@ fn connect(scene: &UIWindowScene, mtm: MainThreadMarker) {
 
     // The first scene starts the game; a later one shows the same game in its new window.
     match PENDING.with(|p| p.borrow_mut().take()) {
-        Some(game) => CORE.with(|c| *c.borrow_mut() = Some(Core::new(game, scale as f32))),
+        Some(game) => CORE.with(|c| *c.borrow_mut() = Some(std::mem::ManuallyDrop::new(Core::new(game, scale as f32)))),
         None => {
             NEW_LAYER.with(|n| n.set(true));
             crate::log::info("[ios] scene connected again");
