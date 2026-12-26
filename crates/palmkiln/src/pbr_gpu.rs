@@ -27,22 +27,7 @@ const ALPHA_HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const VIEW_STRIDE: u64 = 768;
 const MATERIAL_STRIDE: u64 = 256;
 
-/// What the GPU can sample directly.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TextureCaps {
-    pub astc: bool,
-    pub bc: bool,
-}
-
-impl TextureCaps {
-    pub fn supports(&self, f: TexelFormat) -> bool {
-        match f {
-            TexelFormat::Astc4x4 => self.astc,
-            TexelFormat::Bc7 => self.bc,
-            _ => true,
-        }
-    }
-}
+pub use crate::ktx2::TextureCaps;
 
 impl ModelData {
     /// Decode, on the CPU, the textures this GPU can't sample (ASTC on a GPU without it).

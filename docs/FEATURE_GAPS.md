@@ -20,6 +20,7 @@ Being implemented in phases, each on `main` once tested (see CHANGELOG):
 - [x] Phase 3, UI: immediate-mode widgets with layout in the safe area, iOS text input (hardware and on-screen keyboards), focus navigation, VoiceOver elements for named targets, string tables with plural rules.
 - [x] Phase 4, input, audio, rendering: controllers, action map, motion; Ogg Vorbis, bus effects, positional sound; sprite blend modes and shaders, 2D lights and shadows, 2D post-processing, pipeline warm-up, video.
 - [x] Phase 5, physics (Rapier, feature `physics`), purchases (StoreKit), local notifications, Core Haptics patterns, HTTP, share sheet and clipboard, accessibility settings.
+- [x] After the review (`REVIEW.md`): streamed music, fallback fonts and complex-script shaping, compressed sprite textures, memory warnings, MetricKit reports, hot reload, an MCP server.
 
 ## Where Palmkiln already matches or beats Godot
 

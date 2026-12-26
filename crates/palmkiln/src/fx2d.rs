@@ -180,6 +180,23 @@ impl SpriteFx {
     /// Compile a game's `shade` function into one pipeline per blend. Errors are WGSL
     /// messages.
     pub(crate) fn create(&mut self, device: &wgpu::Device, shade: &str) -> Result<u32, String> {
+        let pipes = self.build(device, shade)?;
+        self.shaders.push(Some(pipes));
+        Ok(self.shaders.len() as u32 - 1)
+    }
+
+    /// New source for an existing shader id (hot reload); the old pipelines stay on an error.
+    pub(crate) fn replace(&mut self, device: &wgpu::Device, id: u32, shade: &str) -> Result<(), String> {
+        let slot = self.shaders.get(id as usize).ok_or("unknown sprite shader")?;
+        if slot.is_none() {
+            return Err("sprite shader was destroyed".into());
+        }
+        let pipes = self.build(device, shade)?;
+        self.shaders[id as usize] = Some(pipes);
+        Ok(())
+    }
+
+    fn build(&self, device: &wgpu::Device, shade: &str) -> Result<[wgpu::RenderPipeline; 4], String> {
         let src = sprite_shader_source(shade);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sprite shader"), source: wgpu::ShaderSource::Wgsl(src.into()) });
@@ -187,8 +204,7 @@ impl SpriteFx {
         if let Some(e) = pollster::block_on(scope.pop()) {
             return Err(e.to_string());
         }
-        self.shaders.push(Some(pipes));
-        Ok(self.shaders.len() as u32 - 1)
+        Ok(pipes)
     }
 
     pub(crate) fn destroy(&mut self, id: u32) {
@@ -220,12 +236,13 @@ impl SpriteFx {
             (self.params, self.params_bind) = Self::make_params(device, &self.params_layout, self.params_cap);
         }
         let Some(size) = wgpu::BufferSize::new(n * PARAM_STRIDE) else { return };
-        let mut bytes = vec![0u8; size.get() as usize];
+        // Straight into the staging belt (no per-frame buffer); the padding between
+        // materials is never read.
+        let mut view = belt.write_buffer(enc, &self.params, 0, size);
         for (i, m) in mats.iter().enumerate() {
             let o = i * PARAM_STRIDE as usize;
-            bytes[o..o + 32].copy_from_slice(bytemuck::cast_slice(&m.params));
+            view.slice(o..o + 32).copy_from_slice(bytemuck::cast_slice(&m.params));
         }
-        belt.write_buffer(enc, &self.params, 0, size).copy_from_slice(&bytes);
     }
 }
 

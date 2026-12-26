@@ -51,9 +51,10 @@ impl Plural {
 
 /// The plural category of the whole number `n` in `lang` (a BCP 47 tag; only the language
 /// part counts, except `pt-PT`). Covers English, the Germanic, Romance, Slavic, Baltic and
-/// Celtic families in common use, Arabic, Hebrew, and the languages without plurals
-/// (Chinese, Japanese, Korean, Thai, Vietnamese, Indonesian, Malay, Turkish takes `other`
-/// for counted nouns too). Unknown languages use the English rule.
+/// Celtic families in common use (Icelandic included), Arabic, Hebrew, and the languages
+/// without plurals (Chinese, Japanese, Korean, Thai, Vietnamese, Indonesian, Malay). Turkish
+/// uses the English rule, as CLDR has it. Unknown languages use the English rule.
+/// Rules follow CLDR 44 for whole numbers.
 pub fn plural(lang: &str, n: i64) -> Plural {
     let tag = lang.to_ascii_lowercase().replace('_', "-");
     let base = tag.split('-').next().unwrap_or("");
@@ -126,10 +127,10 @@ pub fn plural(lang: &str, n: i64) -> Plural {
                 Plural::Other
             }
         }
-        "ro" => {
+        "ro" | "mo" => {
             if n == 1 {
                 Plural::One
-            } else if n == 0 || (2..=19).contains(&m100) {
+            } else if n == 0 || (1..=19).contains(&m100) {
                 Plural::Few
             } else {
                 Plural::Other
@@ -143,6 +144,14 @@ pub fn plural(lang: &str, n: i64) -> Plural {
             _ if (11..=99).contains(&m100) => Plural::Many,
             _ => Plural::Other,
         },
+        // Icelandic: 1, 21, 31, ... but not 11, 111.
+        "is" => {
+            if m10 == 1 && m100 != 11 {
+                Plural::One
+            } else {
+                Plural::Other
+            }
+        }
         "he" | "iw" => match n {
             1 => Plural::One,
             2 => Plural::Two,
@@ -322,12 +331,31 @@ pub fn best_language(available: &[&str], preferred: &[String]) -> Option<usize> 
                 return Some(i);
             }
         }
-        // Same language with another region (pt-PT for pt-BR).
-        if let Some(i) = avail.iter().position(|a| a.split('-').next() == Some(cut)) {
+        // Same language with another region (pt-PT for pt-BR), but never another script:
+        // a zh-TW reader gets zh-Hant or zh, not zh-Hans.
+        let want = script_of(&p);
+        if let Some(i) = avail.iter().position(|a| a.split('-').next() == Some(cut) && script_of(a).is_none_or(|s| want.as_ref().is_none_or(|w| *w == s))) {
             return Some(i);
         }
     }
     None
+}
+
+/// The script a lowercase tag is written in: its four-letter subtag, or the usual one for
+/// Chinese by region (Traditional in Taiwan, Hong Kong and Macao) and Serbian (Cyrillic).
+fn script_of(tag: &str) -> Option<String> {
+    let mut parts = tag.split('-');
+    let lang = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    if let Some(s) = rest.iter().find(|p| p.len() == 4 && p.chars().all(|c| c.is_ascii_alphabetic())) {
+        return Some(s.to_string());
+    }
+    match lang {
+        "zh" if rest.iter().any(|r| matches!(*r, "tw" | "hk" | "mo")) => Some("hant".into()),
+        "zh" if !rest.is_empty() => Some("hans".into()),
+        "sr" if !rest.is_empty() => Some("cyrl".into()),
+        _ => None,
+    }
 }
 
 /// Replace `{name}` in `s` with each argument's value (`{{` writes `{`).
@@ -447,6 +475,13 @@ mod tests {
         assert_eq!(p(&["zh-Hant-TW"]), Some(4));
         assert_eq!(p(&["de", "fr"]), Some(1));
         assert_eq!(p(&["de"]), None);
+        // Another region never crosses scripts.
+        assert_eq!(p(&["zh-HK"]), Some(4));
+        assert_eq!(p(&["zh-TW"]), Some(4));
+        assert_eq!(p(&["zh-CN"]), Some(3));
+        let only_simplified = ["en", "zh-Hans"];
+        assert_eq!(best_language(&only_simplified, &["zh-TW".to_string()]), None);
+        assert_eq!(best_language(&["sr-Latn"], &["sr-RS".to_string()]), None);
     }
 
     #[test]
@@ -462,6 +497,9 @@ mod tests {
         assert_eq!(forms("cs", &[1, 3, 5]), [One, Few, Other]);
         assert_eq!(forms("ar", &[0, 1, 2, 5, 15, 100]), [Zero, One, Two, Few, Many, Other]);
         assert_eq!(forms("ja", &[1, 2]), [Other, Other]);
+        assert_eq!(forms("ro", &[0, 1, 2, 19, 20, 101, 120]), [Few, One, Few, Few, Other, Few, Other]);
+        assert_eq!(forms("is", &[1, 11, 21, 111, 2]), [One, Other, One, Other, Other]);
+        assert_eq!(forms("tr", &[1, 2]), [One, Other]);
     }
 
     #[test]

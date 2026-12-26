@@ -132,19 +132,34 @@ pub fn error(msg: impl AsRef<str>) {
 pub fn install() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
-        let json = sink().lock().map(|s| s.json).unwrap_or(false);
-        if !json {
+        let (json, file) = sink().lock().map(|s| (s.json, s.file.is_some())).unwrap_or((false, false));
+        // Plain logs to stderr: the standard panic message is already the right line.
+        if !json && !file {
             return;
         }
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
             let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-            let mut s = String::new();
-            let mut w = crate::json::ObjWriter::new(&mut s);
-            w.num("frame", frame() as f64).str("level", "panic").str("msg", &msg).str("at", &at);
-            w.end();
-            eprintln!("{s}");
+            let line = if json {
+                let mut s = String::new();
+                let mut w = crate::json::ObjWriter::new(&mut s);
+                w.num("frame", frame() as f64).str("level", "panic").str("msg", &msg).str("at", &at);
+                w.end();
+                s
+            } else {
+                format!("[panic] {msg} at {at}")
+            };
+            // Into the log file when there is one (and stderr as usual from the default hook).
+            match sink().try_lock() {
+                Ok(mut s) => match s.file.as_mut() {
+                    Some(f) => {
+                        let _ = writeln!(f, "{line}");
+                    }
+                    None => eprintln!("{line}"),
+                },
+                Err(_) => eprintln!("{line}"),
+            }
             previous(info);
         }));
     });

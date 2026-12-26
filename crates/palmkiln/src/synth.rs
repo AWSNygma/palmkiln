@@ -155,3 +155,56 @@ pub fn mix(a: &mut Vec<f32>, b: &[f32], gain: f32, offset_s: f32) {
         a[off + i] += s * gain;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rms(b: &[f32]) -> f32 {
+        (b.iter().map(|s| s * s).sum::<f32>() / b.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn tones_filters_and_finishing() {
+        // A second of 440 Hz at half amplitude.
+        let mut a = buffer(1.0);
+        assert_eq!(a.len(), SR as usize);
+        add_tone(&mut a, |_| 440.0, |_| 0.5);
+        assert!((rms(&a) - 0.5 / 2f32.sqrt()).abs() < 0.01, "{}", rms(&a));
+        // A low-pass well below the tone takes most of it away; a high-pass above keeps little.
+        let mut lp = a.clone();
+        lowpass(&mut lp, |_| 50.0);
+        assert!(rms(&lp) < rms(&a) * 0.3, "{}", rms(&lp));
+        let mut hp = a.clone();
+        highpass(&mut hp, 5000.0);
+        assert!(rms(&hp) < rms(&a) * 0.3, "{}", rms(&hp));
+        // finish: peak normalised, last samples faded to silence.
+        let f = finish(a, 0.8);
+        let peak = f.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((peak - 0.8).abs() < 1e-3);
+        assert_eq!(*f.last().unwrap(), 0.0);
+        // Envelopes rise and fall.
+        assert!(env(0.0, 0.01, 0.2) < env(0.01, 0.01, 0.2));
+        assert!(env(0.5, 0.01, 0.2) < env(0.05, 0.01, 0.2));
+    }
+
+    #[test]
+    fn noise_pluck_echo_and_mix_are_repeatable() {
+        assert_eq!(pluck(220.0, 0.3, 0.996, 7), pluck(220.0, 0.3, 0.996, 7), "same seed, same sound");
+        let mut n1 = Noise::new(3);
+        let mut n2 = Noise::new(3);
+        for _ in 0..100 {
+            let v = n1.next();
+            assert_eq!(v, n2.next());
+            assert!((-1.0..=1.0).contains(&v));
+        }
+        let mut e = pluck(220.0, 0.1, 0.99, 1);
+        let before = e.len();
+        echo(&mut e, 0.05, 0.4, 0.2);
+        assert_eq!(e.len(), before + (0.2 * SR) as usize, "the tail is added");
+        let mut m = vec![0.0; 10];
+        mix(&mut m, &[1.0; 20], 0.5, 0.0);
+        assert_eq!(m.len(), 20);
+        assert_eq!(m[15], 0.5);
+    }
+}

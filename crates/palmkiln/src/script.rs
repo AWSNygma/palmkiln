@@ -61,6 +61,8 @@ pub enum Command {
     Capture(String),
     Dump(String),
     Log(String),
+    /// A low-memory warning, as iOS sends (`Game::memory_warning`).
+    MemoryWarning,
     Quit,
 }
 
@@ -132,6 +134,7 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "dump" => Command::Dump(unquote(rest)),
         "log" => Command::Log(rest.to_string()),
         "quit" | "exit" => Command::Quit,
+        "memory" => Command::MemoryWarning,
         "" => return Err("empty command".into()),
         v => return Err(format!("unknown command '{v}'")),
     })
@@ -407,6 +410,7 @@ impl Player {
                 Command::Capture(p) => after.push(After::Capture(p)),
                 Command::Dump(p) => after.push(After::Dump(p)),
                 Command::Log(m) => println!("[script] frame={frame} {m}"),
+                Command::MemoryWarning => crate::platform::simulate_memory_warning(),
                 Command::Quit => after.push(After::Quit),
             }
         }

@@ -49,6 +49,7 @@ targets:
       - sdk: CoreMotion.framework
       - sdk: UserNotifications.framework
       - sdk: CoreHaptics.framework
+      - sdk: MetricKit.framework
     preBuildScripts:
       - name: Build Rust
         script: zsh "$SRCROOT/build_rust.sh"

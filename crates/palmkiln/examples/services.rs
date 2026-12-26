@@ -46,12 +46,18 @@ impl Game for Demo {
         self.font = Some(Font::bake(&mut img, &mut packer));
         self.theme = Some(Theme::new(ctx.gfx.create_texture(256, 256, &img.data, Filter::Linear), art));
         store::start(&[FULL], &[COINS]);
+        // MetricKit crash and hang reports, saved in the save folder (iOS; delivered daily).
+        platform::start_diagnostics();
     }
 
     fn frame(&mut self, ctx: &mut Ctx, frame: &mut Frame) {
         for e in store::poll() {
             match &e {
-                StoreEvent::Purchased(id) if id == COINS => self.coins += 100,
+                StoreEvent::Purchased(id) if id == COINS => {
+                    // Save the coins first in a real game; then StoreKit can forget the purchase.
+                    self.coins += 100;
+                    store::finish(id);
+                }
                 _ => {}
             }
             self.note(format!("store {e:?}"));
@@ -89,7 +95,7 @@ impl Game for Demo {
                     }
                 }
             });
-            ui.caption(&format!("full {}  coins {}  motion {}  text x{:.2}", if store::owned(FULL) { "yes" } else { "no" }, self.coins, if a11y.reduce_motion { "reduced" } else { "on" }, a11y.text_scale));
+            ui.caption(&format!("full {}  coins {}  motion {}  text x{:.2}  reports {}", if store::owned(FULL) { "yes" } else { "no" }, self.coins, if a11y.reduce_motion { "reduced" } else { "on" }, a11y.text_scale, platform::diagnostics().len()));
         });
         let log_top = area.y + ui.pt(14.0 * 2.0 + 44.0 * 2.0 + 8.0 * 2.0 + 24.0);
         let log: Vec<String> = self.log.clone();

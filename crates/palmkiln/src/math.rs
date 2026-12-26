@@ -186,24 +186,25 @@ impl Rect {
         Rect::new(self.x + d.x, self.y + d.y, self.w, self.h)
     }
     /// Closest point inside to `p`.
+    /// (A rectangle with negative size or NaN gives its corner, never a panic.)
     pub fn clamp_point(self, p: V2) -> V2 {
-        V2::new(p.x.clamp(self.x, self.right()), p.y.clamp(self.y, self.bottom()))
+        V2::new(p.x.max(self.x).min(self.right().max(self.x)), p.y.max(self.y).min(self.bottom().max(self.y)))
     }
     /// Cut `amount` off the left; returns (the cut part, the rest). The UI layout uses these.
     pub fn cut_left(self, amount: f32) -> (Rect, Rect) {
-        let a = amount.clamp(0.0, self.w);
+        let a = amount.max(0.0).min(self.w.max(0.0));
         (Rect::new(self.x, self.y, a, self.h), Rect::new(self.x + a, self.y, self.w - a, self.h))
     }
     pub fn cut_right(self, amount: f32) -> (Rect, Rect) {
-        let a = amount.clamp(0.0, self.w);
+        let a = amount.max(0.0).min(self.w.max(0.0));
         (Rect::new(self.right() - a, self.y, a, self.h), Rect::new(self.x, self.y, self.w - a, self.h))
     }
     pub fn cut_top(self, amount: f32) -> (Rect, Rect) {
-        let a = amount.clamp(0.0, self.h);
+        let a = amount.max(0.0).min(self.h.max(0.0));
         (Rect::new(self.x, self.y, self.w, a), Rect::new(self.x, self.y + a, self.w, self.h - a))
     }
     pub fn cut_bottom(self, amount: f32) -> (Rect, Rect) {
-        let a = amount.clamp(0.0, self.h);
+        let a = amount.max(0.0).min(self.h.max(0.0));
         (Rect::new(self.x, self.bottom() - a, self.w, a), Rect::new(self.x, self.y, self.w, self.h - a))
     }
     /// `n` equal columns with `gap` between them.

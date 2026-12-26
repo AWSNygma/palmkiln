@@ -11,7 +11,7 @@ It is built to be worked on by coding agents as well as people:
 - **An agent can play the game and read its state.** `PK_INPUT` replays taps, drags, pinches and keys on the fixed clock; the game names its buttons with `frame.target`, so scripts tap them by name; `PK_DUMP` writes the frame's targets, text and counts plus the game's own state (`Game::inspect`) as JSON; `PK_CONTROL=stdin` drives a running game command by command (step, tap, capture, dump). See [Driving a game](#driving-a-game).
 - **Captures need no window.** `PK_HEADLESS=1` with `PK_CAPTURE` runs the game with no window, display or event loop and writes the same PNG a windowed capture would, so agents can capture while the Mac is in use or locked.
 - **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
-- **One small codebase to read.** About 14,400 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
+- **One small codebase to read.** About 31,000 lines, one sprite pipeline and one optional 3D pass, no editor and no hidden state. [`AGENTS.md`](AGENTS.md) tells an agent the rules, the commands and how to verify a change.
 
 Games draw their art in code at launch (the SDF painter and atlas packer are part of the engine), so a game can ship with no asset files at all.
 
@@ -104,7 +104,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 
 | Module | What it does |
 |---|---|
-| `core` | `Game` trait (`init`, `frame`, `suspend`, `resume`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, raw touches (every finger down), twist, keys, keyboard and mouse (Mac) |
+| `core` | `Game` trait (`init`, `frame`, `suspend` once per trip to the background, `resume`, `memory_warning`, `inspect`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, raw touches (every finger down), twist, keys, keyboard and mouse (Mac) |
 | `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture, camera (`Cam::World` or `Cam::Ui`), optional clip rectangle (`set_clip`) and material (`set_material`: blend mode, custom shader, parameters); nine-slice panels |
 | `fx2d`, `post2d` | Sprite blend modes (alpha, add, multiply, screen) and custom WGSL sprite shaders; 2D lights (point and spot, up to 255) with hard shadows from occluder segments; bloom, exposure, contrast, saturation, tint and vignette on the world, with the HUD drawn after `end_world` untouched |
 | `gfx` | wgpu renderer (Metal only), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
@@ -114,7 +114,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `model` (feature `pbr`) | `ModelData::from_glb`: the whole glTF 2.0 scene (nodes, meshes with two UV sets, generated MikkTSpace tangents, skins, morph targets, clips, metallic-roughness materials, `KHR_materials_variants`, PNG and KTX2 images); models built in code (`Primitive::grid`, `quad`); `ModelInfo` |
 | `anim` (feature `pbr`) | `Pose`; sampling clips (LINEAR, STEP, CUBICSPLINE) with crossfades or weighted blends; world matrices and `node_world` for attachments |
 | `pbr` (feature `pbr`) | `PbrScene` (`Frame::pbr`): perspective or orthographic camera, `draw_model` with GPU skinning and morphs, sun with soft shadows, fill light, 8 point lights, image-based light, fog, particles, ribbons, decals, backdrop, bloom, tone mapping, grading; scenes rendered into textures |
-| `ktx2` (feature `pbr`) | KTX2 textures: Zstandard supercompression, RGBA8, ASTC 4x4, BC7, RGB9E5, RGBA16F |
+| `ktx2` (feature `ktx2`, on with `pbr`) | `TextureData` on the CPU and KTX2 files: Zstandard supercompression, RGBA8, ASTC 4x4, BC7, RGB9E5, RGBA16F; ASTC decoded on the CPU where the GPU lacks it. `Renderer::create_texture_data` makes sprite textures from it, so 2D atlases stay ASTC-compressed (a quarter of RGBA8's memory) |
 | `image` | CPU RGBA image, anti-aliased SDF shapes (circles, ellipses, rounded rects, polygons, lines), shelf atlas packer, mip downsampling, PNG encoder, PNG decoder (feature `png`) |
 | `font` | 5x7 bitmap font baked into your atlas: measure, draw, centre, shadow |
 | `ui` | Immediate-mode widgets: labels, buttons, selectable rows, toggles, sliders, text fields, panels, scrolling areas and lists, rows and columns in the safe area (above the on-screen keyboard); each widget a named target with a role and value; focus moved by arrows, Tab or a controller; a theme painted into your atlas; bitmap or TrueType text |
@@ -123,7 +123,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `json` | A small JSON reader and writer (state dumps, string tables, sprite-sheet metadata) |
 | `log` | `log::info`/`warn`/`error`/`debug`, plain or one JSON line each (`PK_LOG=json`), panics included |
 | `testing` | Image comparison (`compare`, `diff_image`) and golden-image tests (`assert_golden`, feature `png`) |
-| `text` (feature `text`) | TrueType/OpenType text: several fonts, a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping, alignment, line height, tracking, shadow, outline, UI or world space |
+| `text` (feature `text`) | TrueType/OpenType text: several fonts, fallback fonts for characters a font lacks (`set_fallbacks`: CJK, symbols), a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping (cached for long and wrapped text), alignment, line height, tracking, shadow, outline, UI or world space; with feature `shaping`, right-to-left lines in visual order and OpenType shaping (Arabic, Hebrew, Indic scripts) |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text; the Mac, iPad and simulator hardware keyboards and the iOS on-screen keyboard) and `Mouse` for the Mac host |
 | `physics` (feature `physics`) | 2D rigid bodies over Rapier in the game's units: circle, box, capsule, polygon and chain shapes, sensors, contact events, ray casts, point queries, hinge, rope and spring joints, debug outlines; `rapier2d` re-exported |
 | `video` (feature `video`) | Movies (H.264, HEVC, ProRes) decoded in order with AVFoundation into a texture on the game's clock, looping, and the sound track as a mixer `Clip` |
@@ -139,10 +139,10 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `particles` | 2D particle emitters: rate and bursts, life, speed and spread, gravity, drag, size and colour over life, spin, velocity stretch |
 | `collide` | Circle, rectangle, segment and polygon tests, separation vectors, rays and swept circles, and a `SpatialHash` for neighbour queries |
 | `path` | Grid A* (4 or 8 directions, costs, no corner cutting), flow fields for crowds, path simplification |
-| `assets` | `asset_dir` (the app bundle on iOS, an `assets` folder on the Mac), `read_asset`, and a background `Loader` |
-| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV, FLAC (feature `flac`) and Ogg Vorbis (feature `ogg`) clips in mono or stereo, low-pass, high-pass and reverb on each bus (`audio_fx`), distance and pan for positional sound, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
+| `assets` | `asset_dir` (the app bundle on iOS, an `assets` folder on the Mac), `read_asset`, a background `Loader` (a panicking job reports `failed`), and a `Watcher` for hot reload on the Mac (with `Renderer::replace_sprite_shader`) |
+| `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV, FLAC (feature `flac`) and Ogg Vorbis (feature `ogg`) clips in mono or stereo, low-pass, high-pass and reverb on each bus (`audio_fx`), distance and pan for positional sound, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, music streamed from its file while it plays (`MusicStream`: WAV, FLAC, Ogg; about a second decoded ahead), sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
-| `platform` | `configure`, data directory, atomic writes, haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, the share sheet, the clipboard, accessibility settings (Reduce Motion, text size, contrast, bold text, VoiceOver), screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
+| `platform` | `configure`, data directory, atomic writes, low-memory warnings (`simulate_memory_warning` to test them), MetricKit crash and hang reports saved as JSON (`start_diagnostics`, `diagnostics`), haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, the share sheet, the clipboard, accessibility settings (Reduce Motion, text size, contrast, bold text, VoiceOver), screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions, hardware keyboards, the on-screen keyboard and its height, VoiceOver elements for named targets |
 | `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), headless captures (`PK_HEADLESS`), 10 fps while the window is covered, timer pacing below 60 fps |
 
@@ -217,7 +217,9 @@ frame.set_clip(None);
 audio.play_clip(click, 1.0, 0.0, 1.0);
 ```
 
-Glyphs are rasterized on first use at the size they're drawn, into 1024-pixel atlas pages (up to 8 by default, the least recently used is reused after that), and only the new rows are uploaded. `Text::draw` leaves the frame on the layer it was on, so the game's sprites can follow. Kerning is read from the font's `GPOS` table (Google Fonts have no `kern` table, which is all fontdue reads). No shaping: ligatures and complex scripts aren't supported.
+Characters a font lacks come from its fallbacks: `text.set_fallbacks(body, &[cjk, arabic])` (the line height stays the first font's). Long strings and wrapped paragraphs keep their line breaks between frames, so a story panel isn't wrapped again every frame. With feature `shaping`, lines with Arabic, Hebrew, Indic or other complex scripts are laid out in visual order (Unicode bidi) and shaped with rustybuzz (joined Arabic letters, marks, ligatures); other text keeps the faster path and its exact pixels.
+
+Glyphs are rasterized on first use at the size they're drawn, into 1024-pixel atlas pages (up to 8 by default, the least recently used is reused after that), and only the new rows are uploaded. `Text::draw` leaves the frame on the layer it was on, so the game's sprites can follow. Kerning is read from the font's `GPOS` table (Google Fonts have no `kern` table, which is all fontdue reads). Without `shaping` there are no ligatures and complex scripts draw unjoined in logical order.
 
 Dialogue, engines and a game's own score:
 
@@ -248,6 +250,19 @@ let drone = audio.add_source(Drone { phase: 0.0, hz: 40.0 }, Bus::Sfx).unwrap();
 ```
 
 A source on `Bus::Music` follows the music volume and ducks under dialogue; a game with its own score plays it as a source and starts with `Audio::with_music(bank, MusicSource::Silence)`, so the built-in score never sounds. Up to 32 sources at once; removed ones are dropped on the game thread.
+
+Long music streams instead of sitting decoded in memory (a 3-minute Ogg is 3 MB instead of 35 MB):
+
+```rust
+use palmkiln::audio::{Bus, MusicStream};
+
+let (camp, handle) = MusicStream::open(&palmkiln::assets::asset_path("camp.ogg"), true, audio.sample_rate())?;
+let id = audio.add_source(camp.gain(0.0), Bus::Music).unwrap();
+audio.set_param(id, MusicStream::GAIN, 1.0);          // fade in; 0 to fade out, then remove_source
+if handle.finished() { /* a track that doesn't loop has ended */ }
+```
+
+A worker thread decodes about a second ahead into a ring buffer that the callback reads without locking or allocating (tested); `handle.underruns()` counts the times it fell behind. A file at another rate than the output is resampled linearly as it decodes.
 
 Clips are 16-bit in memory, mono or stereo, at any rate; the mixer resamples linearly per voice (for pitch), and `Clip::resampled` does a windowed-sinc conversion once for music. A minute of 48 kHz stereo is 11 MB. `play_music` crossfades with equal power; `MusicSource::Synth` is the procedural score, which plays at start, so a game that never calls `play_music` sounds as before. The audio callback still never allocates or frees: released clips go back to the game thread.
 
@@ -320,11 +335,13 @@ Measured on an Apple silicon Mac (offscreen, `PK_GPU_TIMING=1` with a capture, 1
 | `png` | `Image::from_png` | png |
 | `gltf` | `mesh::load_glb` (implies `3d` and `png`) | gltf |
 | `text` | `text` module (TrueType text) | fontdue, ttf-parser |
+| `shaping` | Bidi and OpenType shaping in `text` (implies `text`) | rustybuzz, unicode-bidi |
+| `ktx2` | `ktx2` module, `Renderer::create_texture_data` (compressed sprite textures) | ruzstd, astc-decode |
 | `flac` | `audio::Clip::from_flac` (WAV needs no feature) | claxon |
 | `ogg` | `audio::Clip::from_ogg` (Ogg Vorbis; `Clip::decode` detects it) | lewton |
 | `physics` | `physics` module (Rapier 2D) | rapier2d |
 | `video` | `video` module (iOS and the Mac); the Xcode project must link AVFoundation, CoreMedia and CoreVideo | none |
-| `pbr` | `model`, `anim`, `pbr`, `ktx2`, `Frame::pbr` (implies `gltf`) | ruzstd, bevy_mikktspace, astc-decode |
+| `pbr` | `model`, `anim`, `pbr`, `Frame::pbr` (implies `gltf` and `ktx2`) | bevy_mikktspace |
 
 ## 2D toolkit
 
@@ -491,7 +508,27 @@ if platform::accessibility().reduce_motion { shake = 0.0; }
 - **Share and clipboard:** the share sheet takes text and a PNG; on the Mac, `share` copies the text and writes the image to the temporary folder.
 - **Accessibility:** `platform::accessibility()` returns `reduce_motion`, `reduce_transparency`, `increase_contrast`, `bold_text`, `voiceover` and `text_scale`; `PK_REDUCE_MOTION=1` and `PK_TEXT_SCALE=1.5` set them for captures.
 
+- **Low memory:** iOS's memory warnings reach `Game::memory_warning` before the next frame, after the engine has freed its idle 2D targets; free what you can rebuild. `platform::simulate_memory_warning()` or the script command `memory` sends one on the Mac.
+- **Crash and hang reports:** `platform::start_diagnostics()` subscribes to MetricKit (iOS 14+); iOS delivers crash, hang, CPU, disk-write and daily performance reports at a later launch, and each is saved as JSON in `platform::diagnostics_dir()` for the game to upload or show (`diagnostics()`, `clear_diagnostics()`). The Xcode project needs MetricKit (the `hello` template links it); without it this does nothing.
+
 [`crates/palmkiln/examples/services.rs`](crates/palmkiln/examples/services.rs) has a button for each (`PK_STORE=fake EXAMPLE=services FEATURES= scripts/ios_sim.sh "iPhone 17"`).
+
+### Compressed sprite textures and hot reload
+
+```rust
+// Feature `ktx2`: ASTC stays compressed on every iPhone and iPad (and Apple silicon Macs).
+let data = palmkiln::ktx2::decode(&palmkiln::assets::read_asset("atlas.ktx2")?)?;
+let atlas = ctx.gfx.create_texture_data(&data, Filter::Linear)?;   // its mips too
+
+// On the Mac: reload a sprite shader when its file changes.
+let mut watch = palmkiln::assets::Watcher::new();
+watch.add(palmkiln::assets::asset_path("water.wgsl"));
+for path in watch.changed() {                                       // every frame; cheap
+    if let Err(e) = ctx.gfx.replace_sprite_shader(water, &std::fs::read_to_string(path)?) { log::warn(e); }
+}
+```
+
+Sprites blend premultiplied alpha, so compress premultiplied images (for example `toktx --encode astc --astc_blk_d 4x4` on a premultiplied PNG). A shader edit with an error keeps the last good one drawing.
 
 ## Controllers, actions and tilt
 
@@ -537,7 +574,7 @@ PK_HEADLESS=1 PK_MUTE=1 PK_INPUT=/tmp/play.txt PK_CAPTURE=/tmp/s.png PK_CAPTURE_
   PK_DUMP=/tmp/s.json cargo run --release -p hello      # s-30.png, s-30.json, s-80.png, ...
 ```
 
-Each command starts on a frame (`30`) or a number of frames after the last (`+40`). Points are drawable pixels (`400,220`), points (`200,110pt`) or a target's name. The commands are `tap`, `double`, `long P [secs]`, `drag A B [frames]`, `pinch P scale [frames]`, `key Name [frames]`, `type "text"`, `button A [frames]` and `stick left x,y [frames]` (a virtual controller), `tilt x,y` or `tilt off`, `capture path`, `dump path`, `log text` and `quit` (see [`script.rs`](crates/palmkiln/src/script.rs)). A dump has the frame number, screen size, safe area, sprite, batch and draw counts, texture memory, GPU time, every target (name, rect, centre, label), every piece of text drawn and where, and the game's `inspect` JSON.
+Each command starts on a frame (`30`) or a number of frames after the last (`+40`). Points are drawable pixels (`400,220`), points (`200,110pt`) or a target's name. The commands are `tap`, `double`, `long P [secs]`, `drag A B [frames]`, `pinch P scale [frames]`, `key Name [frames]`, `type "text"`, `button A [frames]` and `stick left x,y [frames]` (a virtual controller), `tilt x,y` or `tilt off`, `memory` (a low-memory warning), `capture path`, `dump path`, `log text` and `quit` (see [`script.rs`](crates/palmkiln/src/script.rs)). A dump has the frame number, screen size, safe area, sprite, batch and draw counts, texture memory, GPU time, every target (name, rect, centre, label), every piece of text drawn and where, and the game's `inspect` JSON.
 
 Live control takes the same commands one line at a time and answers each with a `[control]` line:
 
@@ -551,7 +588,7 @@ capture /tmp/now.png     # [control] ok wrote /tmp/now.png frame=32
 quit
 ```
 
-The game starts paused; it runs only on `step` (or `run` in a window), so an MCP server or agent loop can drive it frame by frame. `PK_PERF=1` adds a panel (fps, frame, game and GPU ms, sprites, draws, texture memory) and a `[perf]` line every 2 s and with each capture.
+The game starts paused; it runs only on `step` (or `run` in a window), so an MCP server or agent loop can drive it frame by frame. [`scripts/palmkiln_mcp.py`](scripts/palmkiln_mcp.py) is that MCP server (Python standard library only; register it as a stdio server with `python3 scripts/palmkiln_mcp.py`): its tools `launch` a game headless, `step`, `send` any command, `capture` (returned as an image), `dump`, `targets` and `quit`. `PK_PERF=1` adds a panel (fps, frame, game and GPU ms, sprites, draws, texture memory) and a `[perf]` line every 2 s and with each capture; the panel is drawn into captures too, and its timings change from run to run, so leave it off for captures you compare. `PK_INPUT=-` reads stdin, so it can't be used with `PK_CONTROL=stdin`. On the Mac, scripted, captured and headless runs use a private clipboard (`platform::automated`).
 
 ## Engine flags
 
@@ -609,7 +646,7 @@ iCloud and Game Center need their capabilities on your App ID and an entitlement
 
 ## Status
 
-0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. [`docs/FEATURE_GAPS.md`](docs/FEATURE_GAPS.md) lists what Palmkiln is missing compared with Godot, leaving out the editor, and in what order to add it. [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) runs the same 2D and 3D scenes in Palmkiln, Bevy and Godot (`scripts/compare_engines.sh`). Planned next:
+0.1 is the engine Deadwall ships with, made general: the save-folder name, the flag prefix and the Objective-C class names are no longer the game's. [`docs/ENGINE_REVIEW.md`](docs/ENGINE_REVIEW.md) measures where Deadwall's frames go on Palmkiln, compares other engines and orders the next steps. [`docs/FEATURE_GAPS.md`](docs/FEATURE_GAPS.md) lists what Palmkiln is missing compared with Godot, leaving out the editor, and in what order to add it. [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) runs the same 2D and 3D scenes in Palmkiln, Bevy and Godot (`scripts/compare_engines.sh`). [`docs/REVIEW.md`](docs/REVIEW.md) is the December 2026 review: the bugs found and fixed, and what still needs a device. Planned next:
 
 - Publishing the crate on crates.io.
 

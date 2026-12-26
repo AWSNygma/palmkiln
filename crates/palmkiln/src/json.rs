@@ -288,13 +288,50 @@ impl Parser<'_> {
         }
     }
 
+    /// A number as JSON writes it: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`,
+    /// and finite.
     fn number(&mut self) -> Result<Json, String> {
         let start = self.i;
-        while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+        let digits = |p: &mut Self| {
+            let s = p.i;
+            while p.b.get(p.i).is_some_and(u8::is_ascii_digit) {
+                p.i += 1;
+            }
+            p.i - s
+        };
+        if self.b.get(self.i) == Some(&b'-') {
             self.i += 1;
         }
+        match self.b.get(self.i) {
+            Some(b'0') => self.i += 1,
+            Some(b'1'..=b'9') => {
+                digits(self);
+            }
+            _ => return Err(self.err("bad number")),
+        }
+        if self.b.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            if digits(self) == 0 {
+                return Err(self.err("bad number"));
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if digits(self) == 0 {
+                return Err(self.err("bad number"));
+            }
+        }
+        if self.b.get(self.i).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-')) {
+            return Err(self.err("bad number"));
+        }
         let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| self.err("bad number"))?;
-        s.parse::<f64>().map(Json::Num).map_err(|_| self.err("bad number"))
+        match s.parse::<f64>() {
+            Ok(v) if v.is_finite() => Ok(Json::Num(v)),
+            _ => Err(self.err("number out of range")),
+        }
     }
 
     fn hex4(&mut self) -> Result<u32, String> {
@@ -333,10 +370,18 @@ impl Parser<'_> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let mut cp = self.hex4()?;
+                            // A high surrogate pairs only with a low one that follows; anything
+                            // else leaves it unpaired (U+FFFD) and the next escape is read on
+                            // its own.
                             if (0xD800..0xDC00).contains(&cp) && self.b[self.i..].starts_with(b"\\u") {
+                                let save = self.i;
                                 self.i += 2;
                                 let lo = self.hex4()?;
-                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF);
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                } else {
+                                    self.i = save;
+                                }
                             }
                             out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                         }
@@ -365,6 +410,15 @@ mod tests {
         assert!(Json::parse("[1,]").is_err());
         assert!(Json::parse("{\"a\":1} x").is_err());
         assert!(Json::parse(&"[".repeat(500)).is_err());
+        // An unpaired high surrogate doesn't swallow the escape after it.
+        assert_eq!(Json::parse(r#""\ud83d\u0041""#).unwrap().as_str(), Some("\u{FFFD}A"));
+        // The number grammar, and only finite numbers.
+        for bad in ["01", "-.5", "1.", ".5", "+1", "1e", "1e999", "--1", "1.2.3"] {
+            assert!(Json::parse(bad).is_err(), "{bad} should be rejected");
+        }
+        for good in ["0", "-0", "10", "0.5", "-1.25e-3", "2E+2"] {
+            assert!(Json::parse(good).is_ok(), "{good} should parse");
+        }
     }
 
     #[test]

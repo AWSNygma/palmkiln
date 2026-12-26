@@ -81,7 +81,10 @@ pub fn data_dir() -> PathBuf {
 /// Write a file atomically (temp + rename) so a kill mid-write can't corrupt a save.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    // `save.json.tmp`, not `save.tmp`: files differing only in extension don't share one.
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(bytes)?;
     // Flush to disk before the rename, so a crash or power loss can't leave the
@@ -178,6 +181,47 @@ pub fn set_haptics(on: bool) {
 /// Whether haptics are on (see [`set_haptics`]).
 pub fn haptics() -> bool {
     HAPTICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Collect MetricKit's crash, hang and performance reports for this app (iOS 14 and later;
+/// nothing elsewhere). iOS delivers them at most once a day, at a later launch; each is
+/// saved as JSON in [`diagnostics_dir`] for the game to send to its own backend or show in a
+/// debug screen. Call once at start.
+pub fn start_diagnostics() {
+    #[cfg(target_os = "ios")]
+    crate::ios::start_diagnostics();
+}
+
+/// Where diagnostics are saved: `diagnostics` in the save folder.
+pub fn diagnostics_dir() -> PathBuf {
+    data_dir().join("diagnostics")
+}
+
+/// The saved reports (`<unix time>-diagnostic-<n>.json`, `-metrics-` for daily summaries),
+/// oldest first.
+pub fn diagnostics() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(diagnostics_dir()).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Delete the saved reports (after the game has sent them).
+pub fn clear_diagnostics() {
+    for p in diagnostics() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+static MEMORY_WARNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Deliver a low-memory warning before the next frame, as iOS does (`Game::memory_warning`);
+/// for testing a game's handling on the Mac. Any thread.
+pub fn simulate_memory_warning() {
+    MEMORY_WARNING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn take_memory_warning() -> bool {
+    MEMORY_WARNING.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
 static IOS_LEGACY_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -311,9 +355,25 @@ pub fn accessibility() -> Accessibility {
 pub fn set_clipboard(text: &str) {
     #[cfg(target_os = "ios")]
     crate::ios::set_clipboard(text);
+    // A scripted or headless run on the Mac keeps its clipboard to itself, so tapping Copy
+    // or Share in a test doesn't overwrite the person's own.
     #[cfg(target_os = "macos")]
-    crate::mac::set_clipboard(text);
+    if automated() {
+        *TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
+    } else {
+        crate::mac::set_clipboard(text);
+    }
     let _ = text;
+}
+
+#[cfg(target_os = "macos")]
+static TEST_CLIPBOARD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The run is driven by an agent or a test: an input script, live control, a capture or no
+/// window (`PK_INPUT`, `PK_CONTROL`, `PK_CAPTURE`, `PK_HEADLESS`).
+pub fn automated() -> bool {
+    static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *A.get_or_init(|| ["INPUT", "CONTROL", "CAPTURE", "HEADLESS"].iter().any(|f| engine_env(f).is_some()))
 }
 
 /// The clipboard's text. On iOS, reading it shows the system's paste banner unless the
@@ -322,14 +382,15 @@ pub fn clipboard() -> Option<String> {
     #[cfg(target_os = "ios")]
     return crate::ios::clipboard();
     #[cfg(target_os = "macos")]
-    return crate::mac::clipboard();
+    return if automated() { TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { crate::mac::clipboard() };
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     None
 }
 
 /// Open the share sheet with `text` and, optionally, a PNG (a screenshot from
 /// `Renderer::capture_image(..).to_png()`, a score card). The Mac copies the text to the
-/// clipboard and writes the image to the temporary folder instead, and logs both.
+/// clipboard (a private one in scripted and headless runs) and writes the image to the
+/// temporary folder instead, and logs both.
 pub fn share(text: &str, png: Option<&[u8]>) {
     #[cfg(target_os = "ios")]
     crate::ios::share(text, png);

@@ -111,19 +111,15 @@ impl Game for Demo {
     }
 
     fn inspect(&self) -> Option<String> {
-        Some(format!(
-            r#"{{"music":{},"haptics":{},"volume":{:.2},"name":"{}","difficulty":{},"selected":{},"plays":{},"focus":"{}","pads":{},"tilt":{}}}"#,
-            self.music,
-            self.haptics,
-            self.volume,
-            self.name.replace('"', "'"),
-            self.difficulty,
-            self.selected.map_or(-1, |s| s as i64),
-            self.plays,
-            self.ui.focused().unwrap_or(""),
-            palmkiln::pads().iter().count(),
-            palmkiln::motion::motion().map_or("null".to_string(), |m| format!("[{:.2},{:.2}]", m.tilt.x, m.tilt.y))
-        ))
+        // ObjWriter escapes whatever the player typed.
+        let mut s = String::new();
+        let mut w = palmkiln::json::ObjWriter::new(&mut s);
+        w.bool("music", self.music).bool("haptics", self.haptics).num("volume", (self.volume as f64 * 100.0).round() / 100.0).str("name", &self.name);
+        w.num("difficulty", self.difficulty as f64).num("selected", self.selected.map_or(-1.0, |s| s as f64)).num("plays", self.plays as f64);
+        w.str("focus", self.ui.focused().unwrap_or("")).num("pads", palmkiln::pads().iter().count() as f64);
+        w.raw("tilt", &palmkiln::motion::motion().map_or("null".to_string(), |m| format!("[{:.2},{:.2}]", m.tilt.x, m.tilt.y)));
+        w.end();
+        Some(s)
     }
 }
 

@@ -179,6 +179,17 @@ impl Reverb {
         Reverb { combs, allpasses }
     }
 
+    /// Silence the delay lines.
+    pub(crate) fn clear(&mut self) {
+        for c in self.combs.iter_mut().flatten() {
+            c.buf.fill(0.0);
+            c.store = 0.0;
+        }
+        for a in self.allpasses.iter_mut().flatten() {
+            a.buf.fill(0.0);
+        }
+    }
+
     #[inline]
     fn run(&mut self, ch: usize, x: f32, feedback: f32, damp: f32) -> f32 {
         let input = x * 0.015;
@@ -275,7 +286,11 @@ impl Chain {
         self.damp += (self.damp_target - self.damp) * k;
         let (w1, feedback, damp) = (self.wet, 0.7 + 0.28 * self.room, self.damp * 0.4);
         if let Some(rv) = self.reverb.as_mut() {
-            if w0 > 0.0 || w1 > 0.0 {
+            if w0 > 0.0 && w1 == 0.0 {
+                // Faded out: forget the tail, so it doesn't play when reverb comes back
+                // (about 100 KB cleared, no allocation).
+                rv.clear();
+            } else if w0 > 0.0 || w1 > 0.0 {
                 for f in 0..n {
                     let w = w0 + (w1 - w0) * (f as f32 / n as f32);
                     let x = (l[f] + r[f]) * 0.5;

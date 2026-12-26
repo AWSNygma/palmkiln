@@ -96,6 +96,10 @@ pub trait Game: 'static {
     fn inspect(&self) -> Option<String> {
         None
     }
+    /// iOS is short of memory and may end the app: drop what can be rebuilt (decoded music
+    /// not playing, caches, textures for other screens). Called before the next frame; the
+    /// engine has already freed its own idle buffers. Input scripts send one with `memory`.
+    fn memory_warning(&mut self) {}
 }
 
 /// `PK_CAPTURE` with `PK_CAPTURE_FRAME=30` (or `30,60,120`, or `PK_CAPTURE_EVERY=10` up to
@@ -205,6 +209,9 @@ impl Core {
         let capture_path = crate::platform::engine_env("CAPTURE");
         let plan = capture_path.clone().and_then(CapturePlan::from_env);
         let player = crate::platform::engine_env("INPUT").map(|src| {
+            if src == "-" && crate::platform::engine_env("CONTROL").is_some() {
+                panic!("PK_INPUT=- and PK_CONTROL both read stdin: give PK_INPUT a file");
+            }
             let text = if src == "-" {
                 let mut s = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
@@ -387,6 +394,11 @@ impl Core {
         if !self.initialized {
             self.game.init(&mut ctx);
             self.initialized = true;
+        }
+        if crate::platform::take_memory_warning() {
+            crate::log::warn("[memory] low-memory warning");
+            ctx.gfx.trim_memory();
+            self.game.memory_warning();
         }
         self.frame.reset();
         self.frame.record_text = recording;
@@ -826,5 +838,88 @@ impl Bench {
             stats(&mut self.render),
             stats(&mut self.gpu),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sprite::{Cam, Rgba, TexId, Uv};
+
+    #[test]
+    fn capture_paths_get_frame_numbers_when_several() {
+        let one = CapturePlan { frames: vec![30], path: String::new(), dump: None };
+        assert_eq!(one.path_for("/tmp/a.png", 30), "/tmp/a.png");
+        let many = CapturePlan { frames: vec![30, 60], path: String::new(), dump: None };
+        assert_eq!(many.path_for("/tmp/a.png", 60), "/tmp/a-60.png");
+        assert_eq!(many.path_for("/tmp/state.json", 30), "/tmp/state-30.json");
+        assert_eq!(many.path_for("/tmp/shot", 30), "/tmp/shot-30");
+        assert_eq!(many.last(), 60);
+    }
+
+    /// Draws a box with two targets (one with a space in its name) and counts suspends.
+    struct Probe {
+        tex: Option<TexId>,
+        suspends: std::rc::Rc<std::cell::Cell<u32>>,
+        x: f32,
+    }
+
+    impl Game for Probe {
+        fn init(&mut self, ctx: &mut Ctx) {
+            self.tex = Some(ctx.gfx.create_texture(1, 1, &[255; 4], crate::gfx::Filter::Nearest));
+        }
+        fn frame(&mut self, ctx: &mut Ctx, frame: &mut Frame) {
+            frame.ui = crate::camera::ui_uniform(ctx.screen);
+            frame.layer(self.tex.unwrap(), Cam::Ui);
+            frame.rect(self.x, 4.0, 8.0, 8.0, Uv::FULL, Rgba::WHITE);
+            frame.target("play", self.x, 4.0, 8.0, 8.0);
+            frame.target("load game", 20.0, 4.0, f32::NAN, 8.0);
+            self.x += 1.0;
+        }
+        fn suspend(&mut self) {
+            self.suspends.set(self.suspends.get() + 1);
+        }
+        fn memory_warning(&mut self) {
+            self.x = 100.0;
+        }
+        fn inspect(&self) -> Option<String> {
+            Some(format!("{{\"x\":{}}}", self.x))
+        }
+    }
+
+    #[test]
+    fn frames_targets_dumps_and_lifecycle() {
+        if !crate::gfx::tests_gpu() {
+            return;
+        }
+        let suspends = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut c = Core::new(Box::new(Probe { tex: None, suspends: suspends.clone(), x: 0.0 }), 2.0);
+        c.gfx = Some(Renderer::offscreen(64, 32));
+        c.fixed = true;
+        for _ in 0..3 {
+            c.step(None, true);
+        }
+        assert_eq!(c.index, 3);
+        // The last frame's targets, kept by swapping (not copying) each frame.
+        let names: Vec<&str> = c.targets().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["play", "load game"]);
+        assert_eq!(c.targets()[0].rect[0], 2.0, "frame 3 drew the box at x = 2");
+        assert!(c.targets_changed, "the box moves every frame");
+        // The dump is JSON even with a NaN in a rect, and carries the game's state.
+        let j = crate::json::Json::parse(&c.dump_json()).expect("valid JSON");
+        assert_eq!(j.get("frame").and_then(|f| f.as_f64()), Some(3.0));
+        assert_eq!(j.at(&["game", "x"]).and_then(|x| x.as_f64()), Some(3.0));
+        assert_eq!(j.at(&["targets", "1", "rect", "2"]), Some(&crate::json::Json::Null));
+        // iOS says "resign active" and then "entered background": the game hears it once.
+        c.suspend();
+        c.suspend();
+        assert_eq!(suspends.get(), 1);
+        c.resume();
+        c.suspend();
+        assert_eq!(suspends.get(), 2);
+        // A low-memory warning reaches the game before its next frame.
+        crate::platform::simulate_memory_warning();
+        c.step(None, true);
+        assert_eq!(c.targets()[0].rect[0], 100.0);
     }
 }

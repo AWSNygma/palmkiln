@@ -91,7 +91,8 @@ pub fn separate_rects(a: Rect, b: Rect) -> Option<V2> {
 }
 
 /// A ray from `o` along `d` against a circle; `max_t` limits the length (1 for a segment
-/// `o..o+d`).
+/// `o..o+d`). From inside the circle it hits at `t = 0` with the normal from the centre to
+/// `o` (zero when `o` is the centre).
 pub fn ray_circle(o: V2, d: V2, c: Circle, max_t: f32) -> Option<Hit> {
     let m = o - c.c;
     let a = d.dot(d);
@@ -115,7 +116,8 @@ pub fn ray_circle(o: V2, d: V2, c: Circle, max_t: f32) -> Option<Hit> {
     Some(Hit { t, point, normal: (point - c.c).normalized() })
 }
 
-/// A ray against a rectangle (slab test).
+/// A ray against a rectangle (slab test). From inside the rectangle it hits at `t = 0` with
+/// a zero normal: nothing to reflect off, so test for that before bouncing.
 pub fn ray_rect(o: V2, d: V2, r: Rect, max_t: f32) -> Option<Hit> {
     let (mut t0, mut t1) = (0.0f32, max_t);
     let mut normal = V2::ZERO;
@@ -197,16 +199,33 @@ impl SpatialHash {
         SpatialHash { cell: cell.max(1e-3), buckets: Default::default(), stamp: Vec::new(), epoch: 0 }
     }
 
+    /// Cells a rectangle covers, at most `MAX_SPAN` cells a side (a huge, infinite or NaN
+    /// rectangle from stray movement code would otherwise loop over billions of cells).
     fn range(&self, r: Rect) -> (i32, i32, i32, i32) {
+        const MAX_SPAN: i32 = 1024;
         let c = self.cell;
-        ((r.x / c).floor() as i32, (r.y / c).floor() as i32, (r.right() / c).floor() as i32, (r.bottom() / c).floor() as i32)
+        let cell = |v: f32| if v.is_nan() { 0 } else { (v / c).floor().clamp(-1e9, 1e9) as i32 };
+        let (x0, y0) = (cell(r.x), cell(r.y));
+        let (x1, y1) = (cell(r.right()).max(x0), cell(r.bottom()).max(y0));
+        (x0, y0, x1.min(x0.saturating_add(MAX_SPAN)), y1.min(y0.saturating_add(MAX_SPAN)))
     }
 
-    /// Keep bucket memory, drop the items.
+    /// Drop the items. Bucket memory is kept for the cells in use; buckets that were already
+    /// empty (unused since the last `clear`) are freed when they are most of the map, so a
+    /// world roamed over doesn't keep every cell it ever touched.
     pub fn clear(&mut self) {
+        let stale = self.buckets.values().filter(|b| b.is_empty()).count();
+        if stale > 64 && stale * 2 > self.buckets.len() {
+            self.buckets.retain(|_, b| !b.is_empty());
+        }
         for b in self.buckets.values_mut() {
             b.clear();
         }
+    }
+
+    /// Buckets held (for tests and memory checks).
+    pub fn buckets(&self) -> usize {
+        self.buckets.len()
     }
 
     pub fn insert(&mut self, id: u32, bounds: Rect) {
@@ -326,5 +345,15 @@ mod tests {
         out.clear();
         h.query(Rect::new(0.0, 0.0, 30.0, 10.0), &mut out);
         assert!(out.is_empty());
+        // A huge or NaN query stays bounded; a world roamed over doesn't keep every cell.
+        out.clear();
+        h.query(Rect::new(f32::NEG_INFINITY, 0.0, f32::INFINITY, 1.0), &mut out);
+        h.query(Rect::new(f32::NAN, f32::NAN, 1.0, 1.0), &mut out);
+        let mut roam = SpatialHash::new(1.0);
+        for frame in 0..200 {
+            roam.clear();
+            roam.insert_point(0, V2::new(frame as f32 * 5.0, 0.0));
+        }
+        assert!(roam.buckets() < 140, "{}", roam.buckets());
     }
 }

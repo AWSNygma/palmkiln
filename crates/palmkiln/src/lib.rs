@@ -31,6 +31,7 @@ pub mod anim2d;
 pub mod assets;
 pub mod audio;
 pub mod audio_fx;
+pub mod audio_stream;
 pub mod camera;
 pub(crate) mod control;
 pub mod cloud;
@@ -55,7 +56,7 @@ pub mod log;
 pub mod input;
 #[cfg(feature = "pbr")]
 pub mod anim;
-#[cfg(feature = "pbr")]
+#[cfg(feature = "ktx2")]
 pub mod ktx2;
 #[cfg(feature = "pbr")]
 pub mod model;
@@ -113,8 +114,8 @@ pub use model::{Material, ModelData, ModelInfo, Primitive, TextureData};
 pub use anim::Pose;
 #[cfg(feature = "pbr")]
 pub use pbr::{DrawOpts, EnvId, EnvSource, Model, PbrConfig, PbrScene};
-#[cfg(feature = "pbr")]
-pub use pbr_gpu::TextureCaps;
+#[cfg(feature = "ktx2")]
+pub use ktx2::TextureCaps;
 /// The math crate the 3D API uses (feature `3d`).
 #[cfg(feature = "3d")]
 pub use glam;

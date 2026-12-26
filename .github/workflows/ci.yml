@@ -47,7 +47,7 @@ jobs:
       - name: Clippy (iOS host)
         run: |
           IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release --locked -p palmkiln -p hello --target aarch64-apple-ios -- -D warnings
-          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release --locked -p palmkiln --features pbr --target aarch64-apple-ios -- -D warnings
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release --locked -p palmkiln --all-features --target aarch64-apple-ios -- -D warnings
 
       - name: iOS builds
         run: |

@@ -222,7 +222,7 @@ impl<'a> UiInput<'a> {
 pub struct Nav {
     pub next: bool,
     pub prev: bool,
-    /// Left and right: adjust a focused slider or toggle, otherwise move focus.
+    /// Left and right: adjust a focused slider or toggle (focus moves with up, down and Tab).
     pub left: bool,
     pub right: bool,
     pub activate: bool,

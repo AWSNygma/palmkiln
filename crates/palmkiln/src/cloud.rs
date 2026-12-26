@@ -310,3 +310,40 @@ impl Backend for DirBackend {
         changed
     }
 }
+
+#[cfg(all(test, not(target_os = "ios")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_backend_keys_documents_and_changes() {
+        // The backend on its own (the global `start` reads PK_CLOUD_DIR once per process).
+        let dir = std::env::temp_dir().join(format!("pk-cloud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = DirBackend::new(dir.clone());
+        assert!(b.available());
+        assert!(!b.take_changed() || !b.take_changed(), "settles after the first look");
+        b.set("best/score", Some("1200"));
+        assert_eq!(b.get("best/score").as_deref(), Some("1200"), "unsafe key characters are mapped");
+        assert_eq!(b.keys(), vec!["best_score".to_string()]);
+        let docs = b.resolve_docs().unwrap();
+        assert_eq!(b.fetch(&docs, "colony.sav"), Fetch::Pending, "not there yet");
+        b.put(&docs, "colony.sav", b"v1").unwrap();
+        assert_eq!(b.fetch(&docs, "colony.sav"), Fetch::Ready(b"v1".to_vec()));
+        // Another "device" writing into the folder shows up as a change.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = b.take_changed();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let other = DirBackend::new(dir.clone());
+        other.put(&docs, "colony.sav", b"v2").unwrap();
+        assert!(b.take_changed());
+        assert!(!b.take_changed());
+        assert_eq!(b.fetch(&docs, "colony.sav"), Fetch::Ready(b"v2".to_vec()));
+        b.remove(&docs, "colony.sav");
+        b.set("best/score", None);
+        assert!(b.keys().is_empty());
+        // No temporary files are left behind.
+        assert!(std::fs::read_dir(&docs).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

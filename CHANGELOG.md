@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Streaming music, fallback fonts and shaping, compressed sprites, memory warnings, crash reports, hot reload, MCP server
+
+Nothing a game has to change. `Game::memory_warning` is a new trait method with a default. `model::TextureData`, `TexelFormat`, `srgb_to_linear` and `linear_to_srgb` now live in `ktx2` and are re-exported from `model` as before; `TextureCaps` moved from `pbr_gpu` to `ktx2` (still `palmkiln::TextureCaps`).
+
+- `audio::MusicStream` (with `StreamHandle`): music decoded from its file as it plays, about a second ahead on a worker thread, read by the callback from a lock-free ring (no allocation, tested). WAV, FLAC and Ogg Vorbis; loops cut at the Ogg granule end; linear resampling to the output rate; gain glides (`MusicStream::GAIN`).
+- `text::Text::set_fallbacks`, `can_draw`: characters a font lacks come from other fonts (CJK behind Latin, symbols). Long and wrapped strings keep their layout between frames.
+- Feature `shaping` (rustybuzz, unicode-bidi): right-to-left lines in visual order and OpenType shaping for Arabic, Hebrew, the Indic scripts, Thai and others. Text without them takes the old path, pixel for pixel.
+- Feature `ktx2` (on with `pbr`): `ktx2` without the PBR renderer, and `Renderer::create_texture_data` for sprite textures from `TextureData` (ASTC 4x4 or BC7 kept compressed where the GPU samples them, decoded on the CPU elsewhere; mips kept). `RenderStats::texture_bytes` counts compressed textures at their size. `pbr` no longer lists ruzstd and astc-decode itself (it gets them through `ktx2`).
+- `Game::memory_warning`, `platform::simulate_memory_warning`, script command `memory`, `Renderer::trim_memory` (frees idle 2D light, post and bloom targets at once). iOS: `PKAppDelegate` answers `applicationDidReceiveMemoryWarning:`.
+- `platform::start_diagnostics`, `diagnostics`, `diagnostics_dir`, `clear_diagnostics`: MetricKit crash, hang and performance reports saved as JSON in the save folder (new class `PKMetricsSubscriber`; a game's Xcode project needs MetricKit, which the `hello` template now links; without it nothing happens).
+- `assets::Watcher` (hot reload on the Mac by modification time) and `Renderer::replace_sprite_shader` (new source under the same id; a broken edit keeps the old one).
+- `scripts/palmkiln_mcp.py`: an MCP server over live control (launch, step, send, capture as an image, dump, targets, quit).
+- Captures are compressed: the built-in PNG encoder filters rows and deflates (LZ77, fixed Huffman), so a `hello` capture is 52 KB instead of 4 MB, decoded pixel for pixel the same (tested with the png crate).
+
+### More fixes from the engine review
+
+- Controllers keep their slot while connected, so unplugging one no longer hands its buttons' edges to another. No per-frame allocation while polling.
+- A bus reverb that faded out starts silent next time instead of replaying its old tail.
+- Sprite shader parameters go straight into the staging belt (no per-frame buffer).
+- JSON: an unpaired high surrogate no longer swallows the escape after it; numbers follow JSON's grammar (`01`, `-.5`, `1.` and `1e999` are errors).
+- i18n: Romanian `few` covers 101, 201 ...; Icelandic plurals; another region of a language never crosses scripts (`zh-TW` gets `zh-Hant` or `zh`, not `zh-Hans`).
+- `SpatialHash` frees buckets a roaming world left empty and bounds huge or NaN rectangles; `Rect::clamp_point` and the `cut_*` helpers no longer panic on negative or NaN sizes; ray tests document the zero normal from inside a shape.
+- `assets::Loader`: a job that panics reports `Pending::failed()` and its worker carries on.
+- `log`: with `PK_LOG_FILE` (or `PK_LOG=json`) panics are written to the log too.
+- `platform::write_atomic` names its temporary file `<name>.tmp` (it was `<stem>.tmp`, shared by files that differ only in extension).
+- On the Mac, scripted, captured and headless runs use a private clipboard (`platform::automated`), so tapping Copy or Share in a test leaves the person's clipboard alone.
+- `PK_INPUT=-` with `PK_CONTROL=stdin` is refused with a message (both read stdin).
+- The 16-bit audio output path renders in pieces instead of growing its buffer in the callback.
+- The `ui` example's `inspect` escapes what was typed; the `services` example finishes its coin purchase.
+- Tests for `cloud` (folder backend), `core` (capture paths, targets, dumps, suspend, memory warnings), `synth`, the stream, the watcher, shaping and fallback fonts.
+
 ### Fixes from the engine review (docs/REVIEW.md)
 
 A game that uses the new store must now call `store::finish` for consumables. Everything else needs no change; captures of `hello`, `minimal`, `scene3d`, `ui`, `toolkit`, `physics`, `services`, `model_viewer`, `video`, `bench2d` and `bench3d` are pixel-identical (the `lights` example changes: wider bloom, as documented).

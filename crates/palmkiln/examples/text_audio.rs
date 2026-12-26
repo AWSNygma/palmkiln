@@ -114,6 +114,12 @@ impl Demo {
         let body = text
             .add_font(&font_bytes("FONT_BODY", &["/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Verdana.ttf"]))
             .expect("body font");
+        // Characters the body font lacks come from these (macOS's own; skipped if absent).
+        let more: Vec<_> = ["/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/SFArabic.ttf", "/System/Library/Fonts/SFHebrew.ttf"]
+            .iter()
+            .filter_map(|p| std::fs::read(p).ok().and_then(|b| text.add_font(&b).ok()))
+            .collect();
+        text.set_fallbacks(body, &more);
         Demo {
             white: None,
             text,
@@ -232,6 +238,9 @@ impl Game for Demo {
             let s = Style::new(if i % 2 == 0 { self.body } else { self.title }, size * u).color(Rgba::rgb(200, 210, 255));
             y += self.text.draw(gfx, frame, &format!("{size} pt  AVATAR Toward Wally"), left, y, &s).h;
         }
+        // Fallback fonts (and, with feature `shaping`, joined Arabic in right-to-left order).
+        let world = Style::new(self.body, 16.0 * u).color(Rgba::rgb(255, 214, 150));
+        y += self.text.draw(gfx, frame, "日本語 · مرحبا بالعالم · שלום", left, y, &world).h;
         y += 6.0 * u;
         let (glyphs, pages) = self.text.cache_stats();
         let status = format!(

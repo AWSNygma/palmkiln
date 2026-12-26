@@ -91,16 +91,20 @@ impl Loader {
         Loader { tx: Some(tx), workers }
     }
 
-    /// Run `f` on a worker; poll the returned handle each frame.
+    /// Run `f` on a worker; poll the returned handle each frame. A job that panics doesn't
+    /// take its worker down: its `Pending` reports `failed()`.
     pub fn load<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Pending<T> {
         let (tx, rx) = channel();
         let job: Job = Box::new(move || {
-            let _ = tx.send(f());
+            if let Ok(v) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                let _ = tx.send(v);
+            }
+            // On a panic `tx` drops unsent, which the `Pending` sees as a failure.
         });
         if let Some(q) = &self.tx {
             let _ = q.send(job);
         }
-        Pending { rx, done: None }
+        Pending { rx, done: None, failed: false, received: false }
     }
 }
 
@@ -113,19 +117,99 @@ impl Drop for Loader {
     }
 }
 
+/// Hot reload while developing: watch files and learn which changed, so the game can
+/// reload a texture, a string table or a sprite shader (`Renderer::replace_sprite_shader`)
+/// without restarting. Polls modification times at most four times a second. The app
+/// bundle on iOS doesn't change, so there it never reports anything.
+///
+/// ```ignore
+/// let mut watch = Watcher::new();
+/// watch.add(asset_path("shaders/water.wgsl"));
+/// // each frame:
+/// for p in watch.changed() { ctx.gfx.replace_sprite_shader(water, &std::fs::read_to_string(p)?)?; }
+/// ```
+#[derive(Debug)]
+pub struct Watcher {
+    files: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    last: Option<std::time::Instant>,
+    /// Seconds between looks at the files.
+    pub interval: f32,
+}
+
+impl Default for Watcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Watcher {
+    pub fn new() -> Watcher {
+        Watcher { files: Vec::new(), last: None, interval: 0.25 }
+    }
+
+    /// Watch a file (a file that doesn't exist yet counts as changed when it appears).
+    pub fn add(&mut self, path: impl Into<PathBuf>) {
+        let p = path.into();
+        if !self.files.iter().any(|f| f.0 == p) {
+            let t = modified(&p);
+            self.files.push((p, t));
+        }
+    }
+
+    /// Files changed since the last call that returned them (empty between looks).
+    pub fn changed(&mut self) -> Vec<PathBuf> {
+        if cfg!(target_os = "ios") || self.files.is_empty() {
+            return Vec::new();
+        }
+        let now = std::time::Instant::now();
+        if self.last.is_some_and(|l| now.duration_since(l).as_secs_f32() < self.interval) {
+            return Vec::new();
+        }
+        self.last = Some(now);
+        let mut out = Vec::new();
+        for (p, t) in &mut self.files {
+            let m = modified(p);
+            if m != *t && m.is_some() {
+                out.push(p.clone());
+            }
+            *t = m;
+        }
+        out
+    }
+}
+
+fn modified(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
 /// A result that will arrive from a [`Loader`].
 pub struct Pending<T> {
     rx: Receiver<T>,
     done: Option<T>,
+    failed: bool,
+    received: bool,
 }
 
 impl<T> Pending<T> {
     /// Arrived (does not block).
     pub fn ready(&mut self) -> bool {
-        if self.done.is_none() {
-            self.done = self.rx.try_recv().ok();
+        if self.done.is_none() && !self.failed && !self.received {
+            match self.rx.try_recv() {
+                Ok(v) => {
+                    self.done = Some(v);
+                    self.received = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.failed = true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         self.done.is_some()
+    }
+
+    /// The job panicked (or the loader was dropped first): nothing will arrive.
+    pub fn failed(&mut self) -> bool {
+        self.ready();
+        self.failed
     }
 
     /// The result once, when it has arrived.
@@ -161,6 +245,34 @@ mod tests {
         }
         assert_eq!(got, Some((true, 42)));
         assert!(a.take().is_none(), "taken once");
+        assert!(!a.failed());
+        // A job that panics reports failure, and the worker carries on.
+        let one = Loader::new(1);
+        let mut bad = one.load(|| -> u32 { panic!("decode failed") });
+        let next = one.load(|| 5u32);
+        assert_eq!(next.wait(), Some(5));
+        assert!(bad.failed() && bad.take().is_none());
+    }
+
+    #[test]
+    fn watcher_reports_changed_files_once() {
+        let dir = std::env::temp_dir().join(format!("pk-watch-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (a, b) = (dir.join("a.wgsl"), dir.join("b.json"));
+        std::fs::write(&a, "1").unwrap();
+        let mut w = Watcher::new();
+        w.interval = 0.0;
+        w.add(&a);
+        w.add(&b);
+        assert!(w.changed().is_empty(), "nothing changed yet");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&a, "2").unwrap();
+        std::fs::write(&b, "{}").unwrap();
+        let mut got = w.changed();
+        got.sort();
+        assert_eq!(got, vec![a.clone(), b.clone()]);
+        assert!(w.changed().is_empty(), "reported once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

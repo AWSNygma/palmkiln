@@ -56,6 +56,8 @@ struct Tex {
     bind: wgpu::BindGroup,
     w: u32,
     h: u32,
+    /// ASTC or BC7: one byte a texel instead of four (for `stats`).
+    compressed: bool,
 }
 
 /// What the renderer holds and drew (`Renderer::stats`).
@@ -140,8 +142,8 @@ pub struct Renderer {
     pbr: Option<crate::pbr_gpu::PbrRenderer>,
     #[cfg(feature = "pbr")]
     pbr_cfg: crate::pbr::PbrConfig,
-    #[cfg(feature = "pbr")]
-    pbr_caps: crate::pbr_gpu::TextureCaps,
+    #[cfg(feature = "ktx2")]
+    pbr_caps: crate::ktx2::TextureCaps,
     /// One sprite per PBR view for its backdrop, and the camera that maps 0..1 to the view.
     #[cfg(feature = "pbr")]
     backdrops: (wgpu::Buffer, u64, wgpu::BindGroup),
@@ -450,12 +452,12 @@ impl Renderer {
             }
             ok
         };
-        // Compressed model textures (feature `pbr`): ASTC on every Apple GPU since A8 and on
-        // Apple silicon Macs, BC on Macs. Without them textures are decoded on the CPU.
-        #[cfg(feature = "pbr")]
+        // Compressed textures (feature `ktx2`, models and sprites): ASTC on every Apple GPU
+        // since A8 and on Apple silicon Macs, BC on Macs. Without them they're decoded on the CPU.
+        #[cfg(feature = "ktx2")]
         let pbr_caps = {
             let f = adapter.features();
-            let caps = crate::pbr_gpu::TextureCaps { astc: f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC), bc: f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) };
+            let caps = crate::ktx2::TextureCaps { astc: f.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC), bc: f.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) };
             if caps.astc {
                 features |= wgpu::Features::TEXTURE_COMPRESSION_ASTC;
             }
@@ -658,7 +660,7 @@ impl Renderer {
             pbr: None,
             #[cfg(feature = "pbr")]
             pbr_cfg: Default::default(),
-            #[cfg(feature = "pbr")]
+            #[cfg(feature = "ktx2")]
             pbr_caps,
             #[cfg(feature = "pbr")]
             backdrops,
@@ -813,7 +815,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
             ],
         });
-        let t = Some(Tex { texture, bind, w, h });
+        let t = Some(Tex { texture, bind, w, h, compressed: false });
         if let Some(i) = self.textures.iter().position(|t| t.is_none()) {
             self.textures[i] = t;
             return TexId(i as u32);
@@ -878,6 +880,12 @@ impl Renderer {
     /// here, so call it at load. Errors are the WGSL compiler's messages.
     pub fn create_sprite_shader(&mut self, wgsl: &str) -> Result<crate::sprite::ShaderId, String> {
         self.fx.create(&self.device, wgsl).map(crate::sprite::ShaderId)
+    }
+
+    /// Give a sprite shader new source under the same id (hot reload with
+    /// `assets::Watcher`); on an error the old shader keeps drawing and the error comes back.
+    pub fn replace_sprite_shader(&mut self, id: crate::sprite::ShaderId, wgsl: &str) -> Result<(), String> {
+        self.fx.replace(&self.device, id.0, wgsl)
     }
 
     /// Free a sprite shader; layers still using it draw nothing.
@@ -1560,9 +1568,74 @@ impl Renderer {
 
     /// Compressed texture formats this GPU samples directly (for
     /// `ModelData::decode_unsupported` on a loading thread).
-    #[cfg(feature = "pbr")]
-    pub fn texture_caps(&self) -> crate::pbr_gpu::TextureCaps {
+    #[cfg(feature = "ktx2")]
+    pub fn texture_caps(&self) -> crate::ktx2::TextureCaps {
         self.pbr_caps
+    }
+
+    /// A sprite texture from CPU texture data, with the mips it has (feature `ktx2`): a KTX2
+    /// file's ASTC 4x4 or BC7 levels stay compressed on the GPU where it samples them (every
+    /// iPhone and iPad, Apple silicon Macs; a quarter of RGBA8's memory), and are decoded to
+    /// RGBA8 otherwise. Sprites blend premultiplied alpha, so compress premultiplied images.
+    /// The data is uploaded as stored (no sRGB conversion), like `create_texture`.
+    #[cfg(feature = "ktx2")]
+    pub fn create_texture_data(&mut self, data: &crate::ktx2::TextureData, filter: Filter) -> Result<TexId, String> {
+        use crate::ktx2::TexelFormat as T;
+        let owned;
+        let mut img = data;
+        let blocks_ok = !img.format.is_compressed() || (img.width.is_multiple_of(4) && img.height.is_multiple_of(4));
+        if !self.pbr_caps.supports(img.format) || !blocks_ok {
+            owned = img.to_rgba8().ok_or_else(|| format!("texture {}: {:?} can't be decoded here", img.name, img.format))?;
+            img = &owned;
+        }
+        let format = match img.format {
+            T::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            T::Astc4x4 => wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm },
+            T::Bc7 => wgpu::TextureFormat::Bc7RgbaUnorm,
+            f => return Err(format!("texture {}: {f:?} isn't a sprite format", img.name)),
+        };
+        if img.depth != 1 || img.levels.is_empty() {
+            return Err(format!("texture {}: needs one 2D layer", img.name));
+        }
+        let levels = img.levels.len() as u32;
+        let texture = Arc::new(self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(&img.name),
+            size: wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }));
+        for (mip, bytes) in img.levels.iter().enumerate() {
+            let (w, h) = ((img.width >> mip).max(1), (img.height >> mip).max(1));
+            let (row, rows, ew, eh) = if img.format.is_compressed() { (w.div_ceil(4) * 16, h.div_ceil(4), w.div_ceil(4) * 4, h.div_ceil(4) * 4) } else { (w * 4, h, w, h) };
+            if bytes.len() < img.format.level_bytes(w, h) {
+                return Err(format!("texture {}: level {mip} is short", img.name));
+            }
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(rows) },
+                wgpu::Extent3d { width: ew, height: eh, depth_or_array_layers: 1 },
+            );
+        }
+        let id = self.bind_texture(texture, img.width, img.height, filter);
+        let t = self.textures[id.0 as usize].as_mut().expect("just bound");
+        t.compressed = img.format.is_compressed();
+        if levels > 1 && filter == Filter::Linear {
+            let view = t.texture.create_view(&Default::default());
+            t.bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear_mip) },
+                ],
+            });
+        }
+        Ok(id)
     }
 
     /// Upload a model (meshes, materials, textures) for `PbrScene::draw_model`. Textures the
@@ -1841,13 +1914,23 @@ impl Renderer {
             seen.push(ptr);
             textures += 1;
             let (mut w, mut h) = (t.w as u64, t.h as u64);
+            let per = if t.compressed { 1 } else { 4 };
             for _ in 0..t.texture.mip_level_count() {
-                bytes += w * h * 4;
+                bytes += w * h * per;
                 w = (w / 2).max(1);
                 h = (h / 2).max(1);
             }
         }
         RenderStats { textures, texture_bytes: bytes, draws: self.draws.get() }
+    }
+
+    /// Free the engine's GPU targets the last frame didn't use (2D light-map, post and bloom
+    /// targets). Called on a low-memory warning; anything freed is made again when needed.
+    pub fn trim_memory(&mut self) {
+        if let Some(fx) = self.fx2d.as_mut() {
+            fx.trim();
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// Lines of text the engine draws in a panel at the top left of every frame, over the
@@ -2374,6 +2457,13 @@ mod tests {
         // Green ramping across the quad from the shader's `local.x`.
         let (a, b) = (px(31), px(38));
         assert!(a[1] < b[1] && b[1] > 200 && a[0] == 0 && a[2] == 0, "shader {a:?} {b:?}");
+        // Hot reload: new source under the same id; a broken edit keeps the last good one.
+        r.replace_sprite_shader(shader, "fn shade(f: Frag) -> vec4<f32> { return vec4<f32>(0.0, 0.0, 1.0, 1.0) * sample(f.uv).a; }").expect("recompiles");
+        let im = r.capture_image(&f);
+        assert_eq!(im.data[((5 * im.w + 35) * 4) as usize..][..3], [0, 0, 255]);
+        assert!(r.replace_sprite_shader(shader, "fn shade(f: Frag) -> vec4<f32> { return oops; }").is_err());
+        let im = r.capture_image(&f);
+        assert_eq!(im.data[((5 * im.w + 35) * 4) as usize..][..3], [0, 0, 255]);
     }
 
     #[test]
@@ -2432,6 +2522,41 @@ mod tests {
         // And come back when needed.
         let again = r.capture_image(&draw(true, false));
         assert_eq!(px(&again, 28, 16), px(&lit, 28, 16));
+    }
+
+    /// ASTC and RGBA8 texture data become sprites: compressed where the GPU samples it,
+    /// decoded on the CPU where it doesn't, the same picture either way.
+    #[cfg(feature = "ktx2")]
+    #[test]
+    fn compressed_sprite_textures_draw() {
+        use crate::input::V2;
+        use crate::ktx2::{TexelFormat, TextureData};
+        use crate::sprite::{Cam, Frame, Rgba, Uv};
+        if !gpu() {
+            return;
+        }
+        let mut r = super::Renderer::offscreen(16, 16);
+        // ASTC "void extent" blocks: one solid colour each (16-bit RGBA), here orange.
+        let block = [0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x80, 0x00, 0x00, 0xFF, 0xFF];
+        let astc = TextureData { name: "orange".into(), width: 8, height: 8, depth: 1, format: TexelFormat::Astc4x4, srgb: false, levels: vec![block.repeat(4)] };
+        let rgba = TextureData::rgba8("blue", 4, 4, [0, 0, 255, 255].repeat(16), false);
+        let draw = |r: &mut super::Renderer, data: &TextureData| {
+            let tex = r.create_texture_data(data, super::Filter::Linear).expect("uploads");
+            let mut f = Frame::default();
+            f.ui = crate::camera::ui_uniform(V2::new(16.0, 16.0));
+            f.layer(tex, Cam::Ui);
+            f.rect(0.0, 0.0, 16.0, 16.0, Uv::FULL, Rgba::WHITE);
+            let im = r.capture_image(&f);
+            im.data[((8 * 16 + 8) * 4) as usize..][..3].to_vec()
+        };
+        let o = draw(&mut r, &astc);
+        assert!(o[0] > 250 && (o[1] as i32 - 128).abs() < 3 && o[2] < 3, "orange from ASTC: {o:?}");
+        assert_eq!(draw(&mut r, &rgba), [0, 0, 255]);
+        // Decoded on the CPU when the GPU can't sample ASTC: same colour.
+        let decoded = astc.to_rgba8().unwrap();
+        let px = &decoded.levels[0][..4];
+        assert!(px[0] > 250 && (px[1] as i32 - 128).abs() < 3, "{px:?}");
+        assert!(r.stats().texture_bytes > 0);
     }
 
     #[cfg(feature = "3d")]

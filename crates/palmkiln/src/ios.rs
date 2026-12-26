@@ -94,6 +94,11 @@ define_class!(
             observe_audio_session();
             true
         }
+
+        #[unsafe(method(applicationDidReceiveMemoryWarning:))]
+        fn did_receive_memory_warning(&self, _app: &UIApplication) {
+            crate::platform::simulate_memory_warning();
+        }
     }
 );
 
@@ -1422,4 +1427,69 @@ pub(crate) fn gc_show() {
     let Some(ap) = ap else { return };
     let done = block2::RcBlock::new(|| {});
     let _: () = unsafe { msg_send![&*ap, triggerAccessPointWithHandler: &*done] };
+}
+
+// ------------------------------------------------------------------ MetricKit diagnostics
+
+#[link(name = "MetricKit", kind = "framework")]
+unsafe extern "C" {}
+
+define_class!(
+    // MetricKit calls from its own queue; the handler only writes files.
+    #[unsafe(super(NSObject))]
+    #[name = "PKMetricsSubscriber"]
+    struct MetricsSubscriber;
+
+    impl MetricsSubscriber {
+        /// Crash, hang, CPU and disk-write reports (iOS 14+), delivered at the next launch.
+        #[unsafe(method(didReceiveDiagnosticPayloads:))]
+        fn diagnostics(&self, payloads: &NSArray<NSObject>) {
+            save_payloads(payloads, "diagnostic");
+        }
+
+        /// Daily performance summaries (launch time, hitches, memory, battery).
+        #[unsafe(method(didReceiveMetricPayloads:))]
+        fn metrics(&self, payloads: &NSArray<NSObject>) {
+            save_payloads(payloads, "metrics");
+        }
+    }
+);
+
+fn save_payloads(payloads: &NSArray<NSObject>, kind: &str) {
+    let dir = crate::platform::diagnostics_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for (i, p) in payloads.iter().enumerate() {
+        let data: Option<Retained<AnyObject>> = unsafe { msg_send![&*p, JSONRepresentation] };
+        let Some(data) = data else { continue };
+        let n: usize = unsafe { msg_send![&*data, length] };
+        let ptr: *const u8 = unsafe { msg_send![&*data, bytes] };
+        if ptr.is_null() || n == 0 {
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, n) };
+        let path = dir.join(format!("{stamp}-{kind}-{i}.json"));
+        if crate::platform::write_atomic(&path, bytes).is_ok() {
+            crate::log::info(format!("[diagnostics] saved {}", path.display()));
+        }
+    }
+}
+
+/// Subscribe to MetricKit (once).
+pub(crate) fn start_diagnostics() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Some(mgr_cls) = AnyClass::get(c"MXMetricManager") else { return };
+        // `addSubscriber:` wants an object conforming to MXMetricManagerSubscriber.
+        if let Some(proto) = objc2::runtime::AnyProtocol::get(c"MXMetricManagerSubscriber") {
+            unsafe { objc2::ffi::class_addProtocol(MetricsSubscriber::class() as *const AnyClass as *mut AnyClass, proto) };
+        }
+        let sub: Retained<MetricsSubscriber> = unsafe { msg_send![MetricsSubscriber::class(), new] };
+        let mgr: Option<Retained<AnyObject>> = unsafe { msg_send![mgr_cls, sharedManager] };
+        if let Some(mgr) = mgr {
+            let _: () = unsafe { msg_send![&*mgr, addSubscriber: &*sub] };
+        }
+        // Lives as long as the app.
+        std::mem::forget(sub);
+    });
 }

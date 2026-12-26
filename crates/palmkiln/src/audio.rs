@@ -48,6 +48,8 @@ pub const MAX_CLIPS: usize = 1024;
 /// Music sources sounding at once (the new track and those still fading out).
 const MAX_TRACKS: usize = 4;
 
+pub use crate::audio_stream::{MusicStream, StreamHandle};
+
 /// Sources playing at once (`Audio::add_source`; the table is allocated up front).
 pub const MAX_SOURCES: usize = 32;
 
@@ -640,15 +642,19 @@ impl Audio {
             cpal::SampleFormat::I16 => {
                 // Sized up front so the callback never allocates (CoreAudio asks for a few
                 // hundred to a few thousand frames at a time).
-                let mut scratch = Vec::with_capacity(16_384 * channels);
+                let mut scratch = vec![0.0f32; 16_384 * channels];
                 device
                     .build_output_stream(
                         config,
                         move |out: &mut [i16], _| {
-                            scratch.resize(out.len(), 0.0);
-                            mixer.render(&mut scratch, channels);
-                            for (o, s) in out.iter_mut().zip(&scratch) {
-                                *o = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                            // In pieces the size of `scratch`, so a larger request than
+                            // expected never makes the callback allocate.
+                            for chunk in out.chunks_mut(scratch.len()) {
+                                let s = &mut scratch[..chunk.len()];
+                                mixer.render(s, channels);
+                                for (o, v) in chunk.iter_mut().zip(s.iter()) {
+                                    *o = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                }
                             }
                         },
                         err,
@@ -1848,6 +1854,23 @@ mod tests {
         let r = f();
         WATCH.with(|w| w.set(false));
         (r, ALLOCS.load(std::sync::atomic::Ordering::Relaxed) - before)
+    }
+
+    #[test]
+    fn a_streamed_track_plays_without_allocating() {
+        let tone: Vec<u8> = (0..48_000).flat_map(|i| (((i as f32 * 0.05).sin() * 9000.0) as i16).to_le_bytes()).collect();
+        let (mut s, h) = MusicStream::from_bytes(wav(1, 1, 48_000, 16, &tone), true, 48_000).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let (_, n) = watched(|| {
+            for _ in 0..100 {
+                s.render(&mut l, &mut r, 48_000);
+                s.set_param(MusicStream::GAIN, 0.5);
+            }
+        });
+        assert_eq!(n, 0, "the callback side allocates and frees nothing");
+        assert_eq!(h.underruns(), 0);
+        assert!(l.iter().any(|v| v.abs() > 0.01));
     }
 
     fn wav(tag: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {

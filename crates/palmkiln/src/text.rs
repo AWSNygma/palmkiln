@@ -277,7 +277,35 @@ pub struct Text {
     glyphs: HashMap<u64, Glyph, Fx>,
     lines: Vec<Line>,
     clock: u64,
+    /// Fonts to look in, per font, for characters it lacks (`set_fallbacks`).
+    fallbacks: Vec<Vec<usize>>,
+    /// Line breaks of long or wrapped strings drawn recently (by a hash of the text and the
+    /// style parts that move them), so a paragraph drawn every frame isn't wrapped again.
+    layouts: HashMap<u64, CachedLayout, Fx>,
+    /// Shaped runs of complex-script text (feature `shaping`), by font, size-free.
+    #[cfg(feature = "shaping")]
+    shaped: HashMap<u64, ShapedRun, Fx>,
 }
+
+/// A run shaped by rustybuzz: glyphs with advances and offsets in font units.
+#[cfg(feature = "shaping")]
+struct ShapedRun {
+    font: usize,
+    text: String,
+    rtl: bool,
+    glyphs: Vec<(u16, f32, f32, f32)>,
+}
+
+struct CachedLayout {
+    text: String,
+    key: (u8, u32, u32, u32),
+    lines: Vec<Line>,
+}
+
+/// Strings shorter than this, and not wrapped, are laid out every time (HUD numbers change
+/// every frame; caching them would only allocate).
+const CACHE_MIN_LEN: usize = 48;
+const CACHE_MAX: usize = 256;
 
 impl Default for Text {
     fn default() -> Self {
@@ -305,7 +333,39 @@ impl Text {
             glyphs: HashMap::default(),
             lines: Vec::new(),
             clock: 0,
+            fallbacks: Vec::new(),
+            layouts: HashMap::default(),
+            #[cfg(feature = "shaping")]
+            shaped: HashMap::default(),
         }
+    }
+
+    /// Characters `font` doesn't have are drawn from the first of `chain` that has them (a
+    /// CJK or symbol font behind a Latin one). Line height and baseline stay `font`'s.
+    pub fn set_fallbacks(&mut self, font: FontId, chain: &[FontId]) {
+        let fi = font.0 as usize;
+        if self.fallbacks.len() <= fi {
+            self.fallbacks.resize(fi + 1, Vec::new());
+        }
+        self.fallbacks[fi] = chain.iter().map(|f| f.0 as usize).filter(|&f| f != fi && f < self.fonts.len()).collect();
+        self.layouts.clear();
+    }
+
+    /// The font, glyph and advance (font units) that draw `c` for font `fi`.
+    fn glyph_for(&self, fi: usize, c: char) -> (usize, u16, f32) {
+        let (gi, adv) = self.fonts[fi].glyph(c);
+        if gi != 0 {
+            return (fi, gi, adv);
+        }
+        if let Some(chain) = self.fallbacks.get(fi) {
+            for &f in chain {
+                let (g, a) = self.fonts[f].glyph(c);
+                if g != 0 {
+                    return (f, g, a);
+                }
+            }
+        }
+        (fi, gi, adv)
     }
 
     /// Add a TrueType or OpenType font (`.ttf`, `.otf`; the first face of a `.ttc`).
@@ -330,9 +390,14 @@ impl Text {
         Ok(FontId(self.fonts.len() as u8 - 1))
     }
 
-    /// The font has a glyph for `c`.
+    /// The font has a glyph for `c` (its fallbacks aside).
     pub fn has_glyph(&self, font: FontId, c: char) -> bool {
         self.fonts[font.0 as usize].font.lookup_glyph_index(c) != 0
+    }
+
+    /// The font or one of its fallbacks has a glyph for `c`.
+    pub fn can_draw(&self, font: FontId, c: char) -> bool {
+        self.glyph_for(font.0 as usize, c).1 != 0
     }
 
     pub fn metrics(&self, font: FontId, px: f32) -> LineMetrics {
@@ -429,24 +494,46 @@ impl Text {
         // Camera units per raster pixel.
         let k = st.px / raster;
         let snap = st.cam == Cam::Ui && (st.raster_scale - 1.0).abs() < 1e-3;
-        let scale = st.px / self.fonts[fi].upem;
         let track = st.tracking * st.px;
         let base = if snap { base.round() } else { base };
         let mut pen = x;
-        let mut prev: Option<u16> = None;
+        let mut prev: Option<(usize, u16)> = None;
         let mut quads = 0;
+        #[cfg(feature = "shaping")]
+        if needs_shaping(s) {
+            for (font, glyphs, _) in self.shape_line(fi, s) {
+                let scale = st.px / self.fonts[font].upem;
+                for (gi, adv, ox, oy) in glyphs {
+                    if let Some(g) = self.raster(gfx, font, gi, raster, outline) {
+                        let gx = pen + ox * scale + g.ox * k;
+                        let gy = base - oy * scale + g.oy * k;
+                        let gx = if snap { gx.round() } else { gx };
+                        let tex = self.pages[g.page as usize].tex.expect("page created with its first glyph");
+                        self.pages[g.page as usize].used = self.clock;
+                        frame.layer(tex, st.cam);
+                        frame.rect(gx, gy, g.w * k, g.h * k, g.uv, color);
+                        quads += 1;
+                    }
+                    pen += adv * scale + track;
+                }
+            }
+            return quads;
+        }
         for c in s.chars() {
             let c = if c == '\t' { ' ' } else { c };
             if c.is_control() {
                 continue;
             }
-            let (gi, adv) = self.fonts[fi].glyph(c);
-            if let Some(p) = prev {
-                pen += self.fonts[fi].kern(p, gi) * scale;
+            let (f, gi, adv) = self.glyph_for(fi, c);
+            let scale = st.px / self.fonts[f].upem;
+            if let Some((pf, p)) = prev {
+                if pf == f {
+                    pen += self.fonts[f].kern(p, gi) * scale;
+                }
             }
-            prev = Some(gi);
+            prev = Some((f, gi));
             if !c.is_whitespace() {
-                if let Some(g) = self.raster(gfx, fi, gi, raster, outline) {
+                if let Some(g) = self.raster(gfx, f, gi, raster, outline) {
                     let px = pen + g.ox * k;
                     let py = base + g.oy * k;
                     let (px, py) = if snap { (px.round(), py) } else { (px, py) };
@@ -547,33 +634,61 @@ impl Text {
     fn layout(&mut self, s: &str, st: &Style) -> usize {
         self.lines.clear();
         let fi = st.font.0 as usize;
-        let scale = st.px / self.fonts[fi].upem;
+        let px = st.px;
         let track = st.tracking * st.px;
         let max = st.max_width.unwrap_or(f32::INFINITY);
+        let cache = st.max_width.is_some() || s.len() >= CACHE_MIN_LEN;
+        let key = (st.font.0, st.px.to_bits(), st.tracking.to_bits(), st.max_width.map_or(u32::MAX, f32::to_bits));
+        let hash = cache.then(|| {
+            use std::hash::BuildHasher;
+            Fx::default().hash_one((s, key))
+        });
+        if let Some(c) = hash.and_then(|h| self.layouts.get(&h)).filter(|c| c.key == key && c.text == s) {
+            self.lines.extend_from_slice(&c.lines);
+            return self.lines.len();
+        }
         let mut para = 0;
         for p in s.split('\n') {
             let (ps, pe) = (para, para + p.len());
             para = pe + 1;
-            self.wrap_paragraph(fi, s, ps, pe, scale, track, max);
+            self.wrap_paragraph(fi, s, ps, pe, px, track, max);
+        }
+        if let Some(h) = hash {
+            if self.layouts.len() >= CACHE_MAX {
+                self.layouts.clear();
+            }
+            self.layouts.insert(h, CachedLayout { text: s.to_string(), key, lines: self.lines.clone() });
         }
         self.lines.len()
     }
 
-    /// Width of `s` and its last glyph, continuing from glyph `prev` (kerned against it).
-    fn run(&mut self, fi: usize, s: &str, prev: Option<u16>, scale: f32, track: f32) -> (f32, Option<u16>) {
-        let f = &mut self.fonts[fi];
+    /// Width of `s` at `px` and its last glyph, continuing from glyph `prev` (kerned against
+    /// it when it's from the same font).
+    fn run(&mut self, fi: usize, s: &str, prev: Option<(usize, u16)>, px: f32, track: f32) -> (f32, Option<(usize, u16)>) {
+        #[cfg(feature = "shaping")]
+        if needs_shaping(s) {
+            let mut w = 0.0;
+            for (font, glyphs, _) in self.shape_line(fi, s) {
+                let scale = px / self.fonts[font].upem;
+                w += glyphs.iter().map(|g| g.1 * scale + track).sum::<f32>();
+            }
+            return (w, None);
+        }
         let (mut w, mut prev) = (0.0, prev);
         for c in s.chars() {
             let c = if c == '\t' { ' ' } else { c };
             if c.is_control() {
                 continue;
             }
-            let (gi, adv) = f.glyph(c);
-            if let Some(p) = prev {
-                w += f.kern(p, gi) * scale;
+            let (f, gi, adv) = self.glyph_for(fi, c);
+            let scale = px / self.fonts[f].upem;
+            if let Some((pf, p)) = prev {
+                if pf == f {
+                    w += self.fonts[f].kern(p, gi) * scale;
+                }
             }
             w += adv * scale + track;
-            prev = Some(gi);
+            prev = Some((f, gi));
         }
         (w, prev)
     }
@@ -590,7 +705,7 @@ impl Text {
         let mut line_start = ps;
         let mut line_end = ps; // end of the last word on the line
         let mut line_w = 0.0f32;
-        let mut last: Option<u16> = None;
+        let mut last: Option<(usize, u16)> = None;
         let mut has_word = false;
         let mut i = ps;
         // Leading spaces of a paragraph are kept as indentation.
@@ -643,7 +758,7 @@ impl Text {
 
     /// Split `s[a..b]` (one word) into lines no wider than `max`; the last piece stays open
     /// as the current line (`line_start`, `line_w`, `last`).
-    fn break_word(&mut self, fi: usize, s: &str, a: usize, b: usize, scale: f32, track: f32, max: f32, line_start: &mut usize, line_w: &mut f32, last: &mut Option<u16>) {
+    fn break_word(&mut self, fi: usize, s: &str, a: usize, b: usize, scale: f32, track: f32, max: f32, line_start: &mut usize, line_w: &mut f32, last: &mut Option<(usize, u16)>) {
         let mut start = a;
         let mut w = 0.0;
         let mut prev = None;
@@ -665,6 +780,61 @@ impl Text {
         *line_w = w;
         *last = prev;
     }
+}
+
+#[cfg(feature = "shaping")]
+impl Text {
+    /// One line in visual order: its bidi runs, left to right, each shaped with the first
+    /// of the font and its fallbacks that has the run's first letter. Glyphs in font units.
+    fn shape_line(&mut self, fi: usize, s: &str) -> Vec<(usize, Vec<(u16, f32, f32, f32)>, bool)> {
+        let bidi = unicode_bidi::BidiInfo::new(s, None);
+        let mut out = Vec::new();
+        for para in &bidi.paragraphs {
+            let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+            for run in runs {
+                let rtl = levels[run.start].is_rtl();
+                let text = &s[run];
+                let first = text.chars().find(|c| !c.is_whitespace() && !c.is_ascii_punctuation()).unwrap_or(' ');
+                let font = self.glyph_for(fi, first).0;
+                let glyphs = self.shape_run(font, text, rtl);
+                out.push((font, glyphs, rtl));
+            }
+        }
+        out
+    }
+
+    /// Shape one run (cached by font, text and direction).
+    fn shape_run(&mut self, font: usize, text: &str, rtl: bool) -> Vec<(u16, f32, f32, f32)> {
+        use std::hash::BuildHasher;
+        let key = Fx::default().hash_one((font, text, rtl));
+        if let Some(r) = self.shaped.get(&key).filter(|r| r.font == font && r.rtl == rtl && r.text == text) {
+            return r.glyphs.clone();
+        }
+        let glyphs = match rustybuzz::Face::from_slice(&self.fonts[font].bytes, 0) {
+            Some(face) => {
+                let mut buf = rustybuzz::UnicodeBuffer::new();
+                buf.push_str(text);
+                buf.guess_segment_properties();
+                buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
+                let shaped = rustybuzz::shape(&face, &[], buf);
+                shaped.glyph_infos().iter().zip(shaped.glyph_positions()).map(|(i, p)| (i.glyph_id as u16, p.x_advance as f32, p.x_offset as f32, p.y_offset as f32)).collect()
+            }
+            None => Vec::new(),
+        };
+        if self.shaped.len() >= CACHE_MAX {
+            self.shaped.clear();
+        }
+        self.shaped.insert(key, ShapedRun { font, text: text.to_string(), rtl, glyphs: glyphs.clone() });
+        glyphs
+    }
+}
+
+/// Text that needs bidi or OpenType shaping: Hebrew, Arabic, Syriac, Thaana, the Indic
+/// scripts, Thai, Lao, Tibetan, Myanmar, Khmer, combining marks, and the presentation forms.
+/// Everything else keeps the faster per-character path (and its pixels).
+#[cfg(feature = "shaping")]
+fn needs_shaping(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x0300..=0x036F | 0x0590..=0x08FF | 0x0900..=0x0DFF | 0x0E00..=0x0FFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x200C..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF))
 }
 
 /// Grow coverage by `width` pixels (anti-aliased disc), padding the bitmap by `r` on each side.
@@ -884,5 +1054,76 @@ mod tests {
         // Diagonal neighbour at 1.41: partly covered; corner at 2.83: empty.
         assert!(out[6] > 100 && out[6] < 255);
         assert_eq!(out[0], 0);
+    }
+
+    #[test]
+    fn fallback_fonts_draw_what_the_first_lacks() {
+        let Some((mut t, f)) = setup() else { return };
+        let Ok(cjk) = std::fs::read("/System/Library/Fonts/Hiragino Sans GB.ttc") else { return };
+        let c = t.add_font(&cjk).expect("the first face of a collection");
+        assert!(!t.has_glyph(f, '日') && !t.can_draw(f, '日'));
+        let st = Style::new(f, 24.0);
+        let before = t.measure("Day 日本", &st).w;
+        t.set_fallbacks(f, &[c]);
+        assert!(t.can_draw(f, '日'));
+        let after = t.measure("Day 日本", &st).w;
+        assert!(after != before, "the fallback's advances are used: {before} -> {after}");
+        let mut atlas = FakeAtlas { created: 0, uploads: Vec::new() };
+        let mut frame = Frame::default();
+        let b = t.draw_on(&mut atlas, &mut frame, "Day 日本", 0.0, 0.0, &st);
+        assert_eq!(b.quads, 5, "D, a, y and two CJK glyphs");
+    }
+
+    #[test]
+    fn wrapped_layouts_are_cached_and_match() {
+        let Some((mut t, f)) = setup() else { return };
+        let st = Style::new(f, 18.0).wrap(200.0);
+        let para = "The walls are holding, barely. Every night more of them come out of the dark, and every morning there are fewer of us to fix what they broke.";
+        let a = t.measure(para, &st);
+        assert_eq!(t.layouts.len(), 1);
+        let b = t.measure(para, &st);
+        assert_eq!((a.w, a.h, a.lines), (b.w, b.h, b.lines));
+        // A different width is another layout; short unwrapped text isn't cached.
+        t.measure(para, &st.wrap(120.0));
+        t.measure("42", &Style::new(f, 18.0));
+        assert_eq!(t.layouts.len(), 2);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn arabic_joins_and_right_to_left_runs_reorder() {
+        let Some((mut t, latin)) = setup() else { return };
+        let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFArabic.ttf") else { return };
+        let ar = t.add_font(&bytes).expect("SF Arabic");
+        t.set_fallbacks(latin, &[ar]);
+        // "Salam": four letters that join; shaping picks their joined forms.
+        let word = "سلام";
+        let isolated: Vec<u16> = word.chars().map(|c| t.glyph_for(ar.0 as usize, c).1).collect();
+        let runs = t.shape_line(ar.0 as usize, word);
+        assert_eq!(runs.len(), 1);
+        let (font, glyphs, rtl) = &runs[0];
+        assert!(*rtl && *font == ar.0 as usize);
+        let shaped: Vec<u16> = glyphs.iter().map(|g| g.0).collect();
+        assert_ne!(shaped, isolated, "joined forms differ from the isolated ones");
+        // Glyphs come in visual order: the first letter (rightmost) is last.
+        let mut rev = isolated.clone();
+        rev.reverse();
+        assert_ne!(shaped, rev);
+        // A mixed line: the Latin run on the left, then the Arabic run (in whichever of the
+        // two fonts has Arabic first: macOS's Arial does).
+        let mixed = t.shape_line(latin.0 as usize, "Hi سلام");
+        assert_eq!(mixed.len(), 2);
+        assert!(!mixed[0].2 && mixed[1].2);
+        assert_eq!(mixed[0].0, latin.0 as usize);
+        // Measured and drawn through the same shaping.
+        let st = Style::new(latin, 24.0);
+        let w = t.measure(word, &st).w;
+        assert!(w > 10.0);
+        let mut atlas = FakeAtlas { created: 0, uploads: Vec::new() };
+        let mut frame = Frame::default();
+        let b = t.draw_on(&mut atlas, &mut frame, word, 0.0, 0.0, &st);
+        assert_eq!(b.quads as usize, glyphs.len());
+        // Latin text keeps the per-character path.
+        assert!(!needs_shaping("Hello, world"));
     }
 }

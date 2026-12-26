@@ -19,6 +19,9 @@ png = ["dep:png"]
 gltf = ["3d", "png", "dep:gltf"]
 # TrueType/OpenType text (`text`): glyph atlas, kerning, wrapping. Adds fontdue and ttf-parser.
 text = ["dep:fontdue", "dep:ttf-parser"]
+# Complex scripts in `text`: right-to-left lines in visual order (Unicode bidi) and OpenType
+# shaping (Arabic joining, Hebrew and Indic marks, ligatures). Adds rustybuzz and unicode-bidi.
+shaping = ["text", "dep:rustybuzz", "dep:unicode-bidi"]
 # FLAC decoding (`audio::Clip::from_flac`). Adds claxon. WAV needs no feature.
 flac = ["dep:claxon"]
 # Ogg Vorbis decoding (`audio::Clip::from_ogg`), for compressed music and effects. Adds lewton.
@@ -31,7 +34,10 @@ video = []
 physics = ["dep:rapier2d"]
 # Physically based renderer for glTF models: skinning, morph targets, animation, IBL, bloom,
 # tone mapping, KTX2 (zstd, ASTC) textures (`model`, `anim`, `pbr`, `ktx2`).
-pbr = ["gltf", "gltf/KHR_materials_variants", "gltf/KHR_materials_emissive_strength", "gltf/KHR_materials_unlit", "gltf/extras", "dep:ruzstd", "dep:bevy_mikktspace", "dep:astc-decode"]
+# Compressed textures on the CPU and KTX2 files (`ktx2`: RGBA8, ASTC 4x4, BC7, Zstandard), for
+# sprites too (`Renderer::create_texture_data`). Adds ruzstd and astc-decode.
+ktx2 = ["dep:ruzstd", "dep:astc-decode"]
+pbr = ["gltf", "ktx2", "gltf/KHR_materials_variants", "gltf/KHR_materials_emissive_strength", "gltf/KHR_materials_unlit", "gltf/extras", "dep:bevy_mikktspace"]
 
 [dependencies]
 wgpu.workspace = true
@@ -45,6 +51,8 @@ fontdue = { version = "0.9.5", optional = true }
 # fontdue's own parser; used directly for GPOS kerning.
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"], optional = true }
 claxon = { version = "0.4.3", optional = true }
+rustybuzz = { version = "0.20.1", optional = true }
+unicode-bidi = { version = "0.3.18", optional = true }
 lewton = { version = "0.10.2", optional = true }
 rapier2d = { version = "0.36.1", optional = true }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"], optional = true }

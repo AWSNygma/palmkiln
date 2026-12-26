@@ -494,6 +494,20 @@ impl Fx2dGpu {
         }
     }
 
+    /// Free every target the last frame didn't use, now (a low-memory warning).
+    pub(crate) fn trim(&mut self) {
+        if self.lights_off > 0 {
+            self.lights_off = RELEASE_AFTER;
+        }
+        if self.post_off > 0 {
+            self.post_off = RELEASE_AFTER;
+        }
+        if self.bloom_off > 0 {
+            self.bloom_off = RELEASE_AFTER;
+        }
+        self.note_off(self.lights_off > 0, self.post_off > 0);
+    }
+
     /// A frame with neither lights nor post: count towards freeing their targets.
     pub(crate) fn idle(&mut self) {
         self.note_off(true, true);

@@ -213,16 +213,34 @@ pub(crate) fn poll() -> [Raw; 4] {
             return;
         }
         let n: usize = msg_send![list, count];
-        let mut slot = 0;
+        // Each controller keeps its slot while it stays connected, so unplugging one doesn't
+        // move another into its place (with that slot's held buttons as its edges).
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = [(0usize, std::ptr::null_mut::<AnyObject>()); 8];
+        let mut count = 0;
         for i in 0..n {
-            if slot == 4 {
-                break;
-            }
             let c: *mut AnyObject = msg_send![list, objectAtIndex: i];
             let gp: *mut AnyObject = msg_send![c, extendedGamepad];
-            if gp.is_null() {
-                continue;
+            if !gp.is_null() && count < found.len() {
+                found[count] = (c as usize, gp);
+                count += 1;
             }
+        }
+        let present = &found[..count];
+        for s in slots.iter_mut() {
+            if *s != 0 && !present.iter().any(|p| p.0 == *s) {
+                *s = 0;
+            }
+        }
+        for &(id, _) in present {
+            if !slots.contains(&id) {
+                if let Some(free) = slots.iter_mut().find(|s| **s == 0) {
+                    *free = id;
+                }
+            }
+        }
+        for &(id, gp) in present {
+            let Some(slot) = slots.iter().position(|&s| s == id) else { continue };
             let button = |sel: &str| -> bool {
                 let b: *mut AnyObject = match sel {
                     "A" => msg_send![gp, buttonA],
@@ -279,11 +297,14 @@ pub(crate) fn poll() -> [Raw; 4] {
                 l2: value(lt),
                 r2: value(rt),
             };
-            slot += 1;
         }
     });
     out
 }
+
+/// Which controller (its object's address) is in each slot; 0 for none.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+static SLOTS: std::sync::Mutex<[usize; 4]> = std::sync::Mutex::new([0; 4]);
 
 #[cfg(not(any(target_os = "ios", target_os = "macos")))]
 pub(crate) fn poll() -> [Raw; 4] {
