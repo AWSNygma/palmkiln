@@ -418,6 +418,10 @@ impl Core {
             touches: self.gestures.touches(),
         };
         if !self.initialized {
+            if self.bench.is_some() {
+                // The screen going off would pause it.
+                crate::platform::set_keep_awake(true);
+            }
             self.game.init(&mut ctx);
             self.initialized = true;
         }
@@ -878,7 +882,7 @@ impl Bench {
         let secs: f32 = self.interval.iter().sum::<f32>() / 1000.0;
         let fps = self.interval.len() as f32 / secs.max(1e-6);
         format!(
-            "[bench] frames={} skipped={} fps={fps:.1} sprites={} | frame ms {} | game ms {} | render-cpu ms {} | gpu ms {}",
+            "[bench] frames={} skipped={} fps={fps:.1} sprites={} | frame ms {} | game ms {} | render-cpu ms {} | gpu ms {} | constrained={}",
             self.interval.len(),
             self.skipped,
             self.sprites,
@@ -886,6 +890,8 @@ impl Bench {
             stats(&mut self.game),
             stats(&mut self.render),
             stats(&mut self.gpu),
+            // Low Power Mode or a hot phone: not a fair measurement.
+            crate::platform::power_constrained() as u8,
         )
     }
 }

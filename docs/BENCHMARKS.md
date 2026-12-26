@@ -66,6 +66,12 @@ How to read them:
   works on iOS; there it measures at the display's rate, so read the CPU and GPU
   milliseconds rather than the fps).
 
+## On a phone
+
+`scripts/bench_phone.py` builds the bench examples, runs them on a connected iPhone and compares
+them with `benches/phone/<model>.json`. The display caps the frame rate there, so it goes by
+milliseconds: the game's, the renderer's and the GPU's average, and the 95th percentile frame.
+
 ## Still missing against Unreal and Godot on mobile, in the order worth doing
 
 Being built on other branches: ASTC textures through KTX2, glTF animation and physically

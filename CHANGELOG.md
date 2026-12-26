@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Shared saves, atlases, an asset builder, phone benchmarks
+
+Nothing a game has to change.
+
+- `save_sync::SaveSync`: one save slot shared between devices through iCloud, with conflicts for the player to settle. New files beside the save: `<name>.sync` and `<name> old.save`; in iCloud the key `save.<name>`. Deadwall's own sync is untouched and its files are not read.
+- `atlas::Atlas` (`open`, `parse`, `get`, `clip`) and `Region`.
+- `tools/pack` (`palmkiln-pack`): atlases, ASTC textures, Ogg Vorbis, and a check of every asset.
+- `scripts/bench_phone.py`. A benchmark (`PK_BENCH`) keeps the screen on, and its line ends with `constrained=1` in Low Power Mode or when the phone is hot.
+- `platform::caches_dir`.
+
 ### Second review: fixes, save slots, input recording, CPU timings (docs/REVIEW_2.md)
 
 A game has to change something only if it matches exhaustively on `script::Command`, or relied on one of these:

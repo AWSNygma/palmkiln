@@ -143,6 +143,8 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `audio`, `synth` | cpal output, 40-voice mixer with per-sound caps, procedural music that follows an intensity value, WAV, FLAC (feature `flac`) and Ogg Vorbis (feature `ogg`) clips in mono or stereo, low-pass, high-pass and reverb on each bus (`audio_fx`), distance and pan for positional sound, looping music tracks with crossfades, a dialogue bus with a lip-sync meter and music ducking, game-written sound sources (`Source`) and gliding clip loops (`Looper`) for engines and ambience, music streamed from its file while it plays (`MusicStream`: WAV, FLAC, Ogg; about a second decoded ahead), sinc resampling, offline mixing for trailers, synthesis helpers (tones, saws, noise, pluck, filters, echo) |
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
 | `save` | Save slots: each write checksummed and atomic, the save before kept as a backup that `load` falls back to when the newest is damaged; a version number for upgrading old saves; `pack` and `unpack` for bytes that go elsewhere (iCloud) |
+| `save_sync` | One save shared by a player's devices through iCloud: uploads, takes newer games from other devices, and asks when two devices both played on (`Pull::Conflict`) |
+| `atlas` | Sprites by name from an atlas that `tools/pack` made, and animations from numbered ones |
 | `profile` | Named CPU timings (`profile::scope("ai")`) in the `PK_PERF` panel, its log lines and dumps; one flag check each when off |
 | `platform` | `configure`, data directory, atomic writes, low-memory warnings (`simulate_memory_warning` to test them), MetricKit crash and hang reports saved as JSON (`start_diagnostics`, `diagnostics`), haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, the share sheet, the clipboard, accessibility settings (Reduce Motion, text size, contrast, bold text, VoiceOver), screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions, hardware keyboards, the on-screen keyboard and its height, VoiceOver elements for named targets |
@@ -528,6 +530,30 @@ if let Some(s) = slot.load()? {                       // the newest good save, o
 ```
 
 `load` gives `None` only when nothing was ever saved; files that are all damaged are an error, so a game doesn't start afresh over them. `unpack` returns `Damage::NotASave` for bytes from before a game used this, which it can then read the old way.
+
+### One save on every device
+
+```rust
+let mut sync = SaveSync::open("colony");              // the files of save::Slot::new("colony")
+sync.write(3, &world.to_bytes())?;                    // autosave
+sync.push();                                          // in suspend, after a level, every few minutes
+match sync.pull(|s| s.version <= 3) {                 // at the title, on resume, on cloud::take_changed()
+    Pull::Replaced { .. } => self.reload(),           // the other device's game is in sync.load() now
+    Pull::Conflict(c) => self.ask(c),                 // both played on: then sync.resolve(Keep::Mine or Theirs)
+    _ => {}
+}
+```
+
+Each save carries a count of saves per device, so whether one game came after another doesn't depend on clocks or on who was online. Nothing is uploaded or replaced while a conflict waits for the player, the game not chosen is kept as `sync.old()`, and an upload that fails leaves the one before in iCloud and is tried again by the next `push`. A game saved before it was shared is treated as a conflict, never replaced silently. Call `cloud::start` first; it needs the iCloud entitlements (see "iOS project"). Try it on the Mac with two `PK_DATA_DIR`s and one `PK_CLOUD_DIR`.
+
+### Building assets
+
+```sh
+cargo run --release -p palmkiln-pack -- ~/mygame/art ~/mygame/assets     # only what changed
+cargo run --release -p palmkiln-pack -- --check ~/mygame/art             # read every file as a game would
+```
+
+[`tools/pack`](tools/pack/src/main.rs) packs each folder named `something.atlas` into one texture for `Atlas::open(ctx.gfx, "something")?`, turns other PNGs into ASTC KTX2 files (a quarter of the memory on the GPU, though often no smaller on disk), long WAVs into Ogg Vorbis, and checks models, fonts, sounds and JSON by loading them. Bad files are named and the exit status is 1, so it can run in CI. A `pack.json` in a folder changes how its files are treated (`{"textures": "png"}` for pixel art; `mips`, `extrude`, `quality`, `ogg_from_secs` and more in [`rules.rs`](tools/pack/src/rules.rs)). PNGs whose sides aren't multiples of 4 stay PNGs: put them in an atlas. It is a tool for the Mac; nothing of it goes into a game.
 
 ### Compressed sprite textures and hot reload
 

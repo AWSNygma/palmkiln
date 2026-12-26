@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/palmkiln", "examples/hello"]
+members = ["crates/palmkiln", "examples/hello", "tools/pack"]
+# `cargo test` and `clippy` at the root cover the tool only with `--workspace`.
+default-members = ["crates/palmkiln", "examples/hello"]
 
 [workspace.package]
 version = "0.1.0"

@@ -47,6 +47,12 @@ jobs:
       - name: MCP server
         run: python3 scripts/test_mcp.py
 
+      - name: Asset builder and phone benchmark script
+        run: |
+          cargo test --release --locked -p palmkiln-pack
+          cargo clippy --release --locked -p palmkiln-pack --all-targets -- -D warnings
+          python3 scripts/test_bench_phone.py
+
       - name: Clippy
         run: |
           cargo clippy --release --locked --all-targets -- -D warnings
