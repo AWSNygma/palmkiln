@@ -22,6 +22,7 @@ New:
 Fixed:
 
 - **Store:** an unlock that couldn't be saved was finished on its second delivery, and lost at the next launch. A transaction StoreKit repeats is reported once.
+- **iCloud:** `cloud::remove` keeps a file that a key still names. A game that puts each save under a new name and then removes the one before (Deadwall does) lost both when the upload failed.
 - **iCloud:** uploading over an existing file replaces it in one coordinated step. It used to delete the copy in iCloud first, so a failed upload lost it. Needs a check on a device.
 - **iOS scenes:** a scene connected again after iOS dropped it shows the running game (it panicked with "game already started"). `set_preferred_fps` before the first frame is kept.
 - **Debug builds** on iOS crashed on exit after a capture, and on the Mac and iOS panicked on every HTTP response, video frame and MetricKit report (wrong message types).

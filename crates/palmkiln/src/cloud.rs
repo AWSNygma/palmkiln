@@ -106,31 +106,44 @@ fn worker(rx: mpsc::Receiver<Job>) {
     let Some(c) = c else { return };
     resolve(c);
     for job in rx {
-        match job {
-            Job::Set(k, v) => c.backend.set(&k, v.as_deref()),
-            Job::Put(name, bytes, then) => {
-                let docs = resolve(c);
-                match docs.map(|d| c.backend.put(&d, &name, &bytes)) {
-                    Some(Ok(())) => {
-                        for (k, v) in then {
-                            c.backend.set(&k, Some(&v));
-                        }
-                        c.backend.sync();
-                    }
-                    Some(Err(e)) => failed(&name, &e.to_string()),
-                    None => failed(&name, "no iCloud folder"),
-                }
-            }
-            Job::Remove(name) => {
-                if let Some(d) = resolve(c) {
-                    c.backend.remove(&d, &name);
-                }
-            }
-        }
+        run(c, job);
         if QUEUED.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Nothing left to send: give back any background time asked for.
             #[cfg(target_os = "ios")]
             crate::ios::end_background();
+        }
+    }
+}
+
+/// Whether some key's value names the file (as a word in it, as `put`'s `then` leaves it).
+fn pointed_at(b: &dyn Backend, name: &str) -> bool {
+    b.keys().iter().filter_map(|k| b.get(k)).any(|v| v.split([' ', ',', ';', '\n', '\t']).any(|w| w == name))
+}
+
+fn run(c: &Cloud, job: Job) {
+    match job {
+        Job::Set(k, v) => c.backend.set(&k, v.as_deref()),
+        Job::Put(name, bytes, then) => {
+            let docs = resolve(c);
+            match docs.map(|d| c.backend.put(&d, &name, &bytes)) {
+                Some(Ok(())) => {
+                    for (k, v) in then {
+                        c.backend.set(&k, Some(&v));
+                    }
+                    c.backend.sync();
+                }
+                Some(Err(e)) => failed(&name, &e.to_string()),
+                None => failed(&name, "no iCloud folder"),
+            }
+        }
+        Job::Remove(name) => {
+            // A game puts the new save, then removes the one before it. If the new one
+            // didn't get there, the key still names the old one: it is the only copy.
+            if pointed_at(&*c.backend, &name) {
+                crate::log::warn(format!("[cloud] {name} kept: a key still names it"));
+            } else if let Some(d) = resolve(c) {
+                c.backend.remove(&d, &name);
+            }
         }
     }
 }
@@ -191,7 +204,9 @@ pub fn take_failed() -> Vec<String> {
     FAILED.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
 }
 
-/// Delete `name` from the cloud folder (queued).
+/// Delete `name` from the cloud folder (queued). Kept while a key's value names it, so the
+/// save before stays when the upload meant to follow it failed; point the key elsewhere first
+/// (`put` does).
 pub fn remove(name: &str) {
     queue(Job::Remove(name.into()));
 }
@@ -404,6 +419,70 @@ mod tests {
         replace_coordinated(&from, &to).unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"v2");
         assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder backend whose uploads fail when told to.
+    struct Flaky(DirBackend, std::sync::Arc<AtomicBool>);
+
+    impl Backend for Flaky {
+        fn available(&self) -> bool {
+            true
+        }
+        fn get(&self, key: &str) -> Option<String> {
+            self.0.get(key)
+        }
+        fn keys(&self) -> Vec<String> {
+            self.0.keys()
+        }
+        fn set(&self, key: &str, value: Option<&str>) {
+            self.0.set(key, value)
+        }
+        fn sync(&self) {}
+        fn resolve_docs(&self) -> Option<PathBuf> {
+            self.0.resolve_docs()
+        }
+        fn put(&self, docs: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+            if self.1.load(Ordering::Relaxed) { Err(std::io::Error::other("iCloud is full")) } else { self.0.put(docs, name, bytes) }
+        }
+        fn fetch(&self, docs: &std::path::Path, name: &str) -> Fetch {
+            self.0.fetch(docs, name)
+        }
+        fn remove(&self, docs: &std::path::Path, name: &str) {
+            self.0.remove(docs, name)
+        }
+        fn take_changed(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_last_save_outlives_a_failed_upload() {
+        let dir = std::env::temp_dir().join(format!("pk-cloud-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let full = std::sync::Arc::new(AtomicBool::new(false));
+        let c = Cloud { backend: Box::new(Flaky(DirBackend::new(dir.clone()), full.clone())), tx: Mutex::new(mpsc::channel().0) };
+        let files = || {
+            let mut v: Vec<String> = std::fs::read_dir(dir.join("docs")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        // As Deadwall does it: a new name each time, then the old file removed.
+        let save = |n: u32| {
+            run(&c, Job::Put(format!("colony-{n}.sav"), vec![n as u8], vec![("game".into(), format!("{n} dev colony-{n}.sav IPHONE"))]));
+            run(&c, Job::Remove(format!("colony-{}.sav", n - 1)));
+        };
+        save(1);
+        save(2);
+        assert_eq!(files(), ["colony-2.sav"]);
+        full.store(true, Ordering::Relaxed);
+        save(3);
+        assert_eq!(files(), ["colony-2.sav"], "still there, and still what the key names");
+        assert!(take_failed().contains(&"colony-3.sav".to_string()));
+        full.store(false, Ordering::Relaxed);
+        save(4);
+        run(&c, Job::Remove("colony-2.sav".into()));
+        assert_eq!(files(), ["colony-4.sav"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

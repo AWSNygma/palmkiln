@@ -27,7 +27,8 @@ before it was fixed. `CHANGELOG.md` lists the fixes. This file is what else is w
 
 ## Needs a device
 
-- iCloud: replacing a save that exists, with iCloud full, and between two devices. Until
+- iCloud: saving with iCloud full (the save before must survive), replacing a file that exists,
+  and between two devices. Until
   then Deadwall shouldn't take this engine: this is the path its saves use.
 - Purchases: a consumable bought, the app ended before `finish`, and launched again.
 - A real scene disconnection (leave the game in the background until iOS reclaims it).
