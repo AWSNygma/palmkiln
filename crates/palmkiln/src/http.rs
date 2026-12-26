@@ -37,11 +37,37 @@ impl Response {
 
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static DONE: Mutex<Option<HashMap<u64, Result<Response, String>>>> = Mutex::new(None);
+/// Requests whose results nobody will poll (`forget`), dropped when they finish.
+static FORGOTTEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn finish(id: u64, r: Result<Response, String>) {
+    if let Ok(mut f) = FORGOTTEN.lock() {
+        if let Some(i) = f.iter().position(|&x| x == id) {
+            f.swap_remove(i);
+            return;
+        }
+    }
     if let Ok(mut d) = DONE.lock() {
         d.get_or_insert_with(HashMap::new).insert(id, r);
     }
+}
+
+/// Drop this request's result when it arrives (or now, if it has): for requests the game
+/// never polls, such as analytics posts, so their bodies don't stay in memory.
+pub fn forget(r: Request) {
+    let done = DONE.lock().ok().and_then(|mut d| d.as_mut().and_then(|m| m.remove(&r.0))).is_some();
+    if !done {
+        if let Ok(mut f) = FORGOTTEN.lock() {
+            f.push(r.0);
+        }
+    }
+}
+
+/// `http://` or `https://` (other schemes aren't HTTP and are refused).
+fn is_http(url: &str) -> bool {
+    let u = url.trim_start().as_bytes();
+    let starts = |p: &str| u.len() >= p.len() && u[..p.len()].eq_ignore_ascii_case(p.as_bytes());
+    starts("https://") || starts("http://")
 }
 
 /// The result once the request has finished (then it is forgotten), else `None`.
@@ -58,9 +84,14 @@ pub fn post(url: &str, body: &[u8], content_type: &str) -> Request {
     send("POST", url, &[("Content-Type", content_type)], body)
 }
 
-/// Any method, headers and body. Times out after 30 s.
+/// Any method, headers and body, to an `http` or `https` URL (anything else fails at
+/// once). Fails if no data arrives for 30 s; a slow but steady response can take longer.
 pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !is_http(url) {
+        finish(id, Err(format!("http: not an http or https URL: {url}")));
+        return Request(id);
+    }
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if let Err(e) = apple::send(id, method, url, headers, body) {
         finish(id, Err(e));
@@ -119,7 +150,14 @@ mod apple {
                     super::finish(id, Err(format!("http: {}", to_string(desc))));
                     return;
                 }
-                let status: isize = if resp.is_null() { 0 } else { msg_send![resp, statusCode] };
+                // Only an NSHTTPURLResponse has a status code (asking another response for
+                // one raises an Objective-C exception).
+                let http_cls = AnyClass::get(c"NSHTTPURLResponse");
+                let is_http: bool = match http_cls {
+                    Some(c) if !resp.is_null() => msg_send![resp, isKindOfClass: c],
+                    _ => false,
+                };
+                let status: isize = if is_http { msg_send![resp, statusCode] } else { 0 };
                 let mut body = Vec::new();
                 if !data.is_null() {
                     let n: usize = msg_send![data, length];
@@ -197,5 +235,14 @@ mod tests {
         let bad = wait(get("http://127.0.0.1:1/"));
         assert!(bad.is_err(), "connection refused is an error: {bad:?}");
         assert!(poll(Request(999_999)).is_none());
+        // Not HTTP: an error straight away (NSURLSession's file response has no status).
+        assert!(wait(get("file:///etc/hosts")).is_err());
+        assert!(wait(get("data:text/plain,hi")).is_err());
+        // A forgotten request leaves nothing behind.
+        let f = get("http://127.0.0.1:1/");
+        forget(f);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(poll(f).is_none());
+        assert!(DONE.lock().unwrap().as_ref().is_none_or(|m| !m.contains_key(&f.0)));
     }
 }

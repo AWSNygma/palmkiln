@@ -83,9 +83,12 @@ pub struct Ctx<'a> {
 pub trait Game: 'static {
     fn init(&mut self, ctx: &mut Ctx);
     fn frame(&mut self, ctx: &mut Ctx, frame: &mut Frame);
-    /// App is going to background (iOS may kill us after this). Save here.
+    /// App is going to background (iOS may kill us after this). Save here. Called once per
+    /// trip to the background: iOS reports both "resigning active" and "entered the
+    /// background", and the engine passes on only the first.
     fn suspend(&mut self) {}
-    /// App became active again.
+    /// App became active again, or sound came back after an interruption (a call, Siri,
+    /// an alarm) while it stayed active: restart audio here.
     fn resume(&mut self) {}
     /// The game's own state as JSON (an object), for `PK_DUMP` and live control's `dump`:
     /// what an agent needs to check a run, such as the screen, score or selection. `None`
@@ -176,6 +179,10 @@ pub struct Core {
     real_pads: bool,
     /// The targets differ from the frame before (VoiceOver refreshes its elements).
     pub(crate) targets_changed: bool,
+    /// `Game::suspend` ran and `resume` hasn't since.
+    suspended: bool,
+    /// `PK_DUMP` is set (read once).
+    dump_flag: bool,
     /// `PK_CAPTURE` path and `PK_CAPTURE_AT` seconds, read once (not every frame).
     capture: Option<(String, f32)>,
     /// `PK_CAPTURE_FRAME`: frames to capture on the fixed clock.
@@ -228,6 +235,8 @@ impl Core {
             scratch: Vec::new(),
             last_targets: Vec::new(),
             targets_changed: false,
+            suspended: false,
+            dump_flag: crate::platform::engine_env("DUMP").is_some(),
             real_pads: crate::platform::engine_env("HEADLESS").is_none() && crate::platform::engine_env("CAPTURE_ISOLATE").is_none(),
             capture: capture_path.map(|path| {
                 let at = crate::platform::engine_env("CAPTURE_AT").and_then(|v| v.parse().ok()).unwrap_or(20.0);
@@ -379,12 +388,12 @@ impl Core {
             self.game.init(&mut ctx);
             self.initialized = true;
         }
-        std::mem::swap(&mut self.last_targets, &mut self.frame.targets);
         self.frame.reset();
         self.frame.record_text = recording;
         let t0 = Instant::now();
         self.game.frame(&mut ctx, &mut self.frame);
         let t1 = Instant::now();
+        crate::ui::after_frame(n);
         if let Some(p) = self.perf.as_mut() {
             p.update(now, (t1 - t0).as_secs_f32(), ctx.gfx, &self.frame);
         }
@@ -395,26 +404,29 @@ impl Core {
             b.record(now, (t1 - t0).as_secs_f32(), render, ctx.gfx, self.frame.sprites.len());
         }
         self.index = n;
-        // The targets drawn this frame are what the next frame's script taps.
+        // The targets drawn this frame are what the next frame's script taps. Swapped, not
+        // copied: `frame.targets` keeps the previous frame's until the next reset clears it.
         if self.last_targets != self.frame.targets {
             self.targets_changed = true;
         }
-        self.last_targets.clear();
-        self.last_targets.extend(self.frame.targets.iter().cloned());
+        std::mem::swap(&mut self.last_targets, &mut self.frame.targets);
 
+        let mut quit = false;
         for a in after {
             match a {
                 crate::script::After::Capture(p) => {
                     self.write_png(&p);
                 }
                 crate::script::After::Dump(p) => self.write_dump(&p),
-                crate::script::After::Quit => {
-                    println!("[script] quit at frame {n}");
-                    std::process::exit(0);
-                }
+                crate::script::After::Quit => quit = true,
             }
         }
+        // A planned capture on the frame a script quits on is still written.
         self.capture_if_due();
+        if quit {
+            println!("[script] quit at frame {n}");
+            std::process::exit(0);
+        }
         if let Some(c) = self.control.as_mut() {
             c.after_frame(n);
         }
@@ -431,21 +443,33 @@ impl Core {
 
     /// Text and targets are recorded when something reads them.
     fn recording(&self) -> bool {
-        self.control.is_some() || self.player.is_some() || crate::platform::engine_env("DUMP").is_some()
+        self.control.is_some() || self.player.is_some() || self.dump_flag
     }
 
     /// The frame as JSON: size, counts, targets, text drawn, GPU time, the game's state.
     pub fn dump_json(&mut self) -> String {
         use crate::json::{write_num, ObjWriter};
+        // A JSON array of numbers; NaN and infinities (a zero-size camera) become null.
+        fn nums(v: &[f32]) -> String {
+            let mut s = String::from("[");
+            for (i, x) in v.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                write_num(&mut s, *x as f64);
+            }
+            s.push(']');
+            s
+        }
         let mut targets = String::from("[");
-        for (i, t) in self.frame.targets.iter().enumerate() {
+        for (i, t) in self.last_targets.iter().enumerate() {
             if i > 0 {
                 targets.push(',');
             }
             let mut w = ObjWriter::new(&mut targets);
             w.str("name", &t.name);
             let [cx, cy] = t.center();
-            w.raw("rect", &format!("[{},{},{},{}]", t.rect[0], t.rect[1], t.rect[2], t.rect[3])).raw("center", &format!("[{cx},{cy}]"));
+            w.raw("rect", &nums(&t.rect)).raw("center", &nums(&[cx, cy]));
             if let Some(l) = &t.label {
                 w.str("label", l);
             }
@@ -465,7 +489,7 @@ impl Core {
                 texts.push(',');
             }
             let mut w = ObjWriter::new(&mut texts);
-            w.str("text", &t.text).raw("rect", &format!("[{},{},{},{}]", t.rect[0], t.rect[1], t.rect[2], t.rect[3]));
+            w.str("text", &t.text).raw("rect", &nums(&t.rect));
             w.end();
         }
         texts.push(']');
@@ -482,7 +506,7 @@ impl Core {
             }
         }
         let si = self.safe;
-        w.raw("safe", &format!("[{},{},{},{}]", si.left, si.top, si.right, si.bottom));
+        w.raw("safe", &nums(&[si.left, si.top, si.right, si.bottom]));
         w.num("sprites", self.frame.sprites.len() as f64).num("batches", self.frame.batches.len() as f64);
         #[cfg(feature = "3d")]
         if let Some(g) = self.gfx.as_ref() {
@@ -500,7 +524,6 @@ impl Core {
             None => {}
         }
         w.end();
-        let _ = write_num;
         s
     }
 
@@ -604,7 +627,7 @@ impl Core {
     }
 
     fn control_command(&mut self, line: &str) {
-        let line = line.trim();
+        let line = crate::script::strip_comment(line).trim();
         if line.is_empty() {
             return;
         }
@@ -653,7 +676,7 @@ impl Core {
                 }
             }
             "targets" => {
-                let names: Vec<String> = self.frame.targets.iter().map(|t| t.name.clone()).collect();
+                let names: Vec<String> = self.last_targets.iter().map(|t| crate::script::quote_name(&t.name)).collect();
                 reply(&format!("ok {}", names.join(" ")));
             }
             "quit" | "exit" => {
@@ -671,11 +694,16 @@ impl Core {
         }
     }
 
+    /// Tell the game it's leaving the screen (once, however many times the OS says so).
     pub fn suspend(&mut self) {
-        self.game.suspend();
+        if !self.suspended {
+            self.suspended = true;
+            self.game.suspend();
+        }
     }
 
     pub fn resume(&mut self) {
+        self.suspended = false;
         self.reset_clock();
         self.game.resume();
     }

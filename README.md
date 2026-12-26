@@ -443,7 +443,7 @@ if let Some(hit) = world.ray(eye, dir, 600.0) { /* hit.body, hit.point, hit.norm
 world.debug_draw(frame, white_uv, 2.0);                      // collider outlines
 ```
 
-Gravity points down the screen. Kinematic bodies follow `set_position` and push dynamic ones; `hinge`, `rope` and `spring` join bodies. `World::raw` is the whole Rapier world (in metres) for anything else. [`crates/palmkiln/examples/physics.rs`](crates/palmkiln/examples/physics.rs) drops crates and balls down ramps.
+Gravity points down the screen. Positions, sizes, velocities and impulses are in world units; masses stay in kilograms (`density` is kg per square metre), so spring stiffness (N/m) and damping (N·s/m) mean the same at any scale. Kinematic bodies follow `set_position`, push dynamic ones and trigger sensors, fixed ones included. Contacts that a ray or point query finds between steps, and `Stopped` contacts of removed bodies, arrive with the next step; `hinge`, `rope` and `spring` join bodies. `World::raw` is the whole Rapier world (in metres) for anything else. [`crates/palmkiln/examples/physics.rs`](crates/palmkiln/examples/physics.rs) drops crates and balls down ramps.
 
 ## Video
 
@@ -472,6 +472,7 @@ use palmkiln::{haptics, http, notify, platform, store};
 store::start(&["com.me.game.full"], &["com.me.game.coins100"]);   // in init: unlocks, consumables
 store::buy("com.me.game.full");                                    // from a shop button
 for e in store::poll() { /* Purchased(id), Restored(id), Cancelled, Failed, Deferred, ... */ }
+store::finish("com.me.game.coins100");                            // a consumable, once its coins are saved
 if store::owned("com.me.game.full") { /* unlocked, on this device or after restore() */ }
 
 notify::request_permission();
@@ -483,10 +484,10 @@ platform::share("I held the wall for 12 nights.", Some(&screenshot_png));
 if platform::accessibility().reduce_motion { shake = 0.0; }
 ```
 
-- **Store:** StoreKit 2 is Swift-only, so the engine uses StoreKit's original API (`SKPaymentQueue`), which still works on every iOS version. Unlocks are remembered in `store.txt` in the save folder; consumables are only reported. A stand-in store answers on the Mac and on iOS with `PK_STORE=fake` (`fail` and `cancel` test those paths), so purchase flows can be scripted and captured. Real purchases need the products in App Store Connect and a device or a StoreKit configuration.
+- **Store:** StoreKit 2 is Swift-only, so the engine uses StoreKit's original API (`SKPaymentQueue`), which still works on every iOS version. Unlocks are remembered in `store.txt` in the save folder, and their transaction is finished once that file is written. Consumables are only reported: the game saves what was bought, then calls `store::finish(id)`; until then StoreKit keeps the purchase and delivers it again at the next launch (`store::unfinished()` lists them). A stand-in store answers on the Mac and on iOS with `PK_STORE=fake` (`fail` and `cancel` test those paths), keeping its unlocks in `store-fake.txt`, so purchase flows can be scripted and captured. Real purchases need the products in App Store Connect and a device or a StoreKit configuration.
 - **Notifications** show when the game isn't in front; `notify::pending()` lists what this run scheduled on every platform. Linked: UserNotifications.
 - **Haptics:** `Pattern::new().tap(t, intensity, sharpness).buzz(t, secs, intensity, sharpness)`, or `heartbeat`, `explosion`, `rumble`. iPhone only; off with `set_haptics(false)`.
-- **HTTP:** iOS needs `https` unless the Info.plist allows otherwise. Bodies are kept in memory.
+- **HTTP:** `http` and `https` URLs only (others fail at once). iOS needs `https` unless the Info.plist allows otherwise. Bodies are kept in memory until polled; `http::forget(req)` drops a result nobody will poll. The 30 s timeout is for silence, not for the whole request.
 - **Share and clipboard:** the share sheet takes text and a PNG; on the Mac, `share` copies the text and writes the image to the temporary folder.
 - **Accessibility:** `platform::accessibility()` returns `reduce_motion`, `reduce_transparency`, `increase_contrast`, `bold_text`, `voiceover` and `text_scale`; `PK_REDUCE_MOTION=1` and `PK_TEXT_SCALE=1.5` set them for captures.
 

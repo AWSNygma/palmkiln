@@ -33,8 +33,24 @@ thread_local! {
     static TEXT_INPUT: RefCell<Option<Retained<TextInput>>> = const { RefCell::new(None) };
     /// The on-screen keyboard's text input is first responder.
     static TYPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// VoiceOver elements for the last frame's targets; rebuilt when they change.
-    static AX: RefCell<Option<Retained<NSArray<NSObject>>>> = const { RefCell::new(None) };
+    /// VoiceOver elements for the last frame's targets: their names in order, the array
+    /// handed to UIKit and the elements. Updated in place while the names stay the same,
+    /// rebuilt when they change.
+    static AX: RefCell<Option<AxCache>> = const { RefCell::new(None) };
+    /// `PK_A11Y_LOG`, read once.
+    static AX_LOG: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() };
+}
+
+struct AxCache {
+    names: Vec<String>,
+    array: Retained<NSArray<NSObject>>,
+    elements: Vec<Retained<AxElement>>,
+}
+
+/// What a `PKAccessibilityElement` knows about its target.
+pub(crate) struct AxIvars {
+    name: RefCell<String>,
+    adjustable: std::cell::Cell<bool>,
 }
 
 unsafe extern "C" {
@@ -259,11 +275,14 @@ define_class!(
                 changed = std::mem::take(&mut c.targets_changed);
             });
             if changed {
-                AX.with(|a| *a.borrow_mut() = None);
-                if crate::platform::engine_env("A11Y_LOG").is_some() {
+                // Same targets with new values or places (a slider moving, a list
+                // scrolling): update the elements VoiceOver holds, so its cursor stays put
+                // and nothing is announced. A different set of targets: rebuild and say so.
+                let relaid = !self.update_ax_elements();
+                if AX_LOG.with(|l| *l.get_or_init(|| crate::platform::engine_env("A11Y_LOG").is_some())) {
                     self.log_ax_elements();
                 }
-                if unsafe { UIAccessibilityIsVoiceOverRunning() }.as_bool() {
+                if relaid && unsafe { UIAccessibilityIsVoiceOverRunning() }.as_bool() {
                     unsafe { UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, std::ptr::null_mut()) };
                 }
             }
@@ -402,18 +421,25 @@ define_class!(
     #[unsafe(super(UIAccessibilityElement, UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "PKAccessibilityElement"]
-    #[ivars = String]
+    #[ivars = AxIvars]
     struct AxElement;
 
     impl AxElement {
         #[unsafe(method(accessibilityIncrement))]
         fn increment(&self) {
-            crate::ui::queue_adjust(self.ivars(), 1);
+            crate::ui::queue_adjust(&self.ivars().name.borrow(), 1);
         }
 
         #[unsafe(method(accessibilityDecrement))]
         fn decrement(&self) {
-            crate::ui::queue_adjust(self.ivars(), -1);
+            crate::ui::queue_adjust(&self.ivars().name.borrow(), -1);
+        }
+
+        /// A double-tap on a slider does nothing (the default taps its centre, which would
+        /// set it to the middle); swipes up and down adjust it. Other roles are tapped.
+        #[unsafe(method(accessibilityActivate))]
+        fn activate(&self) -> bool {
+            self.ivars().adjustable.get()
         }
     }
 );
@@ -530,7 +556,7 @@ fn presses_to_keyboard(presses: &NSSet<AnyObject>, down: bool) -> bool {
             }
             c.keyboard.key(k, down, false);
             if down {
-                if let Some(old) = crate::core::legacy_key(k) {
+                if let Some(old) = crate::core::legacy_key(k).filter(|_| crate::platform::ios_legacy_keys()) {
                     c.keys.push(old);
                 }
                 if !typing && !m_cmd(flags) {
@@ -553,22 +579,56 @@ impl GameView {
     /// One `PKAccessibilityElement` per target the last frame drew, in drawing order,
     /// cached until the targets change.
     fn ax_elements(&self) -> Retained<NSArray<NSObject>> {
-        if let Some(a) = AX.with(|a| a.borrow().clone()) {
+        if let Some(a) = AX.with(|a| a.borrow().as_ref().map(|c| c.array.clone())) {
             return a;
         }
         let mtm = MainThreadMarker::from(self);
         let scale = self.contentScaleFactor();
-        let mut elements: Vec<Retained<NSObject>> = Vec::new();
+        let mut elements: Vec<Retained<AxElement>> = Vec::new();
+        let mut names = Vec::new();
         CORE.with(|c| {
             let Ok(c) = c.try_borrow() else { return };
             let Some(core) = c.as_ref() else { return };
             for t in core.targets() {
-                elements.push(ax_element(self, mtm, t, scale));
+                let e = AxElement::alloc(mtm).set_ivars(AxIvars { name: RefCell::new(t.name.clone()), adjustable: std::cell::Cell::new(false) });
+                let e: Retained<AxElement> = unsafe { msg_send![super(e), initWithAccessibilityContainer: self] };
+                set_ax(&e, t, scale);
+                elements.push(e);
+                names.push(t.name.clone());
             }
         });
-        let array = NSArray::from_retained_slice(&elements);
-        AX.with(|a| *a.borrow_mut() = Some(array.clone()));
+        let objs: Vec<Retained<NSObject>> = elements.iter().map(|e| Retained::into_super(Retained::into_super(Retained::into_super(e.clone())))).collect();
+        let array = NSArray::from_retained_slice(&objs);
+        AX.with(|a| *a.borrow_mut() = Some(AxCache { names, array: array.clone(), elements }));
         array
+    }
+
+    /// After the targets changed: update the cached elements in place when the names are
+    /// the same, in the same order (true), else drop them to be rebuilt (false).
+    fn update_ax_elements(&self) -> bool {
+        let scale = self.contentScaleFactor();
+        CORE.with(|c| {
+            let Ok(c) = c.try_borrow() else { return false };
+            let Some(core) = c.as_ref() else { return false };
+            let targets = core.targets();
+            AX.with(|a| {
+                let mut a = a.borrow_mut();
+                let same = a.as_ref().is_some_and(|cache| cache.names.len() == targets.len() && cache.names.iter().zip(targets).all(|(n, t)| *n == t.name));
+                if !same {
+                    // Nothing cached (nobody asked yet) counts as unchanged for VoiceOver
+                    // only if there are still no targets.
+                    let had = a.is_some();
+                    *a = None;
+                    return !had && targets.is_empty();
+                }
+                if let Some(cache) = a.as_ref() {
+                    for (e, t) in cache.elements.iter().zip(targets) {
+                        set_ax(e, t, scale);
+                    }
+                }
+                true
+            })
+        })
     }
 
     /// `PK_A11Y_LOG=1`: build the VoiceOver elements now and log what VoiceOver would read
@@ -668,10 +728,13 @@ impl GameView {
     }
 }
 
-fn ax_element(view: &GameView, mtm: MainThreadMarker, t: &crate::sprite::Target, scale: f64) -> Retained<NSObject> {
+/// Set an element's label, value, traits and frame from its target.
+fn set_ax(e: &AxElement, t: &crate::sprite::Target, scale: f64) {
     use crate::sprite::Role;
-    let e = AxElement::alloc(mtm).set_ivars(t.name.clone());
-    let e: Retained<AxElement> = unsafe { msg_send![super(e), initWithAccessibilityContainer: view] };
+    e.ivars().adjustable.set(t.role == Role::Adjustable);
+    if *e.ivars().name.borrow() != t.name {
+        *e.ivars().name.borrow_mut() = t.name.clone();
+    }
     let label = NSString::from_str(t.label.as_deref().unwrap_or(&t.name));
     let mut traits: u64 = match t.role {
         Role::Adjustable => 1 << 12,
@@ -686,14 +749,12 @@ fn ax_element(view: &GameView, mtm: MainThreadMarker, t: &crate::sprite::Target,
     let [x, y, w, h] = t.rect.map(|v| v as f64 / scale);
     let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
     unsafe {
-        let _: () = msg_send![&*e, setAccessibilityLabel: &*label];
-        if let Some(v) = t.value.as_deref().filter(|v| !v.is_empty()) {
-            let _: () = msg_send![&*e, setAccessibilityValue: &*NSString::from_str(v)];
-        }
-        let _: () = msg_send![&*e, setAccessibilityTraits: traits];
-        let _: () = msg_send![&*e, setAccessibilityFrameInContainerSpace: frame];
+        let _: () = msg_send![e, setAccessibilityLabel: &*label];
+        let value = t.value.as_deref().filter(|v| !v.is_empty()).map(NSString::from_str);
+        let _: () = msg_send![e, setAccessibilityValue: value.as_deref()];
+        let _: () = msg_send![e, setAccessibilityTraits: traits];
+        let _: () = msg_send![e, setAccessibilityFrameInContainerSpace: frame];
     }
-    Retained::into_super(Retained::into_super(Retained::into_super(e)))
 }
 
 fn connect(scene: &UIWindowScene, mtm: MainThreadMarker) {

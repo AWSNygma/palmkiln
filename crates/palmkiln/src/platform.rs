@@ -180,6 +180,21 @@ pub fn haptics() -> bool {
     HAPTICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static IOS_LEGACY_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// On iOS, also report hardware-keyboard presses in the older fixed `Ctx::keys` (Space,
+/// Escape, Enter, 1-3, A, B, H, P, R, F3), as the Mac host does. Off by default, so a game
+/// that binds those keys for its Mac builds doesn't start reacting to an iPad keyboard
+/// when it updates the engine. `Ctx::keyboard` has every key on iOS either way.
+pub fn set_ios_legacy_keys(on: bool) {
+    IOS_LEGACY_KEYS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether iOS hardware keys reach `Ctx::keys` (see [`set_ios_legacy_keys`]).
+pub fn ios_legacy_keys() -> bool {
+    IOS_LEGACY_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Keep the screen awake while the game runs (long levels, cutscenes, idle games). iOS
 /// only; off by default. Turn it off again in menus so the phone can sleep.
 pub fn set_keep_awake(on: bool) {

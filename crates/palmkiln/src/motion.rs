@@ -50,16 +50,18 @@ pub fn motion() -> Option<Motion> {
     LATEST.lock().ok().and_then(|m| *m)
 }
 
-/// Gravity's screen tilt for UIKit's interface orientation (1 portrait, 2 upside down,
-/// 3 landscape left, 4 landscape right).
+/// Gravity's screen tilt for UIKit's interface orientation (`UIInterfaceOrientation`: 1
+/// portrait, 2 upside down, 3 landscape right with the home button on the right, 4
+/// landscape left with it on the left).
 pub fn screen_tilt(gravity: [f32; 3], orientation: i64) -> V2 {
     let [x, y, _] = gravity;
     match orientation {
         2 => V2::new(-x, y),
-        // Home indicator on the left: the device's top points right.
-        3 => V2::new(y, x),
-        // Home indicator on the right: the device's top points left.
-        4 => V2::new(-y, -x),
+        // LandscapeRight, home button on the right: the device's top points left, so
+        // screen right is the device's -y and screen down its -x.
+        3 => V2::new(-y, -x),
+        // LandscapeLeft, home button on the left: the device's top points right.
+        4 => V2::new(y, x),
         _ => V2::new(x, -y),
     }
 }
@@ -88,11 +90,14 @@ mod tests {
         assert_eq!(screen_tilt([0.5, 0.0, -0.8], 1), V2::new(0.5, 0.0));
         // Upright in portrait: gravity along -y is "down" on screen.
         assert_eq!(screen_tilt([0.0, -1.0, 0.0], 1), V2::new(0.0, 1.0));
-        // Landscape right (top to the left): gravity toward the device's top is screen left.
-        assert_eq!(screen_tilt([0.0, 1.0, 0.0], 4), V2::new(-1.0, 0.0));
-        assert_eq!(screen_tilt([0.0, 1.0, 0.0], 3), V2::new(1.0, 0.0));
-        assert_eq!(screen_tilt([-1.0, 0.0, 0.0], 3), V2::new(0.0, -1.0));
-        assert_eq!(screen_tilt([-1.0, 0.0, 0.0], 4), V2::new(0.0, 1.0));
+        // UIInterfaceOrientationLandscapeRight (3, home button right, the device's top to
+        // the left): gravity toward the device's top is screen left, toward its left edge
+        // (-x, the screen's bottom) is screen down.
+        assert_eq!(screen_tilt([0.0, 1.0, 0.0], 3), V2::new(-1.0, 0.0));
+        assert_eq!(screen_tilt([-1.0, 0.0, 0.0], 3), V2::new(0.0, 1.0));
+        // LandscapeLeft (4, the device's top to the right): the mirror image.
+        assert_eq!(screen_tilt([0.0, 1.0, 0.0], 4), V2::new(1.0, 0.0));
+        assert_eq!(screen_tilt([-1.0, 0.0, 0.0], 4), V2::new(0.0, -1.0));
         set_scripted(Some(V2::new(0.3, 0.0)));
         assert_eq!(motion().map(|m| m.tilt), Some(V2::new(0.3, 0.0)));
         set_scripted(None);

@@ -3,9 +3,13 @@
 //! casts, a few joints, and an outline drawing for debugging. `rapier2d` is re-exported and
 //! `World::raw` gives the whole Rapier world for anything else.
 //!
-//! Rapier works in metres; `World::new(pixels_per_metre)` converts, so the game keeps its
-//! own units (50 world units a metre by default: a 1.8 m person is 90 units tall).
-//! Step it from the game's fixed step for repeatable results.
+//! Rapier works in metres; `World::new(pixels_per_metre)` converts positions, sizes,
+//! velocities, impulses and gravity, so the game keeps its own units (50 world units a
+//! metre by default: a 1.8 m person is 90 units tall). Mass stays in kilograms: `density`
+//! is kilograms per square metre, so a body's mass is its size in metres times its
+//! density. Spring stiffness (N/m, which is kg/s²) and damping (kg/s) have no length in
+//! them and mean the same at any scale. Step it from the game's fixed step for repeatable
+//! results.
 
 use crate::input::V2;
 use crate::sprite::{Frame, Rgba, Uv};
@@ -52,6 +56,8 @@ pub struct Body {
     pub pos: V2,
     pub angle: f32,
     pub velocity: V2,
+    /// Kilograms per square metre (Rapier's unit, not per world unit): the mass is the
+    /// shape's area in square metres times this.
     pub density: f32,
     pub friction: f32,
     /// Bounciness, 0..1.
@@ -104,12 +110,31 @@ pub struct RayHit {
     pub distance: f32,
 }
 
+/// Collision events from Rapier, kept in one buffer that is reused every step.
+#[derive(Default)]
+struct Events(std::sync::Mutex<Vec<CollisionEvent>>);
+
+impl EventHandler for Events {
+    fn handle_collision_event(&self, _bodies: &RigidBodySet, _colliders: &ColliderSet, event: CollisionEvent, _pair: Option<&ContactPair>) {
+        if let Ok(mut v) = self.0.lock() {
+            v.push(event);
+        }
+    }
+    fn handle_contact_force_event(&self, _dt: Real, _bodies: &RigidBodySet, _colliders: &ColliderSet, _pair: &ContactPair, _force: Real) {}
+    fn handle_soft_body_tear_event(&self, _soft_bodies: &SoftBodySet, _event: &SoftBodyTearEvent) {}
+}
+
 /// The simulation.
 pub struct World {
     w: PhysicsWorld,
     /// World units per metre.
     ppm: f32,
     contacts: Vec<Contact>,
+    /// Events Rapier reported since the last step (from queries' `refresh` too), turned
+    /// into `contacts` by the next step.
+    events: Events,
+    /// `Stopped` contacts of bodies removed since the last step.
+    removed: Vec<Contact>,
     /// Bodies changed since the broad phase last ran; queries update it first.
     dirty: bool,
 }
@@ -127,7 +152,7 @@ impl World {
     pub fn new(pixels_per_metre: f32) -> World {
         let mut w = PhysicsWorld::new();
         w.gravity = Vector::new(0.0, 9.81);
-        World { w, ppm: pixels_per_metre.max(1e-3), contacts: Vec::new(), dirty: false }
+        World { w, ppm: pixels_per_metre.max(1e-3), contacts: Vec::new(), events: Events::default(), removed: Vec::new(), dirty: false }
     }
 
     /// Gravity in world units per second squared.
@@ -156,13 +181,32 @@ impl World {
             }
             Shape::Chain(pts) => ColliderBuilder::polyline(pts.iter().map(|p| v(*p, k)).collect(), None),
         };
-        let col = shape.density(b.density).friction(b.friction).restitution(b.restitution).sensor(b.sensor).active_events(ActiveEvents::COLLISION_EVENTS).user_data(b.user as u128);
+        let mut col = shape.density(b.density).friction(b.friction).restitution(b.restitution).sensor(b.sensor).active_events(ActiveEvents::COLLISION_EVENTS).user_data(b.user as u128);
+        // Rapier leaves kinematic-fixed and kinematic-kinematic pairs out by default, so a
+        // body the game moves would never enter a fixed trigger or touch a wall.
+        if b.sensor || b.kind == Kind::Kinematic {
+            col = col.active_collision_types(ActiveCollisionTypes::all());
+        }
         let (h, _) = self.w.insert(rb, col);
         self.dirty = true;
         BodyId(h)
     }
 
+    /// Remove a body. Anything it was touching gets a `Stopped` contact in the next step.
     pub fn remove(&mut self, id: BodyId) {
+        if let Some(b) = self.w.bodies.get(id.0) {
+            let np = &self.w.narrow_phase;
+            let cols = &self.w.colliders;
+            for &h in b.colliders() {
+                let touching = np.contact_pairs_with(h).filter(|p| p.has_any_active_contact()).map(|p| (p.collider1, p.collider2));
+                let overlapping = np.intersection_pairs_with(h).filter(|p| p.2).map(|p| (p.0, p.1));
+                for (c1, c2) in touching.chain(overlapping) {
+                    let (Some(a), Some(b)) = (cols.get(c1), cols.get(c2)) else { continue };
+                    let (Some(pa), Some(pb)) = (a.parent(), b.parent()) else { continue };
+                    self.removed.push(Contact { a: BodyId(pa), b: BodyId(pb), a_user: a.user_data as u64, b_user: b.user_data as u64, started: false, sensor: a.is_sensor() || b.is_sensor() });
+                }
+            }
+        }
         self.w.remove_body_with_colliders(id.0, true);
         self.dirty = true;
     }
@@ -171,14 +215,12 @@ impl World {
     /// step are in `contacts` until the next.
     pub fn step(&mut self, dt: f32) {
         self.w.integration_parameters.dt = dt.max(1e-4);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (ftx, _frx) = std::sync::mpsc::channel();
-        let (stx, _srx) = std::sync::mpsc::channel();
-        let events = ChannelEventCollector::new(tx, ftx, stx);
-        self.w.step_with_events(&(), &events);
+        self.w.step_with_events(&(), &self.events);
         self.dirty = false;
         self.contacts.clear();
-        for e in rx.try_iter() {
+        self.contacts.append(&mut self.removed);
+        let mut events = self.events.0.lock().unwrap_or_else(|e| e.into_inner());
+        for e in events.drain(..) {
             let (c1, c2, started) = match e {
                 CollisionEvent::Started(a, b, _) => (a, b, true),
                 CollisionEvent::Stopped(a, b, _) => (a, b, false),
@@ -189,7 +231,8 @@ impl World {
         }
     }
 
-    /// Contacts that started or stopped in the last step.
+    /// Contacts that started or stopped in the last step (including ones found by a query
+    /// after the step before, and `Stopped` for bodies removed since).
     pub fn contacts(&self) -> &[Contact] {
         &self.contacts
     }
@@ -241,7 +284,8 @@ impl World {
     /// step (queries do this themselves).
     pub fn refresh(&mut self) {
         if self.dirty {
-            self.w.detect_collisions(&(), &());
+            // Keep what this finds for the next step's contacts.
+            self.w.detect_collisions(&(), &self.events);
             self.dirty = false;
         }
     }
@@ -283,7 +327,9 @@ impl World {
         JointId(self.w.insert_impulse_joint(a.0, b.0, j))
     }
 
-    /// A spring between the centres, resting at `length`, with `stiffness` and `damping`.
+    /// A spring between the centres, resting at `length` (world units), with `stiffness` in
+    /// N/m and `damping` in N·s/m. Neither has a length in it once masses are in kilograms,
+    /// so they mean the same at any `pixels_per_metre`.
     pub fn spring(&mut self, a: BodyId, b: BodyId, length: f32, stiffness: f32, damping: f32) -> JointId {
         let j = SpringJointBuilder::new(length / self.ppm, stiffness, damping);
         JointId(self.w.insert_impulse_joint(a.0, b.0, j))
@@ -393,6 +439,32 @@ mod tests {
         let f = landed.expect("landed") as f32 / 60.0;
         assert!((f - 1.37).abs() < 0.1, "landed after {f} s");
         assert!(w.velocity(ball).unwrap().len() < 5.0);
+    }
+
+    #[test]
+    fn kinematic_triggers_query_events_and_removal() {
+        let mut w = World::new(50.0);
+        w.set_gravity(V2::default());
+        let zone = w.add(&Body { sensor: true, ..Body::fixed(Shape::Box(100.0, 100.0), V2::new(500.0, 0.0)) });
+        // A kinematic body the game moves enters a fixed trigger.
+        let k = w.add(&Body::kinematic(Shape::Circle(10.0), V2::new(0.0, 0.0)));
+        let mut entered = false;
+        for i in 1..=60 {
+            w.set_position(k, V2::new(i as f32 * 10.0, 0.0), 0.0);
+            w.step(1.0 / 60.0);
+            entered |= w.contacts().iter().any(|c| c.started && c.sensor && (c.a == zone || c.b == zone));
+        }
+        assert!(entered, "kinematic body entered the fixed sensor");
+        // A body placed in the trigger, then a ray cast before the step: the query runs
+        // collision detection, and its Started still reaches the next step's contacts.
+        let d = w.add(&Body::dynamic(Shape::Circle(5.0), V2::new(500.0, 20.0)));
+        let _ = w.ray(V2::new(0.0, 300.0), V2::new(1.0, 0.0), 10.0);
+        w.step(1.0 / 60.0);
+        assert!(w.contacts().iter().any(|c| c.started && (c.a == d || c.b == d)), "{:?}", w.contacts());
+        // Removing it reports that it left.
+        w.remove(d);
+        w.step(1.0 / 60.0);
+        assert!(w.contacts().iter().any(|c| !c.started && (c.a == d || c.b == d)), "{:?}", w.contacts());
     }
 
     #[test]

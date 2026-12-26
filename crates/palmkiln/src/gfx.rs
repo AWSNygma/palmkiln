@@ -168,6 +168,11 @@ struct GpuTimer {
     /// Print the `[gpu]` line every 2 s (`PK_GPU_TIMING`).
     log: bool,
     since: std::time::Instant,
+    /// Number of the next frame, and the end timestamp of the latest timed one read back.
+    next_seq: u64,
+    prev_end: Option<(u64, u64)>,
+    /// Timestamps read back this call: (frame number, begin, end), sorted before use.
+    done: Vec<(u64, u64, u64)>,
 }
 
 /// Offscreen target for benchmarks that must run with the screen locked or the window
@@ -183,6 +188,8 @@ struct TimerSlot {
     set: wgpu::QuerySet,
     read: wgpu::Buffer,
     state: SlotState,
+    /// Which timed frame wrote it.
+    seq: u64,
 }
 
 enum SlotState {
@@ -209,6 +216,7 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 state: SlotState::Free,
+                seq: 0,
             })
             .collect();
         let resolve = device.create_buffer(&wgpu::BufferDescriptor {
@@ -228,6 +236,9 @@ impl GpuTimer {
             samples: 0,
             log,
             since: std::time::Instant::now(),
+            next_seq: 0,
+            prev_end: None,
+            done: Vec::with_capacity(Self::SLOTS),
         }
     }
 
@@ -245,15 +256,7 @@ impl GpuTimer {
                     slot.read.unmap();
                     slot.state = SlotState::Free;
                     if t[1] > t[0] {
-                        let ms = ((t[1] - t[0]) as f64 * self.period / 1.0e6) as f32;
-                        self.last_ms = Some(ms);
-                        self.samples += 1;
-                        if self.log {
-                            self.window.push(ms);
-                        }
-                        if self.fresh.len() < 4096 {
-                            self.fresh.push(ms);
-                        }
+                        self.done.push((slot.seq, t[0], t[1]));
                     }
                 }
                 SlotState::Written => {
@@ -265,7 +268,38 @@ impl GpuTimer {
                 _ => {}
             }
         }
+        // A pass's span can overlap the next frame's on Apple GPUs (one frame's fragments
+        // run while the next one's vertices start), so under load the span is longer than
+        // the frame. A frame's cost is its span, but no more than the time since the frame
+        // before it finished.
+        self.done.sort_unstable_by_key(|d| d.0);
+        for i in 0..self.done.len() {
+            let (seq, t0, t1) = self.done[i];
+            let mut ticks = t1 - t0;
+            if let Some((ps, pe)) = self.prev_end {
+                // Frames in between that weren't timed share the gap.
+                if seq > ps && t1 > pe {
+                    ticks = ticks.min((t1 - pe) / (seq - ps));
+                }
+            }
+            self.prev_end = Some((seq, t1));
+            let ms = (ticks as f64 * self.period / 1.0e6) as f32;
+            self.last_ms = Some(ms);
+            self.samples += 1;
+            if self.log {
+                self.window.push(ms);
+            }
+            if self.fresh.len() < 4096 {
+                self.fresh.push(ms);
+            }
+        }
+        self.done.clear();
         self.current = self.slots.iter().position(|s| matches!(s.state, SlotState::Free));
+        // Every frame gets a number, timed or not.
+        if let Some(i) = self.current {
+            self.slots[i].seq = self.next_seq;
+        }
+        self.next_seq += 1;
         if self.since.elapsed().as_secs_f32() >= 2.0 && !self.window.is_empty() {
             let w = &mut self.window;
             w.sort_by(|a, b| a.total_cmp(b));
@@ -1922,6 +1956,8 @@ impl Renderer {
             let (device, format, cam_layout) = (&self.device, self.format, &self.cam_layout);
             let fx = self.fx2d.get_or_insert_with(|| crate::post2d::Fx2dGpu::new(device, format, cam_layout));
             fx.prepare(device, &mut self.belt, &mut enc, frame, w, h);
+        } else if let Some(fx) = self.fx2d.as_mut() {
+            fx.idle();
         }
         upload(&mut self.belt, &mut enc, &self.ui_buf, bytemuck::bytes_of(&frame.ui));
         if let Some(td) = frame.terrain {
@@ -2387,6 +2423,15 @@ mod tests {
         assert!(px(&both, 28, 16)[0] < 80);
         let plain = r.capture_image(&draw(false, false));
         assert_eq!(px(&plain, 28, 16), [255, 255, 255]);
+        // Turned off, their targets are freed after a second of frames.
+        assert!(r.fx2d.as_ref().unwrap().target_bytes() > 0);
+        for _ in 0..62 {
+            r.capture_image(&draw(false, false));
+        }
+        assert_eq!(r.fx2d.as_ref().unwrap().target_bytes(), 0);
+        // And come back when needed.
+        let again = r.capture_image(&draw(true, false));
+        assert_eq!(px(&again, 28, 16), px(&lit, 28, 16));
     }
 
     #[cfg(feature = "3d")]

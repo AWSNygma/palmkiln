@@ -77,7 +77,8 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
     let line = line.trim();
     let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let rest = rest.trim();
-    let args: Vec<&str> = rest.split_whitespace().collect();
+    let toks = tokens(rest);
+    let args: Vec<&str> = toks.iter().map(|(t, _)| t.as_str()).collect();
     let num = |i: usize, default: f32| -> Result<f32, String> {
         match args.get(i) {
             Some(v) => v.parse::<f32>().map_err(|_| format!("'{v}' is not a number")),
@@ -90,7 +91,14 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
             None => Ok(default),
         }
     };
-    let point = |i: usize| -> Result<Point, String> { parse_point(args.get(i).ok_or_else(|| format!("{verb}: missing a point"))?) };
+    // A quoted point is always a target name (`tap "Load game"`, `tap "a,b"`).
+    let point = |i: usize| -> Result<Point, String> {
+        match toks.get(i) {
+            Some((t, true)) => Ok(Point::Named(t.clone())),
+            Some((t, false)) => parse_point(t),
+            None => Err(format!("{verb}: missing a point")),
+        }
+    };
     Ok(match verb.to_ascii_lowercase().as_str() {
         "tap" => Command::Tap(point(0)?),
         "double" => Command::Double(point(0)?),
@@ -127,6 +135,68 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
         "" => return Err("empty command".into()),
         v => return Err(format!("unknown command '{v}'")),
     })
+}
+
+/// Arguments split at whitespace; `"..."` is one argument (quotes removed, `\"` inside),
+/// marked true.
+fn tokens(s: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '"' {
+            chars.next();
+            let mut t = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' if chars.peek() == Some(&'"') => t.push(chars.next().unwrap_or('"')),
+                    '"' => break,
+                    c => t.push(c),
+                }
+            }
+            out.push((t, true));
+        } else {
+            let mut t = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                t.push(c);
+                chars.next();
+            }
+            out.push((t, false));
+        }
+    }
+    out
+}
+
+/// The line without its comment: `#` at the start or after whitespace, outside quotes, so
+/// target names such as `sound_fx#2` and typed text keep theirs.
+pub fn strip_comment(line: &str) -> &str {
+    let mut quoted = false;
+    let mut prev_space = true;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted && prev_space => return &line[..i],
+            _ => {}
+        }
+        prev_space = c.is_whitespace();
+    }
+    line
+}
+
+/// A target name as live control's `targets` lists it: bare, or quoted when it has spaces,
+/// commas or quotes (so it can be pasted back into a command).
+pub fn quote_name(name: &str) -> String {
+    if name.is_empty() || name.starts_with('#') || name.contains(|c: char| c.is_whitespace() || c == ',' || c == '"') {
+        format!("\"{}\"", name.replace('"', "\\\""))
+    } else {
+        name.to_string()
+    }
 }
 
 fn vec2(s: &str) -> Result<V2, String> {
@@ -167,7 +237,7 @@ pub fn parse(src: &str) -> Result<Vec<(u64, Command)>, String> {
     let mut out = Vec::new();
     let mut at = 0u64;
     for (n, raw) in src.lines().enumerate() {
-        let line = raw.split_once('#').map_or(raw, |(a, _)| a).trim();
+        let line = strip_comment(raw).trim();
         if line.is_empty() {
             continue;
         }
@@ -394,6 +464,15 @@ mod tests {
         assert!(parse("5 fly 1,2").unwrap_err().contains("line 1"));
         assert!(parse("5 key Nope").is_err());
         assert!(parse("5 tap 1,").is_err());
+        // `#` inside a name or quoted text is not a comment; after a space it is.
+        let s = parse("1 tap sound_fx#2 # the second one\n2 type \"C# notes\"\n3 tap \"Load game\"\n4 tap \"a,b\" #x").unwrap();
+        assert_eq!(s[0].1, Command::Tap(Point::Named("sound_fx#2".into())));
+        assert_eq!(s[1].1, Command::Type("C# notes".into()));
+        assert_eq!(s[2].1, Command::Tap(Point::Named("Load game".into())));
+        assert_eq!(s[3].1, Command::Tap(Point::Named("a,b".into())));
+        assert_eq!(strip_comment("tap x # y"), "tap x ");
+        assert_eq!(quote_name("load game"), "\"load game\"");
+        assert_eq!(quote_name("sound_fx#2"), "sound_fx#2");
     }
 
     fn run(src: &str, frames: u64, targets: &[Target]) -> (Vec<Gesture>, Keyboard, Vec<After>, Vec<String>) {

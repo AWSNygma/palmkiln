@@ -311,6 +311,15 @@ pub struct UiState {
     /// Widgets and panels drawn last frame, for `over`.
     hits: Vec<Rect>,
     time: f32,
+    /// The focused widget a scroll area was last moved to show (reveal once per move, so
+    /// the wheel can scroll away from it).
+    revealed: Option<String>,
+    /// Frames the field being edited hasn't been drawn.
+    editing_missing: u32,
+    /// Buffers reused from frame to frame.
+    scratch_names: HashMap<String, u32>,
+    scratch_order: Vec<String>,
+    scratch_hits: Vec<Rect>,
 }
 
 impl UiState {
@@ -342,14 +351,49 @@ impl UiState {
     }
 }
 
-/// VoiceOver adjustments (swipe up or down on a slider) waiting for the next frame.
-static ADJUST: Mutex<Vec<(String, i8)>> = Mutex::new(Vec::new());
+/// VoiceOver adjustments (swipe up or down on a slider) waiting for the slider they name:
+/// (name, direction, frame queued). The slider that draws with that name takes its own, so
+/// a game with several `Ui`s a frame (a HUD and a menu) gets each to the right one.
+static ADJUST: Mutex<Vec<(String, i8, u64)>> = Mutex::new(Vec::new());
 
 /// Called by the iOS host when VoiceOver adjusts the target `name` up (+1) or down (-1).
 #[allow(dead_code)]
 pub(crate) fn queue_adjust(name: &str, dir: i8) {
     if let Ok(mut q) = ADJUST.lock() {
-        q.push((name.to_string(), dir));
+        q.push((name.to_string(), dir, crate::log::frame()));
+    }
+}
+
+/// Take the waiting adjustments for `name` (and drop any no slider claimed for a few frames).
+fn take_adjust(name: &str) -> i32 {
+    let Ok(mut q) = ADJUST.lock() else { return 0 };
+    if q.is_empty() {
+        return 0;
+    }
+    let now = crate::log::frame();
+    let mut sum = 0;
+    q.retain(|(n, d, f)| {
+        if n == name {
+            sum += *d as i32;
+            false
+        } else {
+            now.saturating_sub(*f) < 3
+        }
+    });
+    sum
+}
+
+/// The frame a `Ui` last finished, and whether a `Ui` showed the on-screen keyboard: if no
+/// `Ui` runs for a frame while it's up (the game left the screen mid-edit), the engine hides it.
+static UI_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UI_KEYBOARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// After a frame (the host): hide a keyboard a `Ui` showed if no `Ui` ran this frame.
+pub(crate) fn after_frame(frame: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if UI_KEYBOARD.load(Relaxed) && UI_FRAME.load(Relaxed) < frame {
+        UI_KEYBOARD.store(false, Relaxed);
+        crate::platform::set_text_input(false);
     }
 }
 
@@ -398,7 +442,6 @@ pub struct Ui<'a> {
     activate: bool,
     /// Drag candidates this frame: (owner, rect, priority).
     drag_claims: Vec<(DragOwner, Rect)>,
-    adjust: Vec<(String, i8)>,
     back: bool,
     ended: bool,
     /// 0 left, 0.5 centre, 1 right: where labels sit in their row.
@@ -412,12 +455,17 @@ impl<'a> Ui<'a> {
         st.time += input.dt;
         let mut nav = Nav::from_keyboard(input.keyboard).or(input.nav);
         if st.editing.is_some() {
-            // Typing: Space and Enter belong to the field, arrows to the caret.
-            nav = Nav { activate: false, left: false, right: false, ..nav };
+            // Typing: Space and Enter belong to the field, arrows to the caret, and Escape
+            // (or a controller's B) ends the editing instead of going back.
+            if nav.back {
+                st.editing = None;
+            }
+            nav = Nav { activate: false, left: false, right: false, back: false, ..nav };
         }
         let touched = input.gestures.iter().any(|g| matches!(g, Gesture::Down { .. }));
         if touched {
             st.focus_visible = false;
+            st.revealed = None;
         }
         // Move focus through last frame's order.
         let mut activate = false;
@@ -444,8 +492,13 @@ impl<'a> Ui<'a> {
             }
             st.focus_visible = st.focus.is_some();
         }
-        let adjust = ADJUST.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
         let theme_pt = theme.text_pt;
+        let mut names = std::mem::take(&mut st.scratch_names);
+        names.clear();
+        let mut order = std::mem::take(&mut st.scratch_order);
+        order.clear();
+        let mut hits = std::mem::take(&mut st.scratch_hits);
+        hits.clear();
         let mut ui = Ui {
             input,
             frame,
@@ -457,13 +510,12 @@ impl<'a> Ui<'a> {
             placed: None,
             clip: None,
             scrolls: Vec::new(),
-            order: Vec::new(),
-            names: HashMap::new(),
-            hits: Vec::new(),
+            order,
+            names,
+            hits,
             nav,
             activate,
             drag_claims: Vec::new(),
-            adjust,
             back: nav.back,
             ended: false,
             align: 0.0,
@@ -540,6 +592,13 @@ impl<'a> Ui<'a> {
         if let Some(l) = self.layouts.last_mut() {
             l.cursor += px;
         }
+    }
+
+    /// Where the next `h`-high widget will go, when that doesn't depend on its width (a
+    /// column, nothing placed).
+    fn peek_column(&self, h: f32) -> Option<Rect> {
+        let l = self.layouts.last()?;
+        (self.placed.is_none() && l.dir == Dir::Column).then(|| Rect::new(l.rect.x, l.cursor, l.rect.w, h))
     }
 
     /// Next slot of `w` x `h` (a column fills its width; a row uses `w`).
@@ -709,8 +768,13 @@ impl<'a> Ui<'a> {
         }
         let focused = enabled && self.st.focus.as_deref() == Some(name);
         let editing = self.st.reveal_frames > 0 && self.st.editing.as_deref() == Some(name);
-        if (focused && self.st.focus_visible) || editing {
+        // Scroll to the focused widget when focus arrives, not every frame after.
+        let arrived = focused && self.st.focus_visible && self.st.revealed.as_deref() != Some(name);
+        if arrived || editing {
             self.reveal(r);
+            if arrived {
+                self.st.revealed = Some(name.to_string());
+            }
         }
         focused
     }
@@ -792,6 +856,10 @@ impl<'a> Ui<'a> {
     /// A row that can be selected (lists, tabs); true when tapped.
     pub fn selectable(&mut self, label: &str, selected: bool) -> bool {
         let (shown, name) = self.name_of(label);
+        self.selectable_named(shown, name, selected)
+    }
+
+    fn selectable_named(&mut self, shown: String, name: String, selected: bool) -> bool {
         let size = self.text_size(&shown);
         let pad = self.pt(self.theme.pad_pt);
         let h = self.pt(self.theme.row_pt);
@@ -879,10 +947,9 @@ impl<'a> Ui<'a> {
                 *value -= step;
             }
         }
-        for (n, d) in &self.adjust {
-            if *n == name {
-                *value += step * 2.0 * *d as f32;
-            }
+        let adjust = take_adjust(&name);
+        if adjust != 0 {
+            *value += step * 2.0 * adjust as f32;
         }
         *value = value.clamp(lo, hi);
         if !shown.is_empty() {
@@ -953,9 +1020,27 @@ impl<'a> Ui<'a> {
         let inner = r.inset_by(pad, 0.0, pad, 0.0);
         let (s, c) = if text.is_empty() { (shown.as_str(), self.theme.text_dim) } else { (text.as_str(), self.theme.text) };
         let s = s.to_string();
-        self.text_in(inner, &s, 0.0, c);
+        // Text longer than the field is clipped to it; while typing, it slides left so the
+        // end (and the caret) stay in view.
+        let tw = self.text_size(&s).x;
+        let shift = if editing && !text.is_empty() { (tw + self.pt(4.0) - inner.w).max(0.0) } else { 0.0 };
+        let clip = match self.clip {
+            Some(c) => inner.intersection(c),
+            None => Some(inner),
+        };
+        let prev = self.frame.clip();
+        if tw > inner.w {
+            if let Some(cr) = clip {
+                self.frame.set_clip(Some(cr.to_array()));
+            }
+        }
+        self.text_in(Rect::new(inner.x - shift, inner.y, inner.w + shift, inner.h), &s, 0.0, c);
+        if tw > inner.w {
+            self.frame.set_clip(prev.map(|c| c.map(|v| v as f32)));
+            self.layer();
+        }
         if editing {
-            let w = if text.is_empty() { 0.0 } else { self.text_size(text).x };
+            let w = if text.is_empty() { 0.0 } else { self.text_size(text).x - shift };
             let blink = (self.st.time * 2.0).fract() < 0.6;
             if blink {
                 let ch = self.text_size("M").y * 1.2;
@@ -1076,9 +1161,19 @@ impl<'a> Ui<'a> {
         let n = name.to_string();
         self.scroll(name, h, |ui| {
             ui.scope(&n, |ui| {
+                let row = ui.pt(ui.theme.row_pt);
                 for (i, it) in items.iter().enumerate() {
-                    let label = format!("{}##{i}", it.as_ref());
-                    if ui.selectable(&label, *selected == Some(i)) && *selected != Some(i) {
+                    let (shown, name) = ui.name_of(&format!("{}##{i}", it.as_ref()));
+                    // Rows scrolled out of view take their space and their place in the
+                    // focus order, but aren't measured or drawn.
+                    if let Some(r) = ui.peek_column(row) {
+                        if ui.visible(r).is_none() && ui.st.focus.as_deref() != Some(name.as_str()) {
+                            ui.alloc(0.0, row);
+                            ui.order.push(name);
+                            continue;
+                        }
+                    }
+                    if ui.selectable_named(shown, name, *selected == Some(i)) && *selected != Some(i) {
                         *selected = Some(i);
                         changed = true;
                     }
@@ -1113,6 +1208,15 @@ impl<'a> Ui<'a> {
         if self.input.gestures.iter().any(|g| matches!(g, Gesture::Tap { .. })) && self.st.editing.as_ref().is_some_and(|e| !self.order.contains(e)) {
             self.st.editing = None;
         }
+        // The field being edited is no longer drawn (the screen changed): stop editing.
+        if self.st.editing.as_ref().is_some_and(|e| !self.order.contains(e)) {
+            self.st.editing_missing += 1;
+            if self.st.editing_missing >= 2 {
+                self.st.editing = None;
+            }
+        } else {
+            self.st.editing_missing = 0;
+        }
         if let Some(f) = &self.st.focus {
             if !self.order.contains(f) && !self.st.order.contains(f) {
                 // The focused widget is gone for two frames: drop focus.
@@ -1120,12 +1224,24 @@ impl<'a> Ui<'a> {
             }
         }
         self.st.reveal_frames = self.st.reveal_frames.saturating_sub(1);
-        self.st.order = std::mem::take(&mut self.order);
-        self.st.hits = std::mem::take(&mut self.hits);
+        std::mem::swap(&mut self.st.order, &mut self.order);
+        self.st.scratch_order = std::mem::take(&mut self.order);
+        std::mem::swap(&mut self.st.hits, &mut self.hits);
+        self.st.scratch_hits = std::mem::take(&mut self.hits);
+        self.st.scratch_names = std::mem::take(&mut self.names);
         let want = self.st.editing.is_some();
-        if want != self.st.keyboard_shown {
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            UI_FRAME.store(crate::log::frame(), Relaxed);
+            let up = UI_KEYBOARD.load(Relaxed);
+            if want && (!self.st.keyboard_shown || !up) {
+                UI_KEYBOARD.store(true, Relaxed);
+                crate::platform::set_text_input(true);
+            } else if !want && self.st.keyboard_shown && up {
+                UI_KEYBOARD.store(false, Relaxed);
+                crate::platform::set_text_input(false);
+            }
             self.st.keyboard_shown = want;
-            crate::platform::set_text_input(want);
         }
         self.frame.set_clip(None);
     }
@@ -1390,5 +1506,65 @@ mod tests {
         assert_eq!((t[3].0, t[3].2), ("sound_fx", 80.0 + 28.0));
         assert_eq!(t[4].0, "sound_fx#2");
         assert_eq!(slug("  Hello, World! "), "hello_world");
+    }
+
+    #[test]
+    fn escape_while_typing_ends_editing_without_going_back() {
+        let mut st = UiState::default();
+        let (mut m, mut v, mut n) = (false, 0.5, String::new());
+        let kb = Keyboard::default();
+        let (_, f) = menu(&mut st, &[], &kb, &mut m, &mut v, &mut n);
+        let c = f.find_target("menu.name").unwrap().center();
+        menu(&mut st, &[Gesture::Tap { pos: V2::new(c[0], c[1]) }], &kb, &mut m, &mut v, &mut n);
+        assert_eq!(st.editing(), Some("menu.name"));
+        let mut esc = Keyboard::default();
+        esc.key(KeyCode::Escape, true, false);
+        let mut frame = Frame::default();
+        let th = theme();
+        let mut font = Mono;
+        let ui = Ui::new(input(&[], &esc), &mut frame, &mut st, &mut font, &th);
+        assert!(!ui.back(), "Escape belonged to the field");
+        drop(ui);
+        assert_eq!(st.editing(), None);
+        // The next Escape goes back.
+        let mut frame = Frame::default();
+        let ui = Ui::new(input(&[], &esc), &mut frame, &mut st, &mut font, &th);
+        assert!(ui.back());
+    }
+
+    #[test]
+    fn lists_draw_only_visible_rows_and_the_wheel_leaves_focus() {
+        let items: Vec<String> = (0..500).map(|i| format!("Save {i}")).collect();
+        let mut st = UiState::default();
+        let mut sel = None;
+        let run = |st: &mut UiState, kb: &Keyboard, mouse: Mouse, sel: &mut Option<usize>| {
+            let mut frame = Frame::default();
+            frame.record_text = true;
+            let th = theme();
+            let mut font = Mono;
+            let mut inp = input(&[], kb);
+            inp.mouse = mouse;
+            inp.hover = Some(V2::new(100.0, 100.0));
+            let mut ui = Ui::new(inp, &mut frame, st, &mut font, &th);
+            ui.list("saves", 300.0, &items, sel);
+            ui.end();
+            frame
+        };
+        let kb = Keyboard::default();
+        let f = run(&mut st, &kb, Mouse::default(), &mut sel);
+        assert!(f.texts.len() < 12, "only the rows in view are drawn: {}", f.texts.len());
+        assert_eq!(st.order.len(), 500, "every row can still take focus");
+        // Focus the first row with a key, then wheel down: the list moves away from it.
+        let mut down = Keyboard::default();
+        down.key(KeyCode::Down, true, false);
+        run(&mut st, &down, Mouse::default(), &mut sel);
+        assert_eq!(st.focused(), Some("saves.0"));
+        let before = st.scroll.get("saves").map_or(0.0, |s| s.offset);
+        for _ in 0..5 {
+            let m = Mouse { wheel: V2::new(0.0, -120.0), ..Mouse::default() };
+            run(&mut st, &kb, m, &mut sel);
+        }
+        let after = st.scroll.get("saves").map_or(0.0, |s| s.offset);
+        assert!(after > before + 100.0, "the wheel scrolled: {before} -> {after}");
     }
 }

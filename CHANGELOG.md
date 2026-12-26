@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Fixes from the engine review (docs/REVIEW.md)
+
+A game that uses the new store must now call `store::finish` for consumables. Everything else needs no change; captures of `hello`, `minimal`, `scene3d`, `ui`, `toolkit`, `physics`, `services`, `model_viewer`, `video`, `bench2d` and `bench3d` are pixel-identical (the `lights` example changes: wider bloom, as documented).
+
+- **iPad keyboards and Deadwall:** iOS hardware keys no longer reach the fixed `Ctx::keys` unless the game calls `platform::set_ios_legacy_keys(true)`, so a game that binds Space, Escape, 1-3 and so on for its Mac builds behaves as on 0.1.0 when it updates. `Ctx::keyboard` still has every key on iOS.
+- **Motion:** `Motion::tilt` was reversed in both landscape orientations (`UIInterfaceOrientation` 3 and 4 were swapped).
+- **Store:** a consumable's transaction stays open until the game calls the new `store::finish(id)` after saving what was bought (StoreKit delivers it again at the next launch until then); `store::unfinished()` lists them. An unlock's transaction is finished only once `store.txt` is written. `owned` reads `store.txt` on first use, before `start`. The stand-in store keeps its unlocks in `store-fake.txt`.
+- **HTTP:** only `http` and `https` URLs are sent (a `file:` or `data:` URL used to abort the app on its response); `http::forget(req)` drops a result nobody polls.
+- **Physics:** kinematic bodies and sensors detect fixed and kinematic bodies (Rapier leaves those pairs out by default); contacts found by `ray`/`bodies_at` between steps are reported by the next step instead of lost; removing a body reports `Stopped` for what it touched; the docs say which units are SI (density, spring stiffness and damping). `step` no longer allocates channels.
+- **2D lights:** shadows reach the edge of the light however close it is to a long wall (they stopped short before); bloom spreads as documented (2% of the height at radius 1, 8x wider than before); light-map, post and bloom targets are freed after a second off (about 25 MB on a 3x iPhone) and bloom's only exist while bloom is on; no per-frame light allocation.
+- **Pathfinding:** flow-field directions follow the cheapest route (they could step into mud nearer the goal); A* stays optimal with cells cheaper than 1.
+- **Input scripts and live control:** `#` starts a comment only at the start of a line or after a space, so `tap sound_fx#2` and `type "C# notes"` work; quoted names (`tap "Load game"`); live control strips comments too and `targets` quotes names with spaces or commas. A script's `quit` no longer skips a `PK_CAPTURE_FRAME` capture on the same frame. Dumps write non-finite rects as `null`.
+- **VoiceOver (iOS):** when only values or positions change (a slider moving, a list scrolling) the elements are updated in place and nothing is announced; a layout change is posted only when the set of targets changes. A double-tap on a slider no longer sets it to the middle.
+- **UI:** Escape (or a controller's B) while typing ends editing without also reporting `back`; VoiceOver adjustments go to the slider that draws with that name, in whichever `Ui`; the on-screen keyboard is hidden when no `Ui` runs or the edited field is gone; focus scrolls into view once when it arrives, so the wheel can scroll away; lists skip measuring and drawing rows out of view; long text is clipped to its field and follows the caret; `Ui` reuses its buffers.
+- **Text recording:** bitmap `Font::draw` records black text too (only the shadow pass is left out).
+- **Video:** a looping video shows its last frame and keeps time with its sound track (it lost about a frame per loop); a sample without a picture is skipped instead of ending the video; a reader that fails (iOS reclaiming the decoder in the background) reopens where the clock is; only the frame shown is converted, into one reused buffer.
+- **Lifecycle:** `Game::suspend` is called once per trip to the background (iOS reports resigning active and entering the background).
+- **GPU timing:** a frame's GPU time is capped by the time since the frame before it finished, so overlapping passes no longer report more GPU time than the frame took (50,000 sprites offscreen: 2.2 ms GPU at 2.2 ms frames, was 5.0 ms at 3.0 ms). This feeds `set_scene_gpu_budget`.
+- **Efficiency:** targets are swapped, not cloned, each frame; `PK_DUMP` is read once.
+
 ### Purchases, notifications, haptic patterns, HTTP, share sheet, clipboard, accessibility
 
 Nothing a game has to change. A game's Xcode project needs UserNotifications and CoreHaptics for notifications and haptic patterns (the `hello` template links them; StoreKit was already linked).

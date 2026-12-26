@@ -114,11 +114,15 @@ impl Lights2D {
     }
 }
 
-/// Shadow quads for light `l`: each occluder near it, extruded away from the light past its
-/// radius, as two triangles. Appends to `out` and returns how many vertices it added.
+/// Shadow geometry for light `l`: each occluder near it, extruded away from the light past
+/// its radius, as three triangles (the segment, its two rays from the light, and a far edge
+/// bent at the middle so it stays outside the light's circle however close the light is).
+/// Appends to `out` and returns how many vertices it added.
 pub(crate) fn shadow_quads(l: &Light2D, occluders: &[[V2; 2]], out: &mut Vec<[f32; 2]>) -> u32 {
     let start = out.len();
-    let reach = l.radius * 4.0;
+    // Each half of the far edge spans at most 90 degrees seen from the light, so its
+    // nearest point is at least reach * cos(45°) = 1.41 radius away.
+    let reach = l.radius * 2.0;
     for &[a, b] in occluders {
         // Skip segments wholly outside the light (by distance from the light to the segment).
         let ab = b - a;
@@ -126,13 +130,21 @@ pub(crate) fn shadow_quads(l: &Light2D, occluders: &[[V2; 2]], out: &mut Vec<[f3
         if (a + ab * t - l.pos).len() > l.radius {
             continue;
         }
-        let far = |p: V2| {
-            let d = p - l.pos;
-            let len = d.len().max(1e-4);
-            p + d * (reach / len)
-        };
-        let (fa, fb) = (far(a), far(b));
-        for p in [a, b, fb, a, fb, fa] {
+        let (da, db) = (a - l.pos, b - l.pos);
+        let (la, lb) = (da.len(), db.len());
+        if la < 1e-4 || lb < 1e-4 {
+            continue;
+        }
+        let (ua, ub) = (da * (1.0 / la), db * (1.0 / lb));
+        let mid = ua + ub;
+        // The light on the segment's line between its ends: no side to shade.
+        if mid.len_sq() < 1e-8 {
+            continue;
+        }
+        let um = mid * (1.0 / mid.len());
+        let (fa, fb) = (l.pos + ua * reach.max(la), l.pos + ub * reach.max(lb));
+        let fm = l.pos + um * reach.max(la).max(lb);
+        for p in [a, b, fb, a, fb, fm, a, fm, fa] {
             out.push([p.x, p.y]);
         }
     }
@@ -352,7 +364,17 @@ pub(crate) struct Fx2dGpu {
     /// This frame's shadow vertex ranges, one per light.
     pub(crate) ranges: Vec<(u32, u32)>,
     shadow_verts: Vec<[f32; 2]>,
+    /// This frame's lights for the GPU (reused, so a lit frame doesn't allocate).
+    light_data: Vec<LightGpu>,
+    /// Frames lights, post and bloom have been off: their targets are freed after
+    /// `RELEASE_AFTER` (about 25 MB on a 3x iPhone), not at once, so toggling is cheap.
+    lights_off: u32,
+    post_off: u32,
+    bloom_off: u32,
 }
+
+/// Frames a 2D effect must stay off before its targets are freed.
+const RELEASE_AFTER: u32 = 60;
 
 impl Fx2dGpu {
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, cam_layout: &wgpu::BindGroupLayout) -> Fx2dGpu {
@@ -465,7 +487,47 @@ impl Fx2dGpu {
             shadow_cap: 1024,
             ranges: Vec::new(),
             shadow_verts: Vec::new(),
+            light_data: Vec::new(),
+            lights_off: 0,
+            post_off: 0,
+            bloom_off: 0,
         }
+    }
+
+    /// A frame with neither lights nor post: count towards freeing their targets.
+    pub(crate) fn idle(&mut self) {
+        self.note_off(true, true);
+    }
+
+    fn note_off(&mut self, lights: bool, post: bool) {
+        if lights {
+            self.lights_off = self.lights_off.saturating_add(1);
+            if self.lights_off > RELEASE_AFTER {
+                self.lightmap = None;
+                self.stencil = None;
+            }
+        } else {
+            self.lights_off = 0;
+        }
+        if post {
+            self.post_off = self.post_off.saturating_add(1);
+            if self.post_off > RELEASE_AFTER {
+                self.scene = None;
+                self.half_a = None;
+                self.half_b = None;
+                self.uni_a = None;
+                self.uni_b = None;
+            }
+        } else {
+            self.post_off = 0;
+        }
+    }
+
+    /// Bytes held in light-map, post and bloom targets (for tests and diagnostics).
+    #[allow(dead_code)]
+    pub(crate) fn target_bytes(&self) -> u64 {
+        let px = |t: &Option<Target>, bpp: u64| t.as_ref().map_or(0, |t| t.size.0 as u64 * t.size.1 as u64 * bpp);
+        px(&self.lightmap, 8) + px(&self.scene, 4) + px(&self.half_a, 8) + px(&self.half_b, 8)
     }
 
     fn target(&self, device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, w: u32, h: u32) -> Target {
@@ -508,6 +570,7 @@ impl Fx2dGpu {
             }
         };
         let lights = &frame.lights;
+        self.note_off(!lights.enabled, !frame.post.enabled);
         if lights.enabled {
             let s = lights.scale.clamp(0.1, 1.0);
             let (lw, lh) = (((w as f32 * s) as u32).max(1), ((h as f32 * s) as u32).max(1));
@@ -525,12 +588,14 @@ impl Fx2dGpu {
                 });
                 self.stencil = Some((st.create_view(&Default::default()), (lw, lh)));
             }
-            let gl: Vec<LightGpu> = lights.lights.iter().take(MAX_LIGHTS).map(LightGpu::from).collect();
+            self.light_data.clear();
+            self.light_data.extend(lights.lights.iter().take(MAX_LIGHTS).map(LightGpu::from));
+            let gl = &self.light_data;
             if gl.len() as u64 > self.lights_cap {
                 self.lights_cap = (gl.len() as u64).next_power_of_two();
                 self.lights_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lights2d"), size: self.lights_cap * std::mem::size_of::<LightGpu>() as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             }
-            write(belt, enc, &self.lights_buf, bytemuck::cast_slice(&gl));
+            write(belt, enc, &self.lights_buf, bytemuck::cast_slice(gl));
             self.shadow_verts.clear();
             self.ranges.clear();
             for l in lights.lights.iter().take(MAX_LIGHTS) {
@@ -552,7 +617,12 @@ impl Fx2dGpu {
                 self.scene = Some(self.target(device, "post2d scene", format, w, h));
             }
             let (hw, hh) = ((w / 2).max(1), (h / 2).max(1));
-            if self.half_a.as_ref().is_none_or(|t| t.size != (hw, hh)) {
+            // Bloom targets only while bloom is on (1x1 stand-ins keep the composite's
+            // bindings valid otherwise); freed a second after it goes off.
+            self.bloom_off = if post.bloom > 0.0 { 0 } else { self.bloom_off.saturating_add(1) };
+            let want = if post.bloom > 0.0 { (hw, hh) } else if self.half_a.is_some() && self.bloom_off <= RELEASE_AFTER { self.half_a.as_ref().map_or((1, 1), |t| t.size) } else { (1, 1) };
+            if self.half_a.as_ref().is_none_or(|t| t.size != want) {
+                let (hw, hh) = want;
                 self.half_a = Some(self.target(device, "bloom a", BLOOM_FORMAT, hw, hh));
                 self.half_b = Some(self.target(device, "bloom b", BLOOM_FORMAT, hw, hh));
                 let a = &self.half_a.as_ref().expect("made").view;
@@ -562,7 +632,7 @@ impl Fx2dGpu {
             }
             write(belt, enc, &self.post_buf, bytemuck::bytes_of(&PostGpu::from(post, w, h)));
             // Radius 1 spreads about 2% of the height over the nine taps (two passes).
-            let step = post.bloom_radius.max(0.0) * 0.0025 * hh as f32 / 4.0;
+            let step = post.bloom_radius.max(0.0) * 0.02 * hh as f32 / 4.0;
             write(belt, enc, &self.dir_h, bytemuck::cast_slice(&[step / hw as f32, 0.0, 0.0, 0.0]));
             write(belt, enc, &self.dir_v, bytemuck::cast_slice(&[0.0, step / hh as f32, 0.0, 0.0]));
         }
@@ -661,15 +731,40 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("WGSL validates");
     }
 
+    /// Inside any of the triangles in `v`.
+    fn shaded(v: &[[f32; 2]], p: V2) -> bool {
+        v.chunks(3).any(|t| {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|q| V2::new(q[0], q[1]));
+            let s = |u: V2, w: V2| (w - u).cross(p - u);
+            let (d1, d2, d3) = (s(a, b), s(b, c), s(c, a));
+            !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+        })
+    }
+
+    #[test]
+    fn a_light_beside_a_long_wall_is_shaded_out_to_its_radius() {
+        // A torch 5 units from a wall longer than its radius: everything behind the wall
+        // and inside the radius is in shadow.
+        let l = Light2D::point(V2::new(0.0, 0.0), 300.0, [1.0; 3], 1.0);
+        let mut v = Vec::new();
+        shadow_quads(&l, &[[V2::new(-100.0, 5.0), V2::new(100.0, 5.0)]], &mut v);
+        for p in [V2::new(0.0, 290.0), V2::new(200.0, 200.0), V2::new(-200.0, 200.0), V2::new(0.0, 60.0), V2::new(90.0, 280.0)] {
+            assert!(shaded(&v, p), "{p:?} should be in shadow");
+        }
+        for p in [V2::new(0.0, -100.0), V2::new(200.0, 0.0), V2::new(250.0, 4.0)] {
+            assert!(!shaded(&v, p), "{p:?} should be lit");
+        }
+    }
+
     #[test]
     fn shadows_skip_far_occluders_and_extrude_away() {
         let l = Light2D::point(V2::new(0.0, 0.0), 100.0, [1.0; 3], 1.0);
         let mut v = Vec::new();
         let occ = [[V2::new(50.0, -10.0), V2::new(50.0, 10.0)], [V2::new(500.0, 0.0), V2::new(500.0, 10.0)]];
-        assert_eq!(shadow_quads(&l, &occ, &mut v), 6, "the far segment casts nothing");
+        assert_eq!(shadow_quads(&l, &occ, &mut v), 9, "the far segment casts nothing");
         // The far edge lies beyond the light, on the other side of the segment.
         assert!(v.iter().all(|p| p[0] >= 50.0 - 1e-3));
-        assert!(v.iter().any(|p| p[0] > 300.0));
+        assert!(v.iter().any(|p| p[0] > 150.0));
         let mut lights = Lights2D::default();
         lights.occluder_rect(Rect::new(0.0, 0.0, 10.0, 10.0));
         lights.occluder_poly(&[V2::new(0.0, 0.0), V2::new(1.0, 0.0), V2::new(0.0, 1.0)]);

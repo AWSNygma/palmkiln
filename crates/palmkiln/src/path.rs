@@ -84,12 +84,20 @@ impl Grid {
         }
     }
 
-    fn heuristic(&self, a: (i32, i32), b: (i32, i32)) -> f32 {
+    /// Distance at `scale` per step: with `scale` the cheapest passable cell's cost it never
+    /// overestimates, so A* stays optimal with cells cheaper than 1 (roads).
+    fn heuristic(&self, a: (i32, i32), b: (i32, i32), scale: f32) -> f32 {
         let (dx, dy) = ((a.0 - b.0).abs() as f32, (a.1 - b.1).abs() as f32);
-        match self.moves {
-            Moves::Four => dx + dy,
-            Moves::Eight => dx.max(dy) + (SQRT2 - 1.0) * dx.min(dy),
-        }
+        scale
+            * match self.moves {
+                Moves::Four => dx + dy,
+                Moves::Eight => dx.max(dy) + (SQRT2 - 1.0) * dx.min(dy),
+            }
+    }
+
+    /// The cheapest passable cell's cost (1 on a plain grid; at most 1 is used).
+    fn min_cost(&self) -> f32 {
+        self.cost.iter().copied().filter(|&c| c > 0.0).fold(1.0f32, f32::min)
     }
 
     /// The cheapest path from `start` to `goal`, both included, or `None` if unreachable.
@@ -103,7 +111,8 @@ impl Grid {
         let mut open = BinaryHeap::new();
         let si = self.idx(start.0, start.1);
         g[si] = 0.0;
-        open.push(Node { f: self.heuristic(start, goal), cell: start });
+        let k = self.min_cost();
+        open.push(Node { f: self.heuristic(start, goal, k), cell: start });
         let mut nb = Vec::with_capacity(8);
         while let Some(Node { cell, f }) = open.pop() {
             let ci = self.idx(cell.0, cell.1);
@@ -117,7 +126,7 @@ impl Grid {
                 path.reverse();
                 return Some(path);
             }
-            if f > g[ci] + self.heuristic(cell, goal) + 1e-4 {
+            if f > g[ci] + self.heuristic(cell, goal, k) + 1e-4 {
                 continue; // a stale entry
             }
             self.neighbours(cell.0, cell.1, &mut nb);
@@ -127,7 +136,7 @@ impl Grid {
                 if cand < g[ni] {
                     g[ni] = cand;
                     came[ni] = ci as u32;
-                    open.push(Node { f: cand + self.heuristic(next, goal), cell: next });
+                    open.push(Node { f: cand + self.heuristic(next, goal, k), cell: next });
                 }
             }
         }
@@ -174,7 +183,10 @@ impl Grid {
                     continue;
                 }
                 self.neighbours(x, y, &mut nb);
-                let best = nb.iter().map(|&(c, _)| c).min_by(|a, b| dist[self.idx(a.0, a.1)].total_cmp(&dist[self.idx(b.0, b.1)]));
+                // The step that gives this cell its distance: the neighbour's distance plus
+                // the cost of entering it, not the neighbour's distance alone (which would
+                // walk into mud that happens to be nearer the goal).
+                let best = nb.iter().min_by(|a, b| (dist[self.idx(a.0 .0, a.0 .1)] + a.1).total_cmp(&(dist[self.idx(b.0 .0, b.0 .1)] + b.1))).map(|&(c, _)| c);
                 if let Some(c) = best {
                     dir[i] = ((c.0 - x) as i8, (c.1 - y) as i8);
                 }
@@ -303,5 +315,57 @@ mod tests {
         assert_eq!((x, y), (4, 4));
         assert_eq!(f.step(1, 1), (0, 0), "walls have no direction");
         assert_eq!(simplify(&[(0, 0), (1, 0), (2, 0), (2, 1), (2, 2)]), vec![(0, 0), (2, 0), (2, 2)]);
+    }
+
+    /// The cost of walking `path` (each step pays for the cell it enters).
+    fn walk_cost(g: &Grid, path: &[(i32, i32)]) -> f32 {
+        path.windows(2).map(|w| g.cost[g.idx(w[1].0, w[1].1)] * if w[0].0 != w[1].0 && w[0].1 != w[1].1 { SQRT2 } else { 1.0 }).sum()
+    }
+
+    #[test]
+    fn following_a_flow_field_costs_what_it_says() {
+        // Mud right next to the goal: the field's distance goes around it, and so must its
+        // directions.
+        let mut g = Grid::new(3, 2, Moves::Four);
+        g.set_cost(1, 0, 10.0);
+        let f = g.flow_field(&[(0, 0)]);
+        assert_eq!(f.cost(2, 0), 4.0);
+        assert_ne!(f.step(2, 0), (-1, 0), "doesn't step into the mud");
+        // On a random weighted grid, following the field from every cell costs its distance.
+        for moves in [Moves::Four, Moves::Eight] {
+            let mut g = Grid::new(12, 9, moves);
+            let mut rng = crate::rng::Rng::new(3);
+            for c in g.cost.iter_mut() {
+                *c = if rng.chance(0.15) { 0.0 } else { rng.range(0.2, 6.0) };
+            }
+            g.cost[0] = 1.0;
+            let f = g.flow_field(&[(0, 0)]);
+            for y in 0..9 {
+                for x in 0..12 {
+                    if !f.cost(x, y).is_finite() || (x, y) == (0, 0) {
+                        continue;
+                    }
+                    let mut path = vec![(x, y)];
+                    while *path.last().unwrap() != (0, 0) && path.len() < 200 {
+                        let (px, py) = *path.last().unwrap();
+                        let (dx, dy) = f.step(px, py);
+                        path.push((px + dx as i32, py + dy as i32));
+                    }
+                    assert!((walk_cost(&g, &path) - f.cost(x, y)).abs() < 1e-3, "{moves:?} from {:?}: {} vs {}", (x, y), walk_cost(&g, &path), f.cost(x, y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn astar_is_optimal_with_roads_cheaper_than_one() {
+        let mut g = Grid::new(7, 3, Moves::Four);
+        for x in 0..7 {
+            g.set_cost(x, 0, 0.1);
+        }
+        let p = g.find_path((0, 2), (6, 2)).unwrap();
+        let field = g.flow_field(&[(6, 2)]);
+        // The flow field's Dijkstra distance from start is the optimum.
+        assert!((walk_cost(&g, &p) - field.cost(0, 2)).abs() < 1e-4, "{} vs {}", walk_cost(&g, &p), field.cost(0, 2));
     }
 }

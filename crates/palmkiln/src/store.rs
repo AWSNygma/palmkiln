@@ -11,11 +11,14 @@
 //! ```
 //!
 //! Non-consumables (unlocks) are remembered in the save folder (`store.txt`) and come back
-//! with `restore`. Consumables (coins) are only reported: the game adds them to its own
-//! save. iOS uses StoreKit's original API (`SKPaymentQueue`), which Objective-C can call;
+//! with `restore`; their StoreKit transaction is finished once that file is written.
+//! Consumables (coins) are only reported: the game adds them to its own save, then calls
+//! [`finish`]. Until it does, StoreKit keeps the purchase and delivers it again at the next
+//! launch, so coins are never lost to a crash between paying and saving. iOS uses StoreKit's original API (`SKPaymentQueue`), which Objective-C can call;
 //! StoreKit 2 is Swift-only. On the Mac, and on iOS with `PK_STORE=fake` (the simulator has
 //! no products without an Xcode StoreKit configuration), a stand-in store sells every
 //! product at once; `PK_STORE=fail` makes purchases fail and `PK_STORE=cancel` cancels them.
+//! The stand-in store keeps its unlocks in `store-fake.txt`, apart from real ones.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -50,6 +53,11 @@ pub enum StoreEvent {
 #[derive(Default)]
 struct State {
     started: bool,
+    /// `owned` has been read from the save folder.
+    loaded: bool,
+    /// Consumable purchases the game hasn't `finish`ed yet, oldest first (the stand-in
+    /// store's; iOS keeps the StoreKit transactions in `ios::PENDING`).
+    unfinished: Vec<String>,
     non_consumables: BTreeSet<String>,
     consumables: BTreeSet<String>,
     products: Vec<Product>,
@@ -61,28 +69,48 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(State::default))
+    let s = g.get_or_insert_with(State::default);
+    // Read what the player owns on first use, so `owned` is right before `start` too.
+    if !s.loaded {
+        s.loaded = true;
+        if let Ok(t) = std::fs::read_to_string(owned_path()) {
+            s.owned = t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+        }
+    }
+    f(s)
 }
 
 fn owned_path() -> std::path::PathBuf {
-    crate::platform::data_dir().join("store.txt")
+    crate::platform::data_dir().join(if fake().is_some() { "store-fake.txt" } else { "store.txt" })
 }
 
-fn save_owned(owned: &BTreeSet<String>) {
+fn save_owned(owned: &BTreeSet<String>) -> bool {
     let text: String = owned.iter().map(|s| format!("{s}\n")).collect();
-    let _ = crate::platform::write_atomic(&owned_path(), text.as_bytes());
+    match crate::platform::write_atomic(&owned_path(), text.as_bytes()) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::log::warn(format!("[store] couldn't save owned products: {e}"));
+            false
+        }
+    }
 }
 
-/// Record a purchase or restore (from the store's callbacks).
-pub(crate) fn report(e: StoreEvent) {
+/// Record a purchase or restore (from the store's callbacks). Returns whether its
+/// transaction may be finished: false for a consumable (the game `finish`es it after
+/// saving) and for an unlock that couldn't be written to the save folder (StoreKit then
+/// delivers it again at the next launch).
+pub(crate) fn report(e: StoreEvent) -> bool {
     with(|s| {
+        let mut finish = true;
         if let StoreEvent::Purchased(id) | StoreEvent::Restored(id) = &e {
-            if !s.consumables.contains(id) && s.owned.insert(id.clone()) {
-                save_owned(&s.owned);
+            let consumable = s.consumables.contains(id);
+            if consumable || (s.owned.insert(id.clone()) && !save_owned(&s.owned)) {
+                finish = false;
             }
         }
         s.events.push(e);
-    });
+        finish
+    })
 }
 
 #[allow(dead_code)]
@@ -115,11 +143,6 @@ pub fn start(non_consumables: &[&str], consumables: &[&str]) {
         s.started = true;
         s.non_consumables = non_consumables.iter().map(|x| x.to_string()).collect();
         s.consumables = consumables.iter().map(|x| x.to_string()).collect();
-        if first {
-            if let Ok(t) = std::fs::read_to_string(owned_path()) {
-                s.owned = t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
-            }
-        }
         first
     });
     let ids: Vec<String> = non_consumables.iter().chain(consumables).map(|x| x.to_string()).collect();
@@ -147,12 +170,18 @@ pub fn products() -> Vec<Product> {
 /// Ask to buy a product (from `products`). The answer comes as an event.
 pub fn buy(id: &str) {
     match fake().as_deref() {
-        Some("fail") => report(StoreEvent::Failed(id.to_string(), "the test store fails every purchase".into())),
-        Some("cancel") => report(StoreEvent::Cancelled(id.to_string())),
+        Some("fail") => {
+            report(StoreEvent::Failed(id.to_string(), "the test store fails every purchase".into()));
+        }
+        Some("cancel") => {
+            report(StoreEvent::Cancelled(id.to_string()));
+        }
         Some(_) => {
             let known = with(|s| s.products.iter().any(|p| p.id == id));
             if known {
-                report(StoreEvent::Purchased(id.to_string()));
+                if !report(StoreEvent::Purchased(id.to_string())) && is_consumable(id) {
+                    with(|s| s.unfinished.push(id.to_string()));
+                }
             } else {
                 report(StoreEvent::Failed(id.to_string(), "unknown product".into()));
             }
@@ -187,6 +216,37 @@ pub fn poll() -> Vec<StoreEvent> {
     with(|s| std::mem::take(&mut s.events))
 }
 
+/// Tell the store a consumable purchase (`Purchased(id)`) has been delivered: call it
+/// after the game has saved what was bought. Until then StoreKit keeps the purchase and
+/// reports it again at the next launch. Finishes the oldest unfinished purchase of `id`;
+/// returns false if there was none.
+pub fn finish(id: &str) -> bool {
+    if fake().is_some() {
+        return with(|s| match s.unfinished.iter().position(|u| u == id) {
+            Some(i) => {
+                s.unfinished.remove(i);
+                true
+            }
+            None => false,
+        });
+    }
+    #[cfg(target_os = "ios")]
+    return ios::finish(id);
+    #[cfg(not(target_os = "ios"))]
+    false
+}
+
+/// Consumable purchases reported but not yet `finish`ed, oldest first.
+pub fn unfinished() -> Vec<String> {
+    if fake().is_some() {
+        return with(|s| s.unfinished.clone());
+    }
+    #[cfg(target_os = "ios")]
+    return ios::unfinished();
+    #[cfg(not(target_os = "ios"))]
+    Vec::new()
+}
+
 /// The player owns this non-consumable.
 pub fn owned(id: &str) -> bool {
     with(|s| s.owned.contains(id))
@@ -219,6 +279,29 @@ mod ios {
     struct Keep(Vec<Retained<AnyObject>>);
     unsafe impl Send for Keep {}
     static KEEP: Mutex<Keep> = Mutex::new(Keep(Vec::new()));
+    /// Consumable transactions waiting for `store::finish`, oldest first.
+    static PENDING: Mutex<Products> = Mutex::new(Products(Vec::new()));
+
+    fn finish_tx(t: &AnyObject) {
+        if let Some(q) = queue() {
+            let _: () = unsafe { msg_send![&*q, finishTransaction: t] };
+        }
+    }
+
+    pub(super) fn finish(id: &str) -> bool {
+        let t = PENDING.lock().ok().and_then(|mut g| g.0.iter().position(|p| p.0 == id).map(|i| g.0.remove(i).1));
+        match t {
+            Some(t) => {
+                finish_tx(&t);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn unfinished() -> Vec<String> {
+        PENDING.lock().map(|g| g.0.iter().map(|p| p.0.clone()).collect()).unwrap_or_default()
+    }
 
     fn s(o: *mut AnyObject) -> String {
         if o.is_null() {
@@ -296,10 +379,25 @@ mod ios {
                             }
                         };
                         if let Some(e) = event {
-                            let finish = !matches!(e, StoreEvent::Deferred(_));
-                            super::report(e);
-                            if finish {
-                                let _: () = msg_send![queue, finishTransaction: t];
+                            let deferred = matches!(e, StoreEvent::Deferred(_));
+                            let purchased = matches!(e, StoreEvent::Purchased(_));
+                            let pid = match &e {
+                                StoreEvent::Purchased(id) => id.clone(),
+                                _ => String::new(),
+                            };
+                            // A consumable waits for `store::finish` (after the game saves);
+                            // an unlock is finished once `store.txt` is written.
+                            if super::report(e) {
+                                if !deferred {
+                                    let _: () = msg_send![queue, finishTransaction: t];
+                                }
+                            } else if purchased && super::is_consumable(&pid) {
+                                if let (Ok(mut g), Some(r)) = (PENDING.lock(), Retained::retain(t)) {
+                                    // StoreKit can report the same transaction again.
+                                    if !g.0.iter().any(|p| std::ptr::eq(&*p.1, &*r)) {
+                                        g.0.push((pid, r));
+                                    }
+                                }
                             }
                         }
                     }
@@ -404,7 +502,14 @@ mod tests {
         assert_eq!(e[1], StoreEvent::Purchased("com.x.coins".into()));
         assert!(matches!(&e[2], StoreEvent::Failed(id, _) if id == "com.x.nope"));
         assert!(owned("com.x.full") && !owned("com.x.coins"), "consumables aren't remembered");
-        assert_eq!(std::fs::read_to_string(dir.join("store.txt")).unwrap(), "com.x.full\n");
+        // The stand-in store keeps its own file, so test unlocks never become real ones.
+        assert_eq!(std::fs::read_to_string(dir.join("store-fake.txt")).unwrap(), "com.x.full\n");
+        assert!(!dir.join("store.txt").exists());
+        // Coins stay unfinished until the game has saved them.
+        assert_eq!(unfinished(), vec!["com.x.coins".to_string()]);
+        assert!(finish("com.x.coins"));
+        assert!(!finish("com.x.coins"));
+        assert!(unfinished().is_empty());
         restore();
         assert_eq!(poll(), vec![StoreEvent::Restored("com.x.full".into()), StoreEvent::RestoreFinished]);
         forget_owned();

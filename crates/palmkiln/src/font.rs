@@ -134,10 +134,14 @@ impl Font {
 
     /// Draw text with its top-left at (x, y). Returns the end x.
     pub fn draw(&self, frame: &mut Frame, text: &str, x: f32, y: f32, dot: f32, color: Rgba) -> f32 {
-        // A drop shadow is drawn first in a darker colour; record the text once.
-        if color.0[0] != 0 || color.0[1] != 0 || color.0[2] != 0 {
+        if frame.record_text {
             frame.note_text(text, x, y, self.measure(text, dot), Self::height(dot));
         }
+        self.glyphs(frame, text, x, y, dot, color)
+    }
+
+    /// The glyph quads, without recording the text (shadow passes).
+    fn glyphs(&self, frame: &mut Frame, text: &str, x: f32, y: f32, dot: f32, color: Rgba) -> f32 {
         let mut cx = x;
         for c in text.chars() {
             if let Some(uv) = self.glyph(c) {
@@ -151,7 +155,7 @@ impl Font {
     /// Draw with a 1-dot drop shadow for legibility over the map.
     pub fn draw_shadowed(&self, frame: &mut Frame, text: &str, x: f32, y: f32, dot: f32, color: Rgba) -> f32 {
         let off = (dot * 0.5).max(1.0);
-        self.draw(frame, text, x + off, y + off, dot, Rgba::new(0, 0, 0, (color.0[3] as f32 * 0.8) as u8));
+        self.glyphs(frame, text, x + off, y + off, dot, Rgba::new(0, 0, 0, (color.0[3] as f32 * 0.8) as u8));
         self.draw(frame, text, x, y, dot, color)
     }
 
