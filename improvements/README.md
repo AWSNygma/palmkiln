@@ -13,7 +13,7 @@ Newest first.
 
 | Date | Entry | Area | Status |
 |---|---|---|---|
-| 2026-12-28 | [Bloom and reflections for the plain 3D renderer](2026-12-28-scene-bloom-and-mirror.md) | Rendering, audio | On branch `scene-bloom` |
+| 2026-12-28 | [Bloom and reflections for the plain 3D renderer](2026-12-28-scene-bloom-and-mirror.md) | Rendering, audio | On `main` |
 | 2026-12-27 | [Deadwall at 12 fps on a budget Android phone: dynamic screen resolution](2026-12-27-dynamic-screen-resolution.md) | Rendering, Android | On branch `android` |
 | 2026-12-27 | [Bringing up the Android host: the problems found on the way](2026-12-27-android-bring-up.md) | Platform, Android | On branch `android` |
 
