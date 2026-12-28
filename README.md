@@ -156,7 +156,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 
 ### Fill rate and screen scale
 
-On phones the GPU's cost is mostly pixels: the terrain and blended sprites are shaded at the screen's full density (3x on most iPhones). `platform::set_screen_scale(0.67)` draws a 3x iPhone at 2x, 56% fewer pixels, and Core Animation scales the image up to the screen at no cost. `ctx.screen`, `ctx.ppp`, touch positions and the safe area all follow, so a layout written in `ppp` units doesn't change. It's a good response to `platform::power_constrained()`. iOS only; the Mac host always draws at 1.
+On phones the GPU's cost is mostly pixels: the terrain and blended sprites are shaded at the screen's full density (3x on most iPhones). `platform::set_screen_scale(0.67)` draws a 3x iPhone at 2x, 56% fewer pixels, and Core Animation scales the image up to the screen at no cost. `ctx.screen`, `ctx.ppp`, touch positions and the safe area all follow, so a layout written in `ppp` units doesn't change. It's a good response to `platform::power_constrained()`. iOS and Android; the Mac host always draws at 1.
 
 Keep simulation and drawing apart in your game: a fixed-step simulation with interpolated drawing keeps it deterministic and testable without a GPU. Deadwall steps at 30 Hz and draws at 60.
 
@@ -618,7 +618,7 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_BENCH_OFFSCREEN=1` | With `PK_BENCH`, draw into an offscreen texture instead of the window (works with the screen locked) |
 | `PK_WINDOW=WxH` or `WxHpt` | Mac window of this many physical pixels, or points (default `platform::set_window_size`, else 852x393 points) |
 | `PK_GPU_TIMING=1` | Log the GPU time of the main pass every 2 s (`[gpu] frames=… pass avg=… p95=… max=…`); `Renderer::gpu_ms()` returns the latest. With `PK_CAPTURE`, also draws the captured frame 60 times offscreen and logs the time to record it and to finish it on the GPU (works with the display locked) |
-| `PK_SCREEN_SCALE=0.25..1` | Starting value of `platform::set_screen_scale` (iOS) |
+| `PK_SCREEN_SCALE=0.25..1` | Starting value of `platform::set_screen_scale` (iOS and Android) |
 | `PK_DATA_DIR=dir` | Use this folder for saves instead of Application Support (Mac) |
 | `PK_CLOUD_DIR=dir` | Use this folder as iCloud (Mac), so two hosts with different `PK_DATA_DIR`s sync through it |
 | `PK_FAKE_NOTCH=1` | Simulate an iPhone safe area on the Mac |
@@ -667,7 +667,8 @@ ASSETS=assets scripts/android.sh                                  # ship a folde
 - **Output:** stdout and stderr go to logcat with the tag `palmkiln` (`adb logcat -s palmkiln`), panics included.
 - **Saves and assets:** `platform::data_dir` is in the app's private files folder. The APK's `assets/` folder is copied there once per install (from the list `scripts/android.sh` writes), so `assets::asset_path` and `read_asset` work as on iOS.
 - **Screen:** landscape, full screen with the system bars hidden until swiped in; `ctx.safe` is the part the bars and the camera cutout leave. `ppp` is the screen's density (2.8125 on a Galaxy A14).
-- **What isn't there yet:** purchases (Google Play Billing needs Java; `store` fails purchases unless `PK_STORE` is set), notifications, HTTP, the share sheet and clipboard, controllers, motion, video, iCloud and Game Center do nothing or report failure; the on-screen keyboard doesn't open. The screen scale (`set_screen_scale`) is iOS only. Releases for Google Play need a release key and an AAB, which the script doesn't make.
+- **Weak GPUs:** `platform::set_screen_scale` (or `PK_SCREEN_SCALE`) works as on iOS: the game draws fewer pixels and the compositor scales them up. Deadwall's GPU frame on a Galaxy A14 goes from 79 ms at 1 to 22 ms at 0.5 (12 to 40-50 fps).
+- **What isn't there yet:** purchases (Google Play Billing needs Java; `store` fails purchases unless `PK_STORE` is set), notifications, HTTP, the share sheet and clipboard, controllers, motion, video, iCloud and Game Center do nothing or report failure; the on-screen keyboard doesn't open. Releases for Google Play need a release key and an AAB, which the script doesn't make.
 
 `scripts/android_env.sh` finds the SDK, the NDK and Java (Homebrew's `android-commandlinetools`, NDK 28 and `openjdk@17` by default; set `ANDROID_HOME`, `ANDROID_NDK_HOME` or `JAVA_HOME` otherwise).
 

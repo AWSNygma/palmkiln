@@ -2,7 +2,10 @@
 //! `palmkiln::android_main!(main);` beside its `fn main()` and is built as a `cdylib`
 //! (`scripts/android.sh` builds, packages, installs and runs one).
 //!
-//! - Touches go through the same gesture recognizer as on iOS, in physical pixels.
+//! - Touches go through the same gesture recognizer as on iOS, in drawable pixels.
+//! - `platform::set_screen_scale` (or `<prefix>_SCREEN_SCALE`) draws below the screen's
+//!   resolution; the compositor scales the image up, so a fill-bound game on a weak GPU
+//!   gets most of its frame time back. `ppp`, touches and the safe area follow.
 //! - The app is full screen (immersive: status and navigation bars hidden until swiped in);
 //!   `Ctx::safe` is the part of the window the system bars and cutout leave.
 //! - Leaving the screen calls `Game::suspend` and drops the surface (Android destroys the
@@ -345,20 +348,54 @@ struct Host {
     capturing: bool,
     /// When the next frame is due, below 60 fps (`platform::set_preferred_fps`).
     next_frame: Option<Instant>,
+    /// The `platform::screen_scale` the drawable was last sized for.
+    scale: f32,
+    /// The screen's density (pixels per dp) before the screen scale.
+    density: f32,
 }
 
 impl Host {
+    /// The drawable for a window of `w` x `h` pixels at the current screen scale. Android's
+    /// Vulkan swapchain gives the window buffers of this size and the compositor scales
+    /// them up to the screen at no cost to the GPU.
+    fn drawable(&self, w: u32, h: u32) -> (u32, u32) {
+        (((w as f32 * self.scale).round() as u32).max(1), ((h as f32 * self.scale).round() as u32).max(1))
+    }
+
+    /// Follow `platform::set_screen_scale`: resize the drawable and scale `ppp`, touches and
+    /// the safe area with it.
+    fn apply_scale(&mut self) {
+        let want = crate::platform::screen_scale();
+        if (want - self.scale).abs() < 1e-3 {
+            return;
+        }
+        self.scale = want;
+        let ppp = self.density * want;
+        self.core.ppp = ppp;
+        self.core.gestures = crate::input::GestureRecognizer::new(ppp);
+        if let Some(w) = self.window.clone() {
+            let size = w.inner_size();
+            let (dw, dh) = self.drawable(size.width, size.height);
+            if let Some(gfx) = self.core.gfx.as_mut() {
+                gfx.resize(dw, dh);
+            }
+            println!("[android] screen scale {want:.2}: drawable {dw}x{dh} ppp={ppp:.3}");
+        }
+        self.update_safe();
+    }
+
     /// The safe area: what the system bars and the cutout leave of the window.
     fn update_safe(&mut self) {
         let Some(w) = &self.window else { return };
         let size = w.inner_size();
         let r = self.app.content_rect();
         let (w, h) = (size.width as i32, size.height as i32);
+        let k = self.scale;
         let ins = Insets {
-            left: r.left.clamp(0, w) as f32,
-            top: r.top.clamp(0, h) as f32,
-            right: (w - r.right).clamp(0, w) as f32,
-            bottom: (h - r.bottom).clamp(0, h) as f32,
+            left: r.left.clamp(0, w) as f32 * k,
+            top: r.top.clamp(0, h) as f32 * k,
+            right: (w - r.right).clamp(0, w) as f32 * k,
+            bottom: (h - r.bottom).clamp(0, h) as f32 * k,
         };
         // An empty rect before the first layout: no insets.
         self.core.safe = if r.right > r.left && r.bottom > r.top { ins } else { Insets::default() };
@@ -378,18 +415,21 @@ impl ApplicationHandler for Host {
             }
         };
         let size = window.inner_size();
+        self.density = window.scale_factor() as f32;
+        self.scale = crate::platform::screen_scale();
+        let (dw, dh) = self.drawable(size.width, size.height);
         let w2 = window.clone();
         let make = move |inst: &wgpu::Instance| inst.create_surface(w2).expect("surface");
         match self.core.gfx.as_mut() {
-            Some(gfx) => gfx.set_surface(make, size.width, size.height),
-            None => self.core.gfx = Some(Renderer::new(make, size.width, size.height)),
+            Some(gfx) => gfx.set_surface(make, dw, dh),
+            None => self.core.gfx = Some(Renderer::new(make, dw, dh)),
         }
-        let s = window.scale_factor() as f32;
+        let s = self.density * self.scale;
         if !self.shown || self.core.ppp != s {
             self.core.ppp = s;
             self.core.gestures = crate::input::GestureRecognizer::new(s);
         }
-        println!("[android] window {}x{} ppp={s}", size.width, size.height);
+        println!("[android] window {}x{} drawable {dw}x{dh} ppp={s}", size.width, size.height);
         self.window = Some(window.clone());
         self.update_safe();
         immersive(&self.app);
@@ -429,6 +469,7 @@ impl ApplicationHandler for Host {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.benching && self.window.is_some() {
+            self.apply_scale();
             self.update_safe();
             self.core.tick();
             event_loop.set_control_flow(ControlFlow::Poll);
@@ -436,7 +477,15 @@ impl ApplicationHandler for Host {
         }
         match self.next_frame {
             Some(t) if t > Instant::now() => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
-            _ => event_loop.set_control_flow(ControlFlow::Wait),
+            Some(_) => {
+                // Already due: draw now, or the loop would wait for an event that never comes.
+                self.next_frame = None;
+                event_loop.set_control_flow(ControlFlow::Wait);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 
@@ -444,18 +493,23 @@ impl ApplicationHandler for Host {
         let g = &mut self.core.gestures;
         match event {
             WindowEvent::Resized(s) => {
+                let (dw, dh) = self.drawable(s.width, s.height);
                 if let Some(gfx) = self.core.gfx.as_mut() {
-                    gfx.resize(s.width, s.height);
+                    gfx.resize(dw, dh);
                 }
                 self.update_safe();
             }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self.core.ppp = scale_factor as f32,
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.density = scale_factor as f32;
+                self.core.ppp = self.density * self.scale;
+            }
             WindowEvent::Focused(false) => self.core.keyboard.release_all(),
             WindowEvent::RedrawRequested if self.benching => {}
             WindowEvent::RedrawRequested => {
                 if self.window.is_none() {
                     return;
                 }
+                self.apply_scale();
                 self.update_safe();
                 let start = Instant::now();
                 self.core.tick();
@@ -470,7 +524,9 @@ impl ApplicationHandler for Host {
                 }
             }
             WindowEvent::Touch(t) => {
-                let p = V2::new(t.location.x as f32, t.location.y as f32);
+                // Window pixels to drawable pixels.
+                let k = self.scale;
+                let p = V2::new(t.location.x as f32 * k, t.location.y as f32 * k);
                 match t.phase {
                     TouchPhase::Started => g.touch_down(t.id, p),
                     TouchPhase::Moved => g.touch_move(t.id, p),
@@ -541,6 +597,8 @@ pub fn run<G: Game>(_title: &str, game: G) {
         benching: crate::platform::engine_env("BENCH").is_some(),
         capturing: crate::platform::engine_env("CAPTURE").is_some(),
         next_frame: None,
+        scale: 1.0,
+        density: 2.0,
     };
     if let Err(e) = event_loop.run_app(&mut host) {
         eprintln!("[android] event loop ended: {e}");

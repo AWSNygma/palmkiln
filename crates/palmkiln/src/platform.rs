@@ -139,7 +139,7 @@ static SCREEN_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// image up to the screen. 0.67 on a 3x iPhone draws at 2x: 56% fewer pixels to fill,
 /// for a slightly softer picture. Takes effect on the next frame; `Ctx::screen`, `ppp`,
 /// touch positions and the safe area all follow, so layouts in `ppp` units are unchanged.
-/// Starts at `<prefix>_SCREEN_SCALE` if set. iOS only; the Mac host always draws at 1.
+/// Starts at `<prefix>_SCREEN_SCALE` if set. iOS and Android; the Mac host always draws at 1.
 /// (`Renderer::set_scene_scale` scales only the 3D scene.)
 pub fn set_screen_scale(scale: f32) {
     let s = if scale.is_finite() { scale.clamp(0.25, 1.0) } else { 1.0 };
