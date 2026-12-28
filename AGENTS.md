@@ -69,6 +69,7 @@ A change isn't done until you have seen it work.
 - **Style:** follow the file you're in. Don't run `cargo fmt` over the whole tree; some files keep long lines on purpose.
 - **Secrets:** never commit a Team ID (`DEVELOPMENT_TEAM`), passwords, tokens or signing material. `project.yml` ships with `DEVELOPMENT_TEAM: ""`.
 - **Docs:** update `README.md` (module table, flags) and `CHANGELOG.md` with any change in behaviour.
+- **Improvements log:** when you solve a real technical challenge (a performance problem, a platform surprise, a design decision with trade-offs), add an entry to `improvements/` as described in `improvements/README.md`: the problem in numbers, the options, the decision and who made it, the result. `CHANGELOG.md` says what changed; the log says why.
 
 ## Adding an engine flag
 
