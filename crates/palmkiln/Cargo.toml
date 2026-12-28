@@ -97,6 +97,14 @@ winit.workspace = true
 objc2 = "0.6.5"
 block2 = "0.6.2"
 
+# Android host (winit over NativeActivity): Vulkan instead of Metal, the NDK for logging,
+# the activity's paths and intent extras.
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { workspace = true, features = ["vulkan"] }
+winit = { workspace = true, features = ["android-native-activity"] }
+jni = "0.22"
+libc = "0.2"
+
 # Native iOS host (UIScene lifecycle, CADisplayLink, raw touches).
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6.5"

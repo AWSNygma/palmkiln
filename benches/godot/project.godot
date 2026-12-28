@@ -9,7 +9,10 @@ window/size/viewport_width=1920
 window/size/viewport_height=1080
 window/vsync/vsync_mode=0
 window/dpi/allow_hidpi=false
+# Android: sensor landscape.
+window/handheld/orientation=4
 
 [rendering]
 renderer/rendering_method="mobile"
 anti_aliasing/quality/msaa_3d=2
+textures/vram_compression/import_etc2_astc=true

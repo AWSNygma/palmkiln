@@ -102,3 +102,5 @@ fn main() {
     let game = Bench2d { tex: None, birds: Vec::new(), waves: num("WAVES", 50), per_wave: num("PER_WAVE", 1000), rng: 0x9e37_79b9_7f4a_7c15 };
     palmkiln::run("Palmkiln bench2d", game);
 }
+
+palmkiln::android_main!(main);

@@ -208,6 +208,9 @@ pub fn run() {
     palmkiln::run("Hello", Hello::new());
 }
 
+// Android: `scripts/android.sh` builds this library as the app.
+palmkiln::android_main!(run);
+
 /// Entry point for the Xcode project (`ios/main.m`).
 #[no_mangle]
 pub extern "C" fn hello_main() {

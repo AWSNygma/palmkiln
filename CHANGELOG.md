@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Android host
+
+Nothing an iOS or Mac game has to change: the Vulkan backend, winit's Android support, `jni` and `libc` are Android-only dependencies, and the Mac and iOS code paths are the same as before. One behaviour change on Android only: `store` no longer uses the stand-in store there unless `PK_STORE` is set (purchases fail with "no store on this platform"), so an Android build can't hand out unlocks.
+
+- `palmkiln::android_main!(main)`: the Android entry point beside a game's `main`; nothing elsewhere. `palmkiln::run` on Android runs the game in a winit `NativeActivity` window drawn with Vulkan (module `android`, `android::app()` for NDK or JNI code).
+- Touch, immersive full screen with `Ctx::safe` from the system bars and cutout, suspend and resume (the surface is dropped and remade; textures stay), Back as Escape, hardware keyboards (`Ctx::keys` only with `set_ios_legacy_keys`, as on iOS), low-memory warnings, `set_keep_awake`, `preferred_languages` from the device, `haptic` and `haptics::play` as vibrations (`haptics::supported` is true), audio through AAudio with silence while in the background.
+- Engine flags come from `palmkiln.env` in the app's external files folder (read and deleted at launch); stdout and stderr go to logcat (tag `palmkiln`); saves in the app's files folder; APK assets copied there once per install.
+- `scripts/android.sh` (build, package with aapt2, sign, install, run, pull captures; no Gradle), `scripts/android_env.sh`, `scripts/compare_engines_android.sh`, `benches/bevy_android.sh`, `benches/godot_android.sh`; the Godot bench reads its arguments from the same file on Android and bounces off the real window size (1920x1080 on the Mac, as before). CI runs clippy for Android and links `hello` as an Android library.
+- The winit key mapping moved from `app.rs` to `keymap.rs`, shared by the Mac and Android hosts.
+
 ### Streaming music, fallback fonts and shaping, compressed sprites, memory warnings, crash reports, hot reload, MCP server
 
 Nothing a game has to change. `Game::memory_warning` is a new trait method with a default. `model::TextureData`, `TexelFormat`, `srgb_to_linear` and `linear_to_srgb` now live in `ktx2` and are re-exported from `model` as before; `TextureCaps` moved from `pbr_gpu` to `ktx2` (still `palmkiln::TextureCaps`).

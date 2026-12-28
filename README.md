@@ -2,12 +2,12 @@
 
 **An agent-first engine for mobile games, written in Rust.**
 
-Palmkiln is a small engine for iPhone and iPad games: a wgpu (Metal) sprite renderer, optional 3D renderers (instanced low-poly meshes; or physically based glTF models with skinning, morph targets, animation, image-based light, bloom and tone mapping), a native UIKit host, touch gestures, audio and procedural music, iCloud saves, Game Center and haptics. You develop on the Mac, where the same game runs in a window with the mouse acting as a finger.
+Palmkiln is a small engine for iPhone and iPad games, which also runs on Android phones: a wgpu (Metal, or Vulkan on Android) sprite renderer, optional 3D renderers (instanced low-poly meshes; or physically based glTF models with skinning, morph targets, animation, image-based light, bloom and tone mapping), a native UIKit host, touch gestures, audio and procedural music, iCloud saves, Game Center and haptics. You develop on the Mac, where the same game runs in a window with the mouse acting as a finger.
 
 It is built to be worked on by coding agents as well as people:
 
 - **An agent can check its own work.** `PK_CAPTURE` renders a chosen frame offscreen to a PNG and exits, on a fixed 60 Hz clock so the same frame number always shows the same picture. Agents look at the image instead of guessing.
-- **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen).
+- **Nothing needs Xcode's GUI.** `scripts/ios_sim.sh` builds, installs and launches on any simulator from the command line, forwarding every `PK_*` flag. Xcode projects come from a text file (XcodeGen). `scripts/android.sh` does the same on a USB-connected Android phone, with no Gradle or Android Studio, and brings captures back.
 - **An agent can play the game and read its state.** `PK_INPUT` replays taps, drags, pinches and keys on the fixed clock; the game names its buttons with `frame.target`, so scripts tap them by name; `PK_DUMP` writes the frame's targets, text and counts plus the game's own state (`Game::inspect`) as JSON; `PK_CONTROL=stdin` drives a running game command by command (step, tap, capture, dump). See [Driving a game](#driving-a-game).
 - **Captures need no window.** `PK_HEADLESS=1` with `PK_CAPTURE` runs the game with no window, display or event loop and writes the same PNG a windowed capture would, so agents can capture while the Mac is in use or locked.
 - **Runs are isolated by flags.** `PK_MUTE` (no audio device), `PK_DATA_DIR` (a separate save folder), `PK_CLOUD_DIR` (iCloud as a plain folder, so two dev hosts can test sync) and `PK_CAPTURE_ISOLATE` (ignore stray mouse input during a capture).
@@ -107,7 +107,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `core` | `Game` trait (`init`, `frame`, `suspend` once per trip to the background, `resume`, `memory_warning`, `inspect`) and `Ctx`: renderer, screen size, points-to-pixels, safe-area insets, frame time, gestures, raw touches (every finger down), twist, keys, keyboard and mouse (Mac) |
 | `sprite` | `Frame`: layers of 32-byte instanced quads, each layer one draw call with its texture, camera (`Cam::World` or `Cam::Ui`), optional clip rectangle (`set_clip`) and material (`set_material`: blend mode, custom shader, parameters); nine-slice panels |
 | `fx2d`, `post2d` | Sprite blend modes (alpha, add, multiply, screen) and custom WGSL sprite shaders; 2D lights (point and spot, up to 255) with hard shadows from occluder segments; bloom, exposure, contrast, saturation, tint and vignette on the world, with the HUD drawn after `end_world` untouched |
-| `gfx` | wgpu renderer (Metal only), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
+| `gfx` | wgpu renderer (Metal; Vulkan on Android), textures (linear, nearest, mipmapped), per-frame uploads through a reused staging belt, offscreen capture to PNG |
 | `terrain` | Height-blended splat terrain drawn under the sprite layers |
 | `gfx3d` (feature `3d`) | 3D scene under the terrain and sprites: instanced vertex-coloured meshes, one sun with a shadow map, sky/ground ambient light, haze, billboard effects (smoke, dust, tracers, ground strokes), 4x MSAA HDR, render scale, replaceable shaders |
 | `mesh` (feature `3d`) | `MeshBuilder` (boxes, cylinders, spikes, polygons, transforms), `MeshData`, GLB loading with textures baked into vertex colours (feature `gltf`) |
@@ -144,6 +144,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `cloud` | iCloud key-value store and documents with ordered background writes; a plain folder on the Mac |
 | `platform` | `configure`, data directory, atomic writes, low-memory warnings (`simulate_memory_warning` to test them), MetricKit crash and hang reports saved as JSON (`start_diagnostics`, `diagnostics`), haptics (with an on/off setting), preferred frame rate (up to 120 on ProMotion), keep the screen awake, the App Store rating prompt, the share sheet, the clipboard, accessibility settings (Reduce Motion, text size, contrast, bold text, VoiceOver), screen scale, Mac window size, Low Power Mode and thermal state, open URL, device kind, Game Center (sign-in, achievements, leaderboards, dashboard) |
 | `ios` | Native UIKit host: UIScene lifecycle, `CADisplayLink` pacing (frame `dt` from its display times), multi-touch, exact safe areas, hidden home indicator, deferred edge gestures, Ambient audio session restored after interruptions, hardware keyboards, the on-screen keyboard and its height, VoiceOver elements for named targets |
+| `android` | Android host (winit over NativeActivity, Vulkan): multi-touch, immersive full screen with the safe area from the system bars and cutout, the window dropped and remade around the background (textures kept), Back as Escape, hardware keyboards, silent audio in the background, low-memory warnings, keep-awake, the device language, vibration for `haptic` and patterns; engine flags from a file the scripts push, output to logcat |
 | `app` | macOS dev host (winit): mouse as touch, full keyboard, wheel and right button, trackpad pinch and rotation, device emulation (`PK_DEVICE`), headless captures (`PK_HEADLESS`), 10 fps while the window is covered, timer pacing below 60 fps |
 
 ### A frame
@@ -639,10 +640,42 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 
 iCloud and Game Center need their capabilities on your App ID and an entitlements file; without them those calls do nothing.
 
+## Android
+
+The same game runs on Android phones (arm64, Vulkan, Android 8 or later). Add one line beside `main`, which still calls `palmkiln::run`:
+
+```rust
+fn main() {
+    palmkiln::configure(Config { data_dir_name: "MyGame", env_prefix: "PK" });
+    palmkiln::run("My Game", MyGame::new());
+}
+
+palmkiln::android_main!(main);   // nothing on other platforms
+```
+
+`scripts/android.sh` builds the game as a library (`cdylib`), packages it as an APK with the SDK's own tools (no Gradle, no Java code: the activity is Android's `NativeActivity`), signs it with the debug key, installs it on the phone `adb` sees and starts it:
+
+```sh
+scripts/android.sh                                                # examples/hello
+EXAMPLE=scene3d scripts/android.sh                                # an example of the palmkiln crate
+PK_CAPTURE=shot.png PK_CAPTURE_FRAME=30,90 PK_DUMP=shot.json scripts/android.sh   # PNGs and dumps into /tmp/android-hello
+EXAMPLE=bench2d PK_BENCH=8 WAVES=10 scripts/android.sh            # waits for the [bench] line
+ASSETS=assets scripts/android.sh                                  # ship a folder as the APK's assets
+```
+
+- **Flags:** Android apps have no environment, so the script writes every `PK_*` variable (and the names in `PASS`) to `palmkiln.env` in the app's external files folder; the host reads it at launch, sets them as environment variables and deletes it. The working folder is that external folder (`/sdcard/Android/data/<package>/files`), so a relative `PK_CAPTURE` path lands where `adb pull` can read it.
+- **Output:** stdout and stderr go to logcat with the tag `palmkiln` (`adb logcat -s palmkiln`), panics included.
+- **Saves and assets:** `platform::data_dir` is in the app's private files folder. The APK's `assets/` folder is copied there once per install (from the list `scripts/android.sh` writes), so `assets::asset_path` and `read_asset` work as on iOS.
+- **Screen:** landscape, full screen with the system bars hidden until swiped in; `ctx.safe` is the part the bars and the camera cutout leave. `ppp` is the screen's density (2.8125 on a Galaxy A14).
+- **What isn't there yet:** purchases (Google Play Billing needs Java; `store` fails purchases unless `PK_STORE` is set), notifications, HTTP, the share sheet and clipboard, controllers, motion, video, iCloud and Game Center do nothing or report failure; the on-screen keyboard doesn't open. The screen scale (`set_screen_scale`) is iOS only. Releases for Google Play need a release key and an AAB, which the script doesn't make.
+
+`scripts/android_env.sh` finds the SDK, the NDK and Java (Homebrew's `android-commandlinetools`, NDK 28 and `openjdk@17` by default; set `ANDROID_HOME`, `ANDROID_NDK_HOME` or `JAVA_HOME` otherwise).
+
 ## Requirements
 
 - macOS with Xcode and the iOS SDK. Built and tested with Rust 1.98, Xcode 27.2 and XcodeGen 2.46.
-- iOS 16 or later. Only the Metal backend is compiled in, so the engine doesn't build for Android, Windows or Linux yet.
+- iOS 16 or later, or Android 8 (API 26) or later on arm64 with Vulkan. Only the Metal and Vulkan backends are compiled in, each for its own platform, so the engine doesn't build for Windows or Linux yet.
+- For Android: the Android SDK command-line tools with `platforms;android-35`, `build-tools;35.0.0` and the NDK (`brew install --cask android-commandlinetools`, then `sdkmanager`), Java 17 (`brew install openjdk@17`), `rustup target add aarch64-linux-android` and `adb` (`brew install --cask android-platform-tools`).
 
 ## Status
 

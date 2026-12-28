@@ -152,3 +152,5 @@ fn main() {
     ];
     palmkiln::run("Palmkiln lights", Demo { art: None, cam: Camera2D::new(V2::new(640.0, 360.0), 1.0), walls, torches: Vec::new(), t: 0.0 });
 }
+
+palmkiln::android_main!(main);

@@ -1,6 +1,7 @@
 //! Haptic patterns through Core Haptics (iPhone): taps and buzzes at chosen times, strengths
-//! and sharpness, beyond the six fixed `platform::haptic` effects. Nothing on the Mac, the
-//! simulator, iPads, or after `platform::set_haptics(false)`.
+//! and sharpness, beyond the six fixed `platform::haptic` effects. Android plays them as a
+//! vibration waveform (strength only; Android vibrators have no sharpness). Nothing on the
+//! Mac, the simulator, iPads, or after `platform::set_haptics(false)`.
 //!
 //! ```ignore
 //! haptics::play(&Pattern::heartbeat());
@@ -70,15 +71,62 @@ pub fn play(p: &Pattern) {
     if crate::platform::haptics() && !p.events.is_empty() {
         ios::play(p);
     }
+    #[cfg(target_os = "android")]
+    if crate::platform::haptics() && !p.events.is_empty() {
+        crate::android::play_pattern(p);
+    }
     let _ = p;
 }
 
-/// The device can play patterns (iPhone 8 and later).
+/// The device can play patterns (iPhone 8 and later, Android phones).
 pub fn supported() -> bool {
     #[cfg(target_os = "ios")]
     return ios::supported();
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(target_os = "android")]
+    return true;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     false
+}
+
+/// Milliseconds a tap lasts as a vibration (Android has no transient events).
+const TAP_MS: i64 = 12;
+
+/// A pattern as Android's `VibrationEffect.createWaveform` takes it: segment lengths in
+/// milliseconds and an amplitude (0 off, 1..255) for each. Where events overlap the
+/// stronger wins. At most 10 seconds.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn waveform(p: &Pattern) -> (Vec<i64>, Vec<i32>) {
+    const STEP: i64 = 4;
+    let end = p
+        .events
+        .iter()
+        .map(|e| (e.time.max(0.0) * 1000.0) as i64 + if e.duration > 0.0 { (e.duration * 1000.0) as i64 } else { TAP_MS })
+        .max()
+        .unwrap_or(0)
+        .min(10_000);
+    let (mut t, mut a) = (Vec::new(), Vec::new());
+    let mut ms = 0;
+    while ms < end {
+        let amp = p
+            .events
+            .iter()
+            .filter(|e| {
+                let s = (e.time.max(0.0) * 1000.0) as i64;
+                let len = if e.duration > 0.0 { (e.duration * 1000.0) as i64 } else { TAP_MS };
+                ms >= s && ms < s + len
+            })
+            .map(|e| (e.intensity.clamp(0.0, 1.0) * 255.0).round() as i32)
+            .max()
+            .unwrap_or(0);
+        if a.last() == Some(&amp) {
+            *t.last_mut().unwrap() += STEP.min(end - ms);
+        } else {
+            t.push(STEP.min(end - ms));
+            a.push(amp);
+        }
+        ms += STEP;
+    }
+    (t, a)
 }
 
 #[cfg(target_os = "ios")]
@@ -160,6 +208,19 @@ mod ios {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_has_taps_gaps_and_the_stronger_overlap() {
+        let (t, a) = waveform(&Pattern::heartbeat());
+        assert_eq!(a, [255, 0, 153]);
+        assert_eq!(t.iter().sum::<i64>(), 180 + TAP_MS);
+        assert_eq!(t[0], TAP_MS);
+        let (t, a) = waveform(&Pattern::new().buzz(0.0, 0.1, 0.3, 0.0).tap(0.02, 1.0, 1.0));
+        assert_eq!(a, [77, 255, 77]);
+        assert_eq!(t, [20, TAP_MS, 100 - 20 - TAP_MS]);
+        assert_eq!(waveform(&Pattern::new()), (vec![], vec![]));
+        assert_eq!(waveform(&Pattern::rumble(60.0, 0.5)).0.iter().sum::<i64>(), 10_000);
+    }
 
     #[test]
     fn patterns_build_and_measure() {

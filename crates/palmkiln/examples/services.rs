@@ -148,3 +148,5 @@ fn main() {
     palmkiln::configure(Config { data_dir_name: "PalmkilnServices", env_prefix: "PK" });
     palmkiln::run("Palmkiln services", Demo { theme: None, font: None, ui: UiState::default(), log: Vec::new(), coins: 0, request: None });
 }
+
+palmkiln::android_main!(main);

@@ -159,3 +159,5 @@ fn main() {
     let lod = std::env::var("SCENE3D_LOD").is_ok_and(|v| v == "1");
     palmkiln::run("Palmkiln 3D", Scene3d { art: None, t: 0.0, yaw: 0.9, pitch: 0.55, dist: 34.0, count, lod });
 }
+
+palmkiln::android_main!(main);

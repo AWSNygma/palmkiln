@@ -15,7 +15,8 @@
 //! Consumables (coins) are only reported: the game adds them to its own save, then calls
 //! [`finish`]. Until it does, StoreKit keeps the purchase and delivers it again at the next
 //! launch, so coins are never lost to a crash between paying and saving. iOS uses StoreKit's original API (`SKPaymentQueue`), which Objective-C can call;
-//! StoreKit 2 is Swift-only. On the Mac, and on iOS with `PK_STORE=fake` (the simulator has
+//! StoreKit 2 is Swift-only. Android has no store yet: purchases fail with "no store on this
+//! platform". On the Mac, and on iOS and Android with `PK_STORE=fake` (the simulator has
 //! no products without an Xcode StoreKit configuration), a stand-in store sells every
 //! product at once; `PK_STORE=fail` makes purchases fail and `PK_STORE=cancel` cancels them.
 //! The stand-in store keeps its unlocks in `store-fake.txt`, apart from real ones.
@@ -128,7 +129,9 @@ pub(crate) fn is_consumable(id: &str) -> bool {
 
 fn fake() -> Option<String> {
     let v = crate::platform::engine_env("STORE");
-    if cfg!(target_os = "ios") {
+    // Android has no store yet (Google Play Billing is a Java library): the stand-in only
+    // with `PK_STORE`, as on iOS, so an Android build never hands out purchases.
+    if cfg!(any(target_os = "ios", target_os = "android")) {
         v
     } else {
         Some(v.unwrap_or_else(|| "fake".into()))
@@ -189,6 +192,8 @@ pub fn buy(id: &str) {
         None => {
             #[cfg(target_os = "ios")]
             ios::buy(id);
+            #[cfg(not(target_os = "ios"))]
+            report(StoreEvent::Failed(id.to_string(), "no store on this platform".into()));
         }
     }
 }
@@ -207,6 +212,8 @@ pub fn restore() {
         None => {
             #[cfg(target_os = "ios")]
             ios::restore();
+            #[cfg(not(target_os = "ios"))]
+            report(StoreEvent::RestoreFinished);
         }
     }
 }

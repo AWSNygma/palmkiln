@@ -13,6 +13,8 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 - `crates/palmkiln/examples/model_viewer.rs`: the PBR example (feature `pbr`). `pbr.wgsl` (meshes, shadows, quads), `pbr_post.wgsl` (bloom, finish) and `pbr_env.wgsl` (environment prefilter) are its shaders; `pbr.rs` is the scene API, `pbr_gpu.rs` the renderer.
 - `examples/hello/`: a complete game plus its iOS project (`ios/`), the template for new games.
 - `scripts/ios_sim.sh`: build, install and launch an example on a simulator.
+- `scripts/android.sh`: build an example as an APK, install it on the USB-connected Android phone and run it (flags pushed as `palmkiln.env`, captures pulled back). `scripts/android_env.sh` sets up the SDK, NDK and linker; `src/android.rs` is the host.
+- `scripts/compare_engines_android.sh`, `benches/bevy_android.sh`, `benches/godot_android.sh`: the engine comparison on the phone.
 - `scripts/check_deadwall.sh`: Deadwall's tests and iOS build against this engine (needs `~/swarmfall`).
 - `scripts/palmkiln_mcp.py`: an MCP server over live control, for agents that speak MCP (Python standard library).
 
@@ -27,6 +29,8 @@ IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --release -p palmkiln -p hello --ta
 cargo run --release -p hello                           # run on the Mac
 scripts/ios_sim.sh "iPhone 17"                         # run in the iOS Simulator
 IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release -p hello --lib --target aarch64-apple-ios   # device build links
+source scripts/android_env.sh && cargo clippy --release -p palmkiln -p hello --target aarch64-linux-android -- -D warnings   # the Android host
+scripts/android.sh                                     # run on the Android phone (adb devices must list it)
 ```
 
 Use `PK_MUTE=1` for every automated run, so nothing opens an audio device.
@@ -52,6 +56,7 @@ A change isn't done until you have seen it work.
 - **Services:** `PK_HEADLESS=1 PK_INPUT=script.txt ... cargo run --release -p palmkiln --example services` taps each button by name (`tap buy_full`, `tap notify`); the stand-in store, `notify::pending()` and the logged share make them scriptable on the Mac. Its Copy button writes the Mac's real clipboard. In the simulator (`PK_STORE=fake`) the share sheet and the notification prompt appear in screenshots and HTTP reaches the network.
 - **MCP server:** pipe JSON-RPC lines into `python3 scripts/palmkiln_mcp.py` (`initialize`, then `tools/call` with `launch` `{"command": "target/release/hello"}`, `step`, `capture`, `quit`) and check each reply; a capture comes back as a base64 PNG.
 - **Memory warnings:** the script command `memory` or `platform::simulate_memory_warning()` delivers one on the Mac; `core::tests` checks it reaches `Game::memory_warning`.
+- **Android:** `PK_CAPTURE=shot.png PK_CAPTURE_FRAME=60 PK_DUMP=shot.json PK_MUTE=1 EXAMPLE=scene3d scripts/android.sh` captures on the phone and pulls the PNG and JSON into `/tmp/android-scene3d/`; `adb exec-out screencap -p > /tmp/x.png` screenshots a live run, `adb shell input tap X Y` taps it (screen pixels: the app's x starts after the cutout, 65 px on the Galaxy A14), `adb shell input keyevent KEYCODE_HOME` and launching again test suspend and resume. Output is in `adb logcat -s palmkiln`. Benchmarks: `EXAMPLE=bench2d PK_BENCH=8 WAVES=10 scripts/android.sh`; keep the phone plugged in, unlocked and cool, and say they're phone numbers. `dumpsys vibrator_manager` lists recent vibrations. Godot's export restarts the adb server, which ends a running `scrcpy`.
 - **Device-only behaviour** (haptics and haptic patterns, Game Center, iCloud, real purchases, notifications arriving, VoiceOver, thermal state, MetricKit reports, real memory warnings, Core Motion tilt) can't be checked in CI or the simulator. Say so when you report.
 
 ## Rules
@@ -62,7 +67,7 @@ A change isn't done until you have seen it work.
 - **Objective-C class names** (`PKAppDelegate`, `PKSceneDelegate`, ...) are referenced from each game's `Info.plist`. Renaming one breaks every game's launch.
 - **Main thread on iOS.** UIKit calls must run on the main thread. Callbacks that may arrive on another thread (audio interruptions, iCloud notifications) only set a flag that the next frame reads.
 - **No allocation in the audio callback.** The mixer pre-allocates its voices and mixes on the stack; commands it handles there (`Play`, ...) must not allocate or free either. Freeing counts: the command channel is bounded (`sync_channel`) because an unbounded `mpsc` channel frees on the receiving side. Allocation tests must send commands at a game's rate (dozens a callback), not one or two.
-- **Metal only.** Don't add wgpu backends or platform crates without asking; app size and build time matter.
+- **Metal on Apple platforms, Vulkan on Android, nothing else.** Each backend is compiled only for its own target (the Vulkan feature is an Android-only dependency), so iOS and Mac builds don't grow. Don't add backends or platform crates without asking; app size and build time matter.
 - **Features stay optional.** 3D, PNG and glTF are behind cargo features; a game without them must build and draw exactly as before (check with Deadwall-style 2D captures).
 - **3D layouts are shared with Dustline.** `Vertex3` (36 bytes), `Instance` (80), `Fx` (52), the scene uniform and the shader bindings match Dustline's shaders (`gfx3d::tests::layouts_match_dustline`). Change them only with a CHANGELOG note.
 - **Keep it small.** No editor, no ECS, no scripting layer. Games own their simulation; the engine draws, plays sound and talks to the OS.

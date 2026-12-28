@@ -283,3 +283,5 @@ fn main() {
     palmkiln::configure(Config { data_dir_name: "PalmkilnTextAudio", env_prefix: "PK" });
     palmkiln::run("Palmkiln text and audio", Demo::new());
 }
+
+palmkiln::android_main!(main);

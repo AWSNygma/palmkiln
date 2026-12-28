@@ -130,3 +130,5 @@ fn main() {
         Demo { theme: None, font: None, ui: UiState::default(), music: true, haptics: false, volume: 0.7, name: String::new(), difficulty: 1, saves: Vec::new(), selected: None, plays: 0 },
     );
 }
+
+palmkiln::android_main!(main);

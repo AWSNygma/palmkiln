@@ -493,3 +493,5 @@ fn main() {
     };
     palmkiln::run("Palmkiln model viewer", viewer);
 }
+
+palmkiln::android_main!(main);

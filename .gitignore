@@ -3,3 +3,5 @@
 **/ios/build/
 **/ios/*.xcodeproj/
 .DS_Store
+benches/godot/.godot/
+benches/godot/*.uid

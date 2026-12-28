@@ -110,3 +110,5 @@ fn main() {
     };
     palmkiln::run("Palmkiln bench3d", game);
 }
+
+palmkiln::android_main!(main);

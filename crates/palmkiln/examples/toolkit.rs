@@ -228,3 +228,5 @@ fn main() {
     };
     palmkiln::run("Palmkiln toolkit", game);
 }
+
+palmkiln::android_main!(main);

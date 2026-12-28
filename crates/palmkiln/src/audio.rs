@@ -577,10 +577,15 @@ pub struct Audio {
     reverbs: Mutex<[bool; 4]>,
     meter: Arc<Meter>,
     rate: u32,
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     stream: Option<cpal::Stream>,
     pub enabled: bool,
 }
+
+/// Set by the Android host while the app is off screen: Android keeps the process and its
+/// audio stream running in the background, so the callback writes silence until it's back.
+/// (iOS suspends the app instead.)
+pub(crate) static BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Audio {
     /// Start output. Falls back to a silent no-op if there's no device, or when
@@ -612,7 +617,7 @@ impl Audio {
                     reverbs: Mutex::new([false; 4]),
                     meter: Arc::new(Meter::default()),
                     rate: 48_000,
-                    #[cfg(any(target_os = "ios", target_os = "macos"))]
+                    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
                     stream: None,
                     enabled: false,
                 }
@@ -620,7 +625,7 @@ impl Audio {
         }
     }
 
-    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
     fn start(bank: Bank, music: MusicSource) -> Result<Audio, String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         let host = cpal::default_host();
@@ -637,7 +642,18 @@ impl Audio {
         let err = |e| eprintln!("[audio] stream error: {e}");
         let stream = match format {
             cpal::SampleFormat::F32 => device
-                .build_output_stream(config, move |out: &mut [f32], _| mixer.render(out, channels), err, None)
+                .build_output_stream(
+                    config,
+                    move |out: &mut [f32], _| {
+                        if BACKGROUND.load(std::sync::atomic::Ordering::Relaxed) {
+                            out.fill(0.0);
+                        } else {
+                            mixer.render(out, channels);
+                        }
+                    },
+                    err,
+                    None,
+                )
                 .map_err(|e| e.to_string())?,
             cpal::SampleFormat::I16 => {
                 // Sized up front so the callback never allocates (CoreAudio asks for a few
@@ -649,6 +665,10 @@ impl Audio {
                         move |out: &mut [i16], _| {
                             // In pieces the size of `scratch`, so a larger request than
                             // expected never makes the callback allocate.
+                            if BACKGROUND.load(std::sync::atomic::Ordering::Relaxed) {
+                                out.fill(0);
+                                return;
+                            }
                             for chunk in out.chunks_mut(scratch.len()) {
                                 let s = &mut scratch[..chunk.len()];
                                 mixer.render(s, channels);
@@ -679,7 +699,7 @@ impl Audio {
         })
     }
 
-    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
     fn start(_bank: Bank, _music: MusicSource) -> Result<Audio, String> {
         Err("unsupported platform".into())
     }
@@ -843,7 +863,7 @@ impl Audio {
 
     /// Pause/resume the hardware stream (backgrounding, interruptions).
     pub fn set_active(&self, active: bool) {
-        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         if let Some(s) = &self.stream {
             use cpal::traits::StreamTrait;
             let _ = if active { s.play() } else { s.pause() };
@@ -2168,7 +2188,7 @@ mod tests {
             reverbs: Mutex::new([false; 4]),
             meter: Arc::new(Meter::default()),
             rate: 48_000,
-            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
             stream: None,
             enabled: true,
         };

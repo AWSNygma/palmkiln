@@ -96,3 +96,5 @@ fn main() {
     palmkiln::configure(Config { data_dir_name: "PalmkilnPhysics", env_prefix: "PK" });
     palmkiln::run("Palmkiln physics", Demo { art: None, world: World::new(50.0), things: Vec::new(), step: FixedStep::new(60.0), cam: Camera2D::new(V2::new(640.0, 340.0), 1.0), n: 0 });
 }
+
+palmkiln::android_main!(main);

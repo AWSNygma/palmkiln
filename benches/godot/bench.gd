@@ -23,9 +23,18 @@ var frames := 0
 var measured := 0.0
 var worst := 0.0
 var rng := RandomNumberGenerator.new()
+var size := Vector2(1920, 1080)
 
 func _ready():
-	for a in OS.get_cmdline_user_args():
+	var args := OS.get_cmdline_user_args()
+	# Android has no command line: benches/godot_android.sh pushes GODOT_ARGS=... in a file.
+	var f := FileAccess.open("/storage/emulated/0/Android/data/com.palmkiln.godotbench/files/palmkiln.env", FileAccess.READ)
+	if f:
+		for line in f.get_as_text().split("\n"):
+			if line.begins_with("GODOT_ARGS="):
+				args = line.substr(11).strip_edges().split(" ", false)
+	size = get_viewport().get_visible_rect().size
+	for a in args:
 		var kv = a.split("=")
 		match kv[0]:
 			"mode": mode = kv[1]
@@ -51,7 +60,6 @@ func setup_2d():
 	var n := waves * per_wave
 	mm.instance_count = n
 	pos.resize(n); vel.resize(n); buf.resize(n * 12)
-	var size := Vector2(1920, 1080)
 	var i := 0
 	for wave in range(waves - 1, -1, -1):
 		var c := Color(rng.randf(), rng.randf(), rng.randf())
@@ -67,13 +75,13 @@ func setup_2d():
 	mi.multimesh = mm
 	mi.texture = tex
 	add_child(mi)
-	print("[godot2d] birds=", n)
+	print("[godot2d] birds=", n, " size=", size)
 
-func step(p: Vector2, v: Vector2, size: Vector2) -> Array:
+func step(p: Vector2, v: Vector2, sz: Vector2) -> Array:
 	p += v * DT
 	v.y += GRAVITY * DT
-	if (v.x > 0.0 and p.x + HALF > size.x) or (v.x <= 0.0 and p.x - HALF < 0.0): v.x = -v.x
-	if v.y > 0.0 and p.y + HALF > size.y: v.y = -v.y
+	if (v.x > 0.0 and p.x + HALF > sz.x) or (v.x <= 0.0 and p.x - HALF < 0.0): v.x = -v.x
+	if v.y > 0.0 and p.y + HALF > sz.y: v.y = -v.y
 	if p.y - HALF < 0.0 and v.y < 0.0: v.y = 0.0
 	return [p, v]
 
@@ -108,7 +116,6 @@ func _process(delta):
 	var t0 := Time.get_ticks_usec()
 	if mode == "2d":
 		var n := pos.size()
-		var size := Vector2(1920, 1080)
 		for i in n:
 			var p := pos[i]
 			var v := vel[i]

@@ -1,5 +1,5 @@
-# Every push and pull request: tests, clippy (warnings are errors), and iOS builds of the
-# engine and the example, all on macOS (only the Metal backend is compiled in).
+# Every push and pull request: tests, clippy (warnings are errors), and iOS and Android builds
+# of the engine and the example, all on macOS (Metal on Apple platforms, Vulkan on Android).
 name: CI
 
 on:
@@ -23,7 +23,7 @@ jobs:
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android
 
       - uses: actions/cache@v4
         with:
@@ -57,3 +57,9 @@ jobs:
           cargo build --release --locked -p palmkiln --example scene3d --features gltf --target aarch64-apple-ios-sim
           cargo build --release --locked -p palmkiln --example model_viewer --features pbr --target aarch64-apple-ios-sim
 
+
+      - name: Android host (clippy, and the example linked as an app library)
+        run: |
+          source scripts/android_env.sh
+          cargo clippy --release --locked -p palmkiln -p hello --target aarch64-linux-android -- -D warnings
+          cargo rustc --release --locked -p hello --lib --crate-type cdylib --target aarch64-linux-android

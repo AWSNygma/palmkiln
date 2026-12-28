@@ -21,10 +21,16 @@
 //! - `cloud`: iCloud key-value store and documents (a plain folder on the Mac).
 //! - `platform`: config, data directory, atomic writes, haptics, frame rate, power
 //!   state, environment flags, Game Center.
-//! - `core`: the platform-neutral frame loop; `app` (macOS) and `ios` (UIKit) host it.
+//! - `core`: the platform-neutral frame loop; `app` (macOS), `ios` (UIKit) and `android`
+//!   (NativeActivity) host it.
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod app;
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub mod android;
+#[cfg(not(target_os = "ios"))]
+mod keymap;
 #[cfg(target_os = "macos")]
 mod mac;
 pub mod anim2d;
@@ -89,8 +95,10 @@ pub mod i18n;
 #[cfg(feature = "text")]
 pub mod text;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use app::run;
+#[cfg(target_os = "android")]
+pub use android::run;
 pub use core::{Ctx, Game, Insets, Key};
 #[cfg(target_os = "ios")]
 pub use ios::run;
@@ -119,3 +127,18 @@ pub use ktx2::TextureCaps;
 /// The math crate the 3D API uses (feature `3d`).
 #[cfg(feature = "3d")]
 pub use glam;
+
+/// The Android entry point: `palmkiln::android_main!(main);` beside the game's `fn main()`
+/// (which calls `palmkiln::run`). Nothing on other platforms, so the same file builds as a
+/// Mac binary and, with `cargo rustc --crate-type cdylib`, as an Android library
+/// (`scripts/android.sh`).
+#[macro_export]
+macro_rules! android_main {
+    ($main:path) => {
+        #[cfg(target_os = "android")]
+        #[no_mangle]
+        extern "C" fn palmkiln_main() {
+            $main()
+        }
+    };
+}

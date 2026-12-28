@@ -91,6 +91,9 @@ pub struct Renderer {
     pub queue: wgpu::Queue,
     /// `None` for an offscreen renderer (`Renderer::offscreen`).
     surface: Option<wgpu::Surface<'static>>,
+    /// Kept to make a new surface when Android gives the app a new window (`set_surface`).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    instance: wgpu::Instance,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     /// Blend modes and custom sprite shaders (`Frame::set_material`).
@@ -402,6 +405,12 @@ struct Terrain {
     extension: Option<wgpu::Texture>,
 }
 
+/// Metal on Apple platforms, Vulkan on Android (the only backends compiled in).
+#[cfg(not(target_os = "android"))]
+pub(crate) const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
+#[cfg(target_os = "android")]
+pub(crate) const BACKENDS: wgpu::Backends = wgpu::Backends::VULKAN;
+
 impl Renderer {
     /// `make_surface` builds the platform surface (winit window on macOS,
     /// CAMetalLayer on iOS) from the instance.
@@ -419,7 +428,7 @@ impl Renderer {
 
     fn build(make_surface: Option<Box<dyn FnOnce(&wgpu::Instance) -> wgpu::Surface<'static> + '_>>, width: u32, height: u32) -> Renderer {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::METAL,
+            backends: BACKENDS,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let surface = make_surface.map(|f| f(&instance));
@@ -483,7 +492,7 @@ impl Renderer {
                 config.format = format;
                 config.present_mode = wgpu::PresentMode::Fifo;
                 // Benchmarks on the Mac measure throughput: present without waiting for the display.
-                if bench && cfg!(target_os = "macos") {
+                if bench && cfg!(any(target_os = "macos", target_os = "android")) {
                     config.present_mode = wgpu::PresentMode::AutoNoVsync;
                     println!("[bench] present {:?} of {:?}", config.present_mode, caps.present_modes);
                 }
@@ -682,6 +691,7 @@ impl Renderer {
             device,
             queue,
             surface,
+            instance,
             config,
             pipeline,
             fx,
@@ -725,6 +735,23 @@ impl Renderer {
         if let Some(s) = &self.surface {
             s.configure(&self.device, &self.config);
         }
+    }
+
+    /// Android: the window went away (the app left the screen). Frames drawn until
+    /// `set_surface` go nowhere; textures and pipelines stay.
+    #[cfg(target_os = "android")]
+    pub(crate) fn drop_surface(&mut self) {
+        self.surface = None;
+    }
+
+    /// Android: a new window after `drop_surface`, at this size, configured as before.
+    #[cfg(target_os = "android")]
+    pub(crate) fn set_surface(&mut self, make_surface: impl FnOnce(&wgpu::Instance) -> wgpu::Surface<'static>, width: u32, height: u32) {
+        let surface = make_surface(&self.instance);
+        self.config.width = width.max(1);
+        self.config.height = height.max(1);
+        surface.configure(&self.device, &self.config);
+        self.surface = Some(surface);
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1720,6 +1747,15 @@ impl Renderer {
         #[cfg(feature = "3d")]
         self.follow_gpu_budget();
         let Some(surface) = self.surface.as_ref().filter(|_| self.offscreen.is_none()) else {
+            if self.offscreen.is_none() {
+                // No window (Android between `drop_surface` and `set_surface`): skip.
+                self.queue.submit([enc.finish()]);
+                if let Some(t) = self.timer.as_mut() {
+                    t.current = None;
+                    t.submitted();
+                }
+                return false;
+            }
             self.render_offscreen(frame, enc);
             return true;
         };

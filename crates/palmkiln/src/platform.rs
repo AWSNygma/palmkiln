@@ -64,6 +64,7 @@ pub fn engine_env(name: &str) -> Option<String> {
 /// Per-app writable directory for saves and settings (created on demand).
 /// iOS: `<sandbox>/Library/Application Support/<data_dir_name>` (backed up by
 /// iCloud, never purged). macOS: `~/Library/Application Support/<data_dir_name>`.
+/// Android: `<app files>/<data_dir_name>` (`Context.getFilesDir()`, private to the app).
 pub fn data_dir() -> PathBuf {
     // Desktop only: `<prefix>_DATA_DIR` runs a second "device" with its own saves (cloud testing).
     #[cfg(not(target_os = "ios"))]
@@ -72,8 +73,13 @@ pub fn data_dir() -> PathBuf {
         let _ = std::fs::create_dir_all(&dir);
         return dir;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let dir = home.join("Library").join("Application Support").join(config().data_dir_name);
+    #[cfg(target_os = "android")]
+    let dir = crate::android::files_dir().join(config().data_dir_name);
+    #[cfg(not(target_os = "android"))]
+    let dir = {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        home.join("Library").join("Application Support").join(config().data_dir_name)
+    };
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -94,13 +100,15 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     std::fs::rename(&tmp, path)
 }
 
-/// Play a haptic (iPhone; nothing elsewhere, or after `set_haptics(false)`).
+/// Play a haptic (iPhone and Android phones; nothing elsewhere, or after `set_haptics(false)`).
 pub fn haptic(h: Haptic) {
     if !haptics() {
         return;
     }
     #[cfg(target_os = "ios")]
     crate::ios::haptic(h);
+    #[cfg(target_os = "android")]
+    crate::android::haptic(h);
     let _ = h;
 }
 
@@ -240,10 +248,12 @@ pub fn ios_legacy_keys() -> bool {
 }
 
 /// Keep the screen awake while the game runs (long levels, cutscenes, idle games). iOS
-/// only; off by default. Turn it off again in menus so the phone can sleep.
+/// and Android; off by default. Turn it off again in menus so the phone can sleep.
 pub fn set_keep_awake(on: bool) {
     #[cfg(target_os = "ios")]
     crate::ios::set_keep_awake(on);
+    #[cfg(target_os = "android")]
+    crate::android::set_keep_awake(on);
     let _ = on;
 }
 
@@ -282,7 +292,7 @@ pub(crate) fn set_keyboard_inset(px: f32) {
 
 /// The player's languages, most preferred first, as BCP 47 tags (`"en-GB"`, `"pt-BR"`).
 /// `PK_LANG=fr,en` overrides them (for captures of a translation). iOS and the Mac read
-/// the system's list; otherwise `LANG`, then `"en"`.
+/// the system's list, Android the device's language; otherwise `LANG`, then `"en"`.
 pub fn preferred_languages() -> Vec<String> {
     if let Some(v) = engine_env("LANG") {
         return v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
@@ -293,6 +303,10 @@ pub fn preferred_languages() -> Vec<String> {
         if !l.is_empty() {
             return l;
         }
+    }
+    #[cfg(target_os = "android")]
+    if let Some(l) = crate::android::language() {
+        return vec![l];
     }
     #[cfg(target_os = "macos")]
     {

@@ -34,6 +34,10 @@ fn find_asset_dir() -> PathBuf {
     if let Some(d) = crate::platform::engine_env("ASSETS") {
         return PathBuf::from(d);
     }
+    // Android: the APK's `assets/`, copied out once per install (`android::extract_assets`).
+    if cfg!(target_os = "android") {
+        return android_assets();
+    }
     let mut candidates = vec![exe_dir.join("assets"), exe_dir.join("../Resources/assets")];
     if let Ok(mut cwd) = std::env::current_dir() {
         loop {
@@ -44,6 +48,15 @@ fn find_asset_dir() -> PathBuf {
         }
     }
     candidates.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from("assets"))
+}
+
+#[cfg(target_os = "android")]
+fn android_assets() -> PathBuf {
+    crate::android::files_dir().join("assets")
+}
+#[cfg(not(target_os = "android"))]
+fn android_assets() -> PathBuf {
+    unreachable!()
 }
 
 /// `asset_dir()` joined with a relative path.
