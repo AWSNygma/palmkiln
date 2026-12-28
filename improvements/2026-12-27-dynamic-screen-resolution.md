@@ -124,9 +124,10 @@ clippy for the Mac, iOS and Android; Mac `hello` capture byte-identical to `main
   and `fast_down`), `Renderer::follow_screen_budget`.
 - `crates/palmkiln/src/android.rs`: the screen scale in the Android host (swapchain size,
   `ppp`, touches, safe area).
-- Deadwall's test build: `/tmp/deadwall-android/android/lib.rs` (throwaway; Deadwall's own
-  repository is unchanged), which calls `set_screen_gpu_budget(Some((25.0, 0.45)))` before
-  `swarmfall::run()`.
+- Deadwall's test build: `scripts/deadwall_android.sh` (branch `android`) makes a throwaway
+  clone of Deadwall, adds a small Android library that calls
+  `set_screen_gpu_budget(Some((25.0, 0.45)))` before `swarmfall::run()`, and installs it.
+  Deadwall's own repository is unchanged.
 - Docs: README "Android" and "Fill rate and screen scale", the flags table, CHANGELOG.
 
 ## Open
