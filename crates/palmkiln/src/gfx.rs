@@ -2524,6 +2524,66 @@ mod tests {
         assert_eq!(px(&again, 28, 16), px(&lit, 28, 16));
     }
 
+    /// Bloom spreads light past a bright cube's edge and adds nothing when off; a mirror
+    /// shows a cube standing on it upside down, through a game's own scene shader.
+    #[cfg(feature = "3d")]
+    #[test]
+    fn scene_bloom_and_mirror() {
+        use crate::gfx3d::{Mirror, Scene3DConfig};
+        use crate::mesh::{rgb, MeshBuilder, UNLIT};
+        use crate::sprite::Frame;
+        use glam::{Mat4, Vec3};
+        if !gpu() {
+            return;
+        }
+        // The default shader, with the floor (surface 1) showing the reflection.
+        const NEEDLE: &str = "    var base = i.color;";
+        let src = include_str!("scene.wgsl");
+        assert!(src.contains(NEEDLE));
+        let src = src.replace(NEEDLE, "    if (i.surface == 1u) { return vec4<f32>(textureSampleLevel(mirror_tex, tiled, i.clip.xy * g.mirror.zw, 0.0).rgb, 1.0); }\n    var base = i.color;");
+        let mut r = super::Renderer::offscreen(128, 128);
+        r.configure_3d(Scene3DConfig { scene_shader: Some(Box::leak(src.into_boxed_str())), ..Default::default() });
+        let mut mesh = |surface: u32, half: Vec3| {
+            let mut b = MeshBuilder::new();
+            b.surface = surface;
+            b.cube(Vec3::ZERO, half, rgb(0xffffff));
+            r.upload_mesh(&b.finish())
+        };
+        let (lamp, floor) = (mesh(UNLIT, Vec3::splat(0.5)), mesh(1, Vec3::new(20.0, 0.05, 20.0)));
+        let draw = |bloom: f32, mirror: Option<Mirror>| {
+            let mut f = Frame::default();
+            let s = &mut f.scene;
+            s.enabled = true;
+            s.shadow_strength = 0.0;
+            s.look(Vec3::new(0.0, 2.0, 10.0), Vec3::new(0.0, 0.0, 0.0), 0.8, 1.0);
+            s.bloom.intensity = bloom;
+            s.mirror = mirror;
+            // Green, from 1 to 2 above the floor, whose top is at 0.
+            s.draw(lamp, Mat4::from_translation(Vec3::Y * 1.5), [0.0, 1.0, 0.0, 0.0]);
+            s.draw(floor, Mat4::from_translation(Vec3::Y * -0.05), [1.0, 1.0, 1.0, 0.0]);
+            f
+        };
+        let at = |f: &Frame, im: &crate::image::Image, p: Vec3| {
+            let (x, y) = f.scene.to_screen(p, 128.0, 128.0).expect("on screen");
+            im.data[((y as u32 * im.w + x as u32) * 4 + 1) as usize]
+        };
+        let beside = Vec3::new(0.75, 1.5, 0.5);
+        let under = Vec3::new(0.0, -1.5, 0.5);
+        let f = draw(0.0, None);
+        let plain = r.capture_image(&f);
+        assert!(at(&f, &plain, Vec3::new(0.0, 1.5, 0.5)) > 200, "the lamp");
+        assert_eq!((at(&f, &plain, beside), at(&f, &plain, under)), (0, 0), "no glow, no reflection");
+        let f = draw(1.0, None);
+        let glow = r.capture_image(&f);
+        assert!(at(&f, &glow, beside) > 20, "glow beside the lamp: {}", at(&f, &glow, beside));
+        let f = draw(0.0, Some(Mirror::at(0.0)));
+        let im = r.capture_image(&f);
+        assert!(at(&f, &im, under) > 200, "reflected: {}", at(&f, &im, under));
+        assert_eq!(at(&f, &im, Vec3::new(0.0, -0.5, 0.5)), 0, "the gap under the lamp is reflected too");
+        // Turned off again, the picture is the first one, pixel for pixel.
+        assert_eq!(r.capture_image(&draw(0.0, None)).data, plain.data);
+    }
+
     /// ASTC and RGBA8 texture data become sprites: compressed where the GPU samples it,
     /// decoded on the CPU where it doesn't, the same picture either way.
     #[cfg(feature = "ktx2")]

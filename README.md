@@ -189,6 +189,12 @@ How a 3D frame is drawn:
 
 `Renderer::configure_3d(Scene3DConfig { .. })` sets the shadow map size (default 2048), MSAA (1 or 4), HDR precision and the shaders. A game can replace `scene.wgsl` and `finish.wgsl` with its own, keeping the bindings; two texture arrays (`set_scene_layers`, `load_scene_layer`) feed them. `set_scene_scale(0.4..1)` renders the scene below the screen's resolution while the HUD stays sharp.
 
+Three things are off until a scene sets them, and then cost only what they draw:
+
+- **Bloom.** `s.bloom = SceneBloom { intensity: 0.4, ..Default::default() }` spreads light brighter than `threshold` (linear) before tone mapping: the PBR renderer's downsample and upsample chain, at most 512 pixels high. A game's own finish shader reads it at binding 4 and the intensity at `g.bloom.x`.
+- **Mirror.** `s.mirror = Some(Mirror::at(0.0))` draws the scene a second time, reflected in the plane y = 0, at half resolution. The default shader doesn't show it; a game's own scene shader samples `mirror_tex` (binding 6) at `position.xy * g.mirror.zw` for wet streets, glass floors and water.
+- **Parameters.** `s.params` is eight `vec4`s for a game's own shaders (`g.params`).
+
 ### Large scenes
 
 - **Static instance groups.** `ctx.gfx.create_instance_group(mesh, &instances)` uploads many instances of one mesh once (forests, rocks, walls); `frame.scene.draw_group(id)` draws them each frame. They are kept on the GPU in spatial clusters of 64, and only clusters inside the view or the shadow area are drawn, so a frame costs nothing per instance on the CPU. 1.6 million cubes run at 436 fps on an M5 Max, against 65 fps drawn one by one ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)).

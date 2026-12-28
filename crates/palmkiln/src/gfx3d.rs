@@ -26,6 +26,12 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const DEFAULT_SHADOW_SIZE: u32 = 2048;
 const SCENE_SHADER: &str = include_str!("scene.wgsl");
 const FINISH_SHADER: &str = include_str!("finish.wgsl");
+/// The bloom chain's passes are the PBR renderer's (`fs_down_first`, `fs_down`, `fs_up`).
+const BLOOM_SHADER: &str = include_str!("pbr_post.wgsl");
+/// Tallest level of the bloom chain.
+const BLOOM_HEIGHT: u32 = 512;
+/// Game-defined `vec4`s in the scene uniform (`Scene::params`).
+pub const SCENE_PARAMS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MeshId(pub u32);
@@ -84,6 +90,54 @@ struct Globals {
     haze: [f32; 4],
     shadow: [f32; 4],
     projection: [f32; 4],
+    // Everything above is Dustline's layout; additions go at the end, so a shader that
+    // declares only the fields it knows keeps working.
+    /// Mirror plane height, 1 while drawing the reflection, 1 / target width and height.
+    mirror: [f32; 4],
+    /// Bloom intensity (0 when off), unused.
+    bloom: [f32; 4],
+    params: [[f32; 4]; SCENE_PARAMS],
+}
+
+/// Bloom for the 3D scene (`Scene::bloom`): light brighter than `threshold` spreads over its
+/// surroundings before tone mapping. Off (`intensity` 0) by default; off costs nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneBloom {
+    /// How much of the blurred light is added to the picture (0 off, 0.3 soft, 1 strong).
+    pub intensity: f32,
+    /// Linear radiance where bloom starts (1 is about white on screen).
+    pub threshold: f32,
+    /// Width of the soft start below the threshold, 0..1 of it.
+    pub knee: f32,
+    /// How much of each wider blur is mixed into the next, 0 (tight halo) to 1 (wide haze).
+    pub spread: f32,
+}
+
+impl Default for SceneBloom {
+    fn default() -> SceneBloom {
+        SceneBloom { intensity: 0.0, threshold: 1.0, knee: 0.5, spread: 0.6 }
+    }
+}
+
+/// A flat mirror (`Scene::mirror`): the scene is drawn a second time as seen in the plane
+/// y = `height`, into a texture the scene shader reads (`mirror_tex`), for wet streets,
+/// polished floors and still water. Costs the scene's draws again at `scale` resolution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mirror {
+    pub height: f32,
+    /// Resolution relative to the scene, 0.1..=1.
+    pub scale: f32,
+}
+
+impl Mirror {
+    pub fn at(height: f32) -> Mirror {
+        Mirror { height, scale: 0.5 }
+    }
+
+    /// Reflects world positions in the plane.
+    fn matrix(&self) -> Mat4 {
+        Mat4::from_translation(Vec3::Y * (2.0 * self.height)) * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0))
+    }
 }
 
 /// Precision of the scene's colour buffer.
@@ -150,6 +204,12 @@ pub struct Scene {
     pub haze_near: f32,
     pub haze_far: f32,
     pub haze_amount: f32,
+    /// Glow around bright things (default off).
+    pub bloom: SceneBloom,
+    /// A reflecting ground plane (default none).
+    pub mirror: Option<Mirror>,
+    /// Values for a game's own shaders (`g.params` in the scene and finish shaders).
+    pub params: [[f32; 4]; SCENE_PARAMS],
     items: Vec<(MeshId, Instance)>,
     groups: Vec<GroupId>,
     pub fx: Vec<Fx>,
@@ -181,6 +241,9 @@ impl Default for Scene {
             haze_near: 1.0e5,
             haze_far: 2.0e5,
             haze_amount: 0.0,
+            bloom: SceneBloom::default(),
+            mirror: None,
+            params: [[0.0; 4]; SCENE_PARAMS],
             items: Vec::with_capacity(4096),
             groups: Vec::new(),
             fx: Vec::with_capacity(4096),
@@ -308,7 +371,22 @@ impl Scene {
         light_proj * light_view
     }
 
-    fn globals(&self, shadow_size: u32) -> Globals {
+    /// The uniform for drawing the scene as seen in `m`: the world reflected under the
+    /// camera. Billboards and highlights face the reflected camera.
+    fn mirrored_globals(&self, shadow_size: u32, m: Mirror, w: u32, h: u32) -> Globals {
+        let r = m.matrix();
+        let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
+        Globals {
+            view_proj: (self.view_proj * r).to_cols_array_2d(),
+            cam_pos: v4(r.transform_point3(self.cam_pos), 1.0),
+            cam_right: v4(r.transform_vector3(self.cam_right), 0.0),
+            cam_up: v4(r.transform_vector3(self.cam_up), 0.0),
+            mirror: [m.height, 1.0, 1.0 / w as f32, 1.0 / h as f32],
+            ..self.globals(shadow_size, w, h)
+        }
+    }
+
+    fn globals(&self, shadow_size: u32, w: u32, h: u32) -> Globals {
         let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
         Globals {
             view_proj: self.view_proj.to_cols_array_2d(),
@@ -329,6 +407,9 @@ impl Scene {
                 self.near,
                 self.far,
             ],
+            mirror: [self.mirror.map_or(0.0, |m| m.height), 0.0, 1.0 / w as f32, 1.0 / h as f32],
+            bloom: [self.bloom.intensity.max(0.0), 0.0, 0.0, 0.0],
+            params: self.params,
         }
     }
 }
@@ -404,6 +485,42 @@ struct Targets {
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
     finish: wgpu::BindGroup,
+    bloom: Option<BloomTargets>,
+    mirror: Option<MirrorTargets>,
+}
+
+struct BloomTargets {
+    /// The chain's levels, largest first.
+    mips: Vec<wgpu::TextureView>,
+    /// What each level is made from: the scene, then the level above.
+    down: Vec<wgpu::BindGroup>,
+    /// Each level as the source of the one above.
+    up: Vec<wgpu::BindGroup>,
+}
+
+struct MirrorTargets {
+    w: u32,
+    h: u32,
+    scale: f32,
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+/// Bloom's pipelines and settings buffer, made when a scene first uses bloom.
+struct BloomPipes {
+    layout: wgpu::BindGroupLayout,
+    down_first: wgpu::RenderPipeline,
+    down: wgpu::RenderPipeline,
+    up: wgpu::RenderPipeline,
+    settings: wgpu::Buffer,
+}
+
+/// The reflection's pipelines and uniform, made when a scene first uses a mirror.
+struct MirrorPipes {
+    main: wgpu::RenderPipeline,
+    fx: wgpu::RenderPipeline,
+    globals: wgpu::Buffer,
+    bind: wgpu::BindGroup,
 }
 
 struct Pipes {
@@ -426,6 +543,9 @@ struct Prepared {
     fx: u32,
     fx_top: u32,
     shadows: bool,
+    /// Bloom's `spread` when it is on.
+    bloom: Option<f32>,
+    mirror: bool,
 }
 
 pub(crate) struct Renderer3D {
@@ -435,6 +555,8 @@ pub(crate) struct Renderer3D {
     globals: wgpu::Buffer,
     main_layout: wgpu::BindGroupLayout,
     main_bind: wgpu::BindGroup,
+    /// `main_bind` with the reflection, for frames that have a mirror.
+    reflecting_bind: Option<wgpu::BindGroup>,
     shadow_bind: wgpu::BindGroup,
     pipes: Pipes,
     shadow_tex: wgpu::Texture,
@@ -443,6 +565,10 @@ pub(crate) struct Renderer3D {
     repeat: wgpu::Sampler,
     finish_samp: wgpu::Sampler,
     layers: [wgpu::Texture; 2],
+    /// 1x1 black: the reflection when there is none, and the bloom when it is off.
+    black: wgpu::TextureView,
+    bloom: Option<BloomPipes>,
+    mirror: Option<MirrorPipes>,
     instances: wgpu::Buffer,
     inst_cap: u64,
     fx_buf: wgpu::Buffer,
@@ -515,6 +641,16 @@ impl Renderer3D {
                     count: None,
                 },
                 array(5),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("scene shadow"), entries: &[uniform_entry] });
@@ -561,7 +697,20 @@ impl Renderer3D {
         });
         // 1x1 white until a game sets its own layers.
         let layers = [Self::layer_texture(device, 1, 1), Self::layer_texture(device, 1, 1)];
-        let main_bind = Self::main_bind(device, &main_layout, &globals, &shadow_view, &shadow_samp, &repeat, &layers);
+        // wgpu clears new textures to zero.
+        let black = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene black"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let main_bind = Self::main_bind(device, &main_layout, &globals, &shadow_view, &shadow_samp, &repeat, &layers, &black);
         let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &shadow_layout,
@@ -576,6 +725,7 @@ impl Renderer3D {
             globals,
             main_layout,
             main_bind,
+            reflecting_bind: None,
             shadow_bind,
             pipes,
             shadow_tex,
@@ -584,6 +734,9 @@ impl Renderer3D {
             repeat,
             finish_samp,
             layers,
+            black,
+            bloom: None,
+            mirror: None,
             instances: Self::buffer(device, inst_cap * std::mem::size_of::<Instance>() as u64, "scene instances"),
             inst_cap,
             fx_buf: Self::buffer(device, fx_cap * std::mem::size_of::<Fx>() as u64, "scene fx"),
@@ -624,6 +777,7 @@ impl Renderer3D {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn main_bind(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -632,6 +786,7 @@ impl Renderer3D {
         shadow_samp: &wgpu::Sampler,
         repeat: &wgpu::Sampler,
         layers: &[wgpu::Texture; 2],
+        mirror: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         let array = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let (a, b) = (array(&layers[0]), array(&layers[1]));
@@ -645,8 +800,129 @@ impl Renderer3D {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&a) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(repeat) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&b) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(mirror) },
             ],
         })
+    }
+
+    fn scene_module(device: &wgpu::Device, cfg: &Scene3DConfig) -> wgpu::ShaderModule {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene"),
+            source: wgpu::ShaderSource::Wgsl(cfg.scene_shader.unwrap_or(SCENE_SHADER).into()),
+        })
+    }
+
+    /// Meshes. A reflection turns triangles inside out, so it draws with `front` clockwise.
+    fn main_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, hdr: wgpu::TextureFormat, samples: u32, front: wgpu::FrontFace) -> wgpu::RenderPipeline {
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene main"), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scene main"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &mesh_buffers() },
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), front_face: front, ..Default::default() },
+            depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, Default::default())),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    fn fx_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, hdr: wgpu::TextureFormat, samples: u32, compare: wgpu::CompareFunction, label: &str) -> wgpu::RenderPipeline {
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene main"), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
+        const ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x4, 5 => Float32];
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_fx"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Fx>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &ATTRS })],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: Some(depth_state(false, compare, Default::default())),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_fx"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    fn uniform(device: &wgpu::Device, size: usize, label: &str) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+    }
+
+    fn make_bloom(device: &wgpu::Device, hdr: wgpu::TextureFormat) -> BloomPipes {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene bloom"),
+            entries: &[
+                color_texture_entry(0),
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, ..uniform_entry_fragment() },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene bloom"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene bloom"), source: wgpu::ShaderSource::Wgsl(BLOOM_SHADER.into()) });
+        let make = |fs: &str, blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scene bloom"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: hdr, blend, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let mix = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::OneMinusConstant, operation: wgpu::BlendOperation::Add };
+        BloomPipes {
+            down_first: make("fs_down_first", None),
+            down: make("fs_down", None),
+            up: make("fs_up", Some(wgpu::BlendState { color: mix, alpha: mix })),
+            settings: Self::uniform(device, 16, "scene bloom"),
+            layout,
+        }
+    }
+
+    fn make_mirror(&self, device: &wgpu::Device) -> MirrorPipes {
+        let shader = Self::scene_module(device, &self.cfg);
+        let globals = Self::uniform(device, std::mem::size_of::<Globals>(), "scene mirror globals");
+        MirrorPipes {
+            main: Self::main_pipeline(device, &shader, &self.main_layout, self.hdr, 1, wgpu::FrontFace::Cw),
+            fx: Self::fx_pipeline(device, &shader, &self.main_layout, self.hdr, 1, wgpu::CompareFunction::LessEqual, "scene mirror fx"),
+            bind: Self::main_bind(device, &self.main_layout, &globals, &self.shadow_view, &self.shadow_samp, &self.repeat, &self.layers, &self.black),
+            globals,
+        }
+    }
+
+    /// Point the scene's bind groups at the current layers and reflection.
+    fn rebind(&mut self, device: &wgpu::Device) {
+        let bind = |mirror| Self::main_bind(device, &self.main_layout, &self.globals, &self.shadow_view, &self.shadow_samp, &self.repeat, &self.layers, mirror);
+        let plain = bind(&self.black);
+        let reflecting = self.targets.as_ref().and_then(|t| t.mirror.as_ref()).map(|m| bind(&m.color));
+        self.main_bind = plain;
+        self.reflecting_bind = reflecting;
+        if let Some(m) = self.mirror.as_mut() {
+            m.bind = Self::main_bind(device, &self.main_layout, &m.globals, &self.shadow_view, &self.shadow_samp, &self.repeat, &self.layers, &self.black);
+        }
     }
 
     fn pipelines(
@@ -657,46 +933,15 @@ impl Renderer3D {
         main_layout: &wgpu::BindGroupLayout,
         shadow_layout: &wgpu::BindGroupLayout,
     ) -> Pipes {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene"),
-            source: wgpu::ShaderSource::Wgsl(cfg.scene_shader.unwrap_or(SCENE_SHADER).into()),
-        });
-        let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4, 8 => Uint32, 9 => Unorm16x2];
-        let iattrs = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
-        let buffers = [
-            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex3>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vattrs }),
-            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Instance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &iattrs }),
-        ];
-        let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene main"), bind_group_layouts: &[Some(main_layout)], immediate_size: 0 });
+        let shader = Self::scene_module(device, cfg);
+        let main = Self::main_pipeline(device, &shader, main_layout, hdr, cfg.msaa, wgpu::FrontFace::Ccw);
+        let fx = Self::fx_pipeline(device, &shader, main_layout, hdr, cfg.msaa, wgpu::CompareFunction::LessEqual, "scene fx");
+        let fx_top = Self::fx_pipeline(device, &shader, main_layout, hdr, cfg.msaa, wgpu::CompareFunction::Always, "scene fx top");
         let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("scene shadow"), bind_group_layouts: &[Some(shadow_layout)], immediate_size: 0 });
-        let depth_state = |write: bool, compare: wgpu::CompareFunction, bias: wgpu::DepthBiasState| wgpu::DepthStencilState {
-            format: DEPTH,
-            depth_write_enabled: Some(write),
-            depth_compare: Some(compare),
-            stencil: Default::default(),
-            bias,
-        };
-        let msaa = wgpu::MultisampleState { count: cfg.msaa, ..Default::default() };
-        let main = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene main"),
-            layout: Some(&main_pl),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &buffers },
-            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-            depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, Default::default())),
-            multisample: msaa,
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
         let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene shadow"),
             layout: Some(&shadow_pl),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), compilation_options: Default::default(), buffers: &buffers },
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow"), compilation_options: Default::default(), buffers: &mesh_buffers() },
             // No culling: kit meshes are often open shells.
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less, wgpu::DepthBiasState { constant: 1, slope_scale: 1.0, clamp: 0.0 })),
@@ -705,28 +950,6 @@ impl Renderer3D {
             multiview_mask: None,
             cache: None,
         });
-        let fattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x4, 5 => Float32];
-        let fx_buffers = [Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Fx>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &fattrs })];
-        let make_fx = |compare: wgpu::CompareFunction, label| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&main_pl),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_fx"), compilation_options: Default::default(), buffers: &fx_buffers },
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-                depth_stencil: Some(depth_state(false, compare, Default::default())),
-                multisample: msaa,
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_fx"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: hdr, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let fx = make_fx(wgpu::CompareFunction::LessEqual, "scene fx");
-        let fx_top = make_fx(wgpu::CompareFunction::Always, "scene fx top");
 
         let finish_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene finish"),
@@ -745,6 +968,7 @@ impl Renderer3D {
             },
             wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             wgpu::BindGroupLayoutEntry { binding: 3, ..uniform_entry_fragment() },
+            color_texture_entry(4),
         ];
         if cfg.finish_reads_depth {
             entries.push(wgpu::BindGroupLayoutEntry {
@@ -903,7 +1127,7 @@ impl Renderer3D {
         assert!(slot < 2, "layer slot is 0 or 1");
         assert!(size.is_power_of_two() && count >= 1);
         self.layers[slot] = Self::layer_texture(device, size, count);
-        self.main_bind = Self::main_bind(device, &self.main_layout, &self.globals, &self.shadow_view, &self.shadow_samp, &self.repeat, &self.layers);
+        self.rebind(device);
     }
 
     /// Upload one square straight-or-premultiplied RGBA8 layer with its mips.
@@ -927,18 +1151,29 @@ impl Renderer3D {
         }
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+    /// Bloom and mirror targets are added when a scene first asks for them and then kept, so
+    /// switching the effects on and off in play allocates nothing.
+    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32, bloom: bool, mirror: Option<Mirror>) {
         let scale = self.scale.clamp(0.4, 1.0);
         let (sw, sh) = if scale < 0.999 { (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1)) } else { (w, h) };
-        if matches!(&self.targets, Some(t) if t.sw == sw && t.sh == sh) {
+        let old = self.targets.as_ref();
+        let bloom = bloom || old.is_some_and(|t| t.bloom.is_some());
+        let mirror_scale = mirror.map(|m| m.scale.clamp(0.1, 1.0)).or(old.and_then(|t| t.mirror.as_ref()).map(|m| m.scale));
+        if old.is_some_and(|t| t.sw == sw && t.sh == sh && t.bloom.is_some() == bloom && t.mirror.as_ref().map(|m| m.scale) == mirror_scale) {
             return;
         }
+        if bloom && self.bloom.is_none() {
+            self.bloom = Some(Self::make_bloom(device, self.hdr));
+        }
+        if mirror_scale.is_some() && self.mirror.is_none() {
+            self.mirror = Some(self.make_mirror(device));
+        }
         let msaa = self.cfg.msaa;
-        let mk = |format, samples, label, usage| {
+        let mk_sized = |width: u32, height: u32, format, samples, label, usage| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
-                    size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: samples,
                     dimension: wgpu::TextureDimension::D2,
@@ -948,29 +1183,79 @@ impl Renderer3D {
                 })
                 .create_view(&Default::default())
         };
+        let mk = |format, samples, label, usage| mk_sized(sw, sh, format, samples, label, usage);
         // Tile memory only, unless the finish shader reads depth.
         let depth_usage = if self.cfg.finish_reads_depth { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::TRANSIENT_ATTACHMENT };
         let depth = mk(DEPTH, msaa, "scene depth", depth_usage);
         let color = (msaa > 1).then(|| mk(self.hdr, msaa, "scene msaa colour", wgpu::TextureUsages::TRANSIENT_ATTACHMENT));
         let resolve = mk(self.hdr, 1, "scene colour", wgpu::TextureUsages::TEXTURE_BINDING);
+        let bloom = self.bloom.as_ref().filter(|_| bloom).map(|pipes| {
+            let bh = BLOOM_HEIGHT.min(sh / 2).max(8);
+            let bw = ((sw as f32 * bh as f32 / sh as f32).round() as u32).max(1);
+            let n = bh.ilog2().max(2) - 1;
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene bloom"),
+                size: wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
+                mip_level_count: n,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.hdr,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let mips: Vec<_> = (0..n).map(|m| tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() })).collect();
+            let bind = |input: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("scene bloom"),
+                    layout: &pipes.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(input) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.finish_samp) },
+                        wgpu::BindGroupEntry { binding: 2, resource: pipes.settings.as_entire_binding() },
+                    ],
+                })
+            };
+            let down = std::iter::once(&resolve).chain(&mips[..mips.len() - 1]).map(bind).collect();
+            let up = mips.iter().map(bind).collect();
+            BloomTargets { mips, down, up }
+        });
+        let mirror = mirror_scale.map(|scale| {
+            let (w, h) = (((sw as f32 * scale).round() as u32).max(1), ((sh as f32 * scale).round() as u32).max(1));
+            MirrorTargets {
+                w,
+                h,
+                scale,
+                color: mk_sized(w, h, self.hdr, 1, "scene mirror", wgpu::TextureUsages::TEXTURE_BINDING),
+                depth: mk_sized(w, h, DEPTH, 1, "scene mirror depth", wgpu::TextureUsages::TRANSIENT_ATTACHMENT),
+            }
+        });
+        let bloom_view = bloom.as_ref().map_or(&self.black, |b| &b.mips[0]);
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&resolve) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.finish_samp) },
             wgpu::BindGroupEntry { binding: 3, resource: self.globals.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(bloom_view) },
         ];
         if self.cfg.finish_reads_depth {
             entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&depth) });
         }
         let finish = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene finish"), layout: &self.pipes.finish_layout, entries: &entries });
-        self.targets = Some(Targets { sw, sh, color, depth, resolve, finish });
+        self.targets = Some(Targets { sw, sh, color, depth, resolve, finish, bloom, mirror });
+        self.rebind(device);
     }
 
     /// Cull, sort and upload this frame's instances, effects and uniform (through the
     /// renderer's staging belt, into `enc`).
     pub(crate) fn prepare(&mut self, device: &wgpu::Device, belt: &mut wgpu::util::StagingBelt, enc: &mut wgpu::CommandEncoder, scene: &Scene, w: u32, h: u32) {
-        self.ensure_targets(device, w, h);
-        let globals = scene.globals(self.cfg.shadow_size);
+        let bloom = (scene.bloom.intensity > 0.0).then_some(scene.bloom);
+        self.ensure_targets(device, w, h, bloom.is_some(), scene.mirror);
+        let t = self.targets.as_ref().expect("scene targets");
+        let globals = scene.globals(self.cfg.shadow_size, t.sw, t.sh);
+        let mirror = scene.mirror.zip(t.mirror.as_ref()).map(|(m, t)| scene.mirrored_globals(self.cfg.shadow_size, m, t.w, t.h));
         let view = frustum(scene.view_proj);
+        // What only the reflection shows is drawn in both passes: one list serves the two.
+        let mirror_view = mirror.map(|m| frustum(Mat4::from_cols_array_2d(&m.view_proj)));
+        let unseen = |c: Vec3, r: f32| sphere_outside(&view, c, r) && mirror_view.as_ref().is_none_or(|v| sphere_outside(v, c, r));
         let shadows = scene.shadow_strength > 0.0;
         let light = frustum(Mat4::from_cols_array_2d(&globals.light_vp));
 
@@ -998,7 +1283,7 @@ impl Renderer3D {
                         let wc = model.transform_point3(c);
                         let wr = r * max_scale(&model);
                         let draw = if m.lods.is_empty() { Some(*mesh) } else { m.pick(*mesh, lod.size(wc, wr)) };
-                        (!sphere_outside(&view, wc, wr), shadows && m.casts_shadow && !sphere_outside(&light, wc, wr), draw)
+                        (!unseen(wc, wr), shadows && m.casts_shadow && !sphere_outside(&light, wc, wr), draw)
                     }
                 };
                 let Some(draw) = draw.filter(|d| matches!(meshes.get(d.0 as usize), Some(Some(dm)) if dm.count > 0)) else { continue };
@@ -1078,7 +1363,7 @@ impl Renderer3D {
                 // than it would on its own.
                 let draw = if m.lods.is_empty() || always { Some(g.mesh) } else { m.pick(g.mesh, lod.size_near(c.center, c.radius, c.inst_radius)) };
                 let Some(draw) = draw.filter(|d| matches!(self.meshes.get(d.0 as usize), Some(Some(dm)) if dm.count > 0)) else { continue };
-                if always || !sphere_outside(&view, c.center, c.radius) {
+                if always || !unseen(c.center, c.radius) {
                     extend_range(&mut self.main_group_ranges, gid, draw, c.start, c.end);
                     group_main += c.end - c.start;
                 }
@@ -1107,6 +1392,13 @@ impl Renderer3D {
         };
         let isz = std::mem::size_of::<Instance>() as u64;
         write(&self.globals, 0, bytemuck::bytes_of(&globals));
+        if let (Some(m), Some(p)) = (&mirror, &self.mirror) {
+            write(&p.globals, 0, bytemuck::bytes_of(m));
+        }
+        if let (Some(b), Some(p)) = (&bloom, &self.bloom) {
+            let knee = (b.threshold * b.knee.clamp(0.0, 1.0)).max(1e-4);
+            write(&p.settings, 0, bytemuck::cast_slice(&[b.threshold.max(0.0), b.threshold - knee, 2.0 * knee, 0.25 / knee]));
+        }
         write(&self.instances, 0, bytemuck::cast_slice(&self.main_list));
         write(&self.instances, main * isz, bytemuck::cast_slice(&self.shadow_list));
         write(&self.fx_buf, 0, bytemuck::cast_slice(&scene.fx));
@@ -1119,6 +1411,8 @@ impl Renderer3D {
             fx: scene.fx.len() as u32,
             fx_top: scene.fx_top.len() as u32,
             shadows,
+            bloom: bloom.map(|b| b.spread.clamp(0.0, 1.0)),
+            mirror: mirror.is_some(),
         };
     }
 
@@ -1154,6 +1448,34 @@ impl Renderer3D {
         }
 
         let t = self.targets.as_ref().expect("scene targets");
+        let clear = wgpu::Color { r: scene.clear[0], g: scene.clear[1], b: scene.clear[2], a: scene.clear[3] };
+        if let (true, Some(mt), Some(mp)) = (p.mirror, &t.mirror, &self.mirror) {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene mirror"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &mt.color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &mt.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: first.take(),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &mp.bind, &[]);
+            pass.set_pipeline(&mp.main);
+            self.draw_solids(&mut pass);
+            if p.fx > 0 {
+                pass.set_vertex_buffer(0, self.fx_buf.slice(..p.fx as u64 * std::mem::size_of::<Fx>() as u64));
+                pass.set_pipeline(&mp.fx);
+                pass.draw(0..4, 0..p.fx);
+            }
+        }
         let (view, resolve_target, store) = match &t.color {
             Some(msaa) => (msaa, Some(&t.resolve), wgpu::StoreOp::Discard),
             None => (&t.resolve, None, wgpu::StoreOp::Store),
@@ -1166,7 +1488,7 @@ impl Renderer3D {
                 depth_slice: None,
                 resolve_target,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: scene.clear[0], g: scene.clear[1], b: scene.clear[2], a: scene.clear[3] }),
+                    load: wgpu::LoadOp::Clear(clear),
                     store,
                 },
             })],
@@ -1179,15 +1501,11 @@ impl Renderer3D {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_bind_group(0, &self.main_bind, &[]);
+        pass.set_bind_group(0, self.reflecting_bind.as_ref().filter(|_| p.mirror).unwrap_or(&self.main_bind), &[]);
         if p.main > 0 || !self.main_group_ranges.is_empty() {
             pass.set_pipeline(&self.pipes.main);
         }
-        if p.main > 0 {
-            pass.set_vertex_buffer(1, self.instances.slice(..p.main as u64 * isz));
-            self.draw_meshes(&mut pass, &self.main_ranges);
-        }
-        self.draw_groups(&mut pass, &self.main_group_ranges);
+        self.draw_solids(&mut pass);
         let nfx = p.fx + p.fx_top;
         if nfx > 0 {
             pass.set_vertex_buffer(0, self.fx_buf.slice(..nfx as u64 * std::mem::size_of::<Fx>() as u64));
@@ -1200,6 +1518,45 @@ impl Renderer3D {
                 pass.draw(0..4, p.fx..nfx);
             }
         }
+        drop(pass);
+        if let (Some(spread), Some(bt), Some(bp)) = (p.bloom, &t.bloom, &self.bloom) {
+            let run = |enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, mix: Option<f32>| {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene bloom"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: if mix.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) }, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bind, &[]);
+                if let Some(c) = mix {
+                    pass.set_blend_constant(wgpu::Color { r: c as f64, g: c as f64, b: c as f64, a: c as f64 });
+                }
+                pass.draw(0..3, 0..1);
+            };
+            for (m, target) in bt.mips.iter().enumerate() {
+                run(enc, target, if m == 0 { &bp.down_first } else { &bp.down }, &bt.down[m], None);
+            }
+            for m in (1..bt.mips.len()).rev() {
+                run(enc, &bt.mips[m - 1], &bp.up, &bt.up[m], Some(spread));
+            }
+        }
+    }
+
+    /// The meshes and groups of the main list, for the scene and its reflection.
+    fn draw_solids(&self, pass: &mut wgpu::RenderPass) {
+        if self.prepared.main > 0 {
+            pass.set_vertex_buffer(1, self.instances.slice(..self.prepared.main as u64 * std::mem::size_of::<Instance>() as u64));
+            self.draw_meshes(pass, &self.main_ranges);
+        }
+        self.draw_groups(pass, &self.main_group_ranges);
     }
 
     /// Draw the finished scene over the whole target (first draw of the main pass).
@@ -1311,6 +1668,28 @@ fn morton3(x: u32, y: u32, z: u32) -> u32 {
     spread(x) | (spread(y) << 1) | (spread(z) << 2)
 }
 
+fn mesh_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+    const VERTEX: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4, 8 => Uint32, 9 => Unorm16x2];
+    const INSTANCE: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
+    [
+        Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex3>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &VERTEX }),
+        Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Instance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INSTANCE }),
+    ]
+}
+
+fn depth_state(write: bool, compare: wgpu::CompareFunction, bias: wgpu::DepthBiasState) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(write), depth_compare: Some(compare), stencil: Default::default(), bias }
+}
+
+fn color_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+        count: None,
+    }
+}
+
 fn uniform_entry_fragment() -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding: 0,
@@ -1341,7 +1720,24 @@ mod tests {
         assert_eq!(std::mem::size_of::<Vertex3>(), 36);
         assert_eq!(std::mem::size_of::<Instance>(), 80);
         assert_eq!(std::mem::size_of::<Fx>(), 52);
-        assert_eq!(std::mem::size_of::<Globals>(), 2 * 64 + 11 * 16);
+        // The uniform starts with Dustline's fields; the engine's additions follow.
+        assert_eq!(std::mem::offset_of!(Globals, mirror), 2 * 64 + 11 * 16);
+        assert_eq!(std::mem::size_of::<Globals>(), 2 * 64 + (11 + 2 + SCENE_PARAMS) * 16);
+    }
+
+    #[test]
+    fn a_mirror_shows_the_world_upside_down_under_its_plane() {
+        let mut s = Scene { mirror: Some(Mirror::at(1.0)), ..Default::default() };
+        s.look(Vec3::new(0.0, 5.0, 10.0), Vec3::new(0.0, 1.0, 0.0), 0.9, 1.0);
+        let g = s.mirrored_globals(DEFAULT_SHADOW_SIZE, Mirror::at(1.0), 100, 200);
+        let project = |m: Mat4, p: Vec3| m.project_point3(p);
+        let mirrored = Mat4::from_cols_array_2d(&g.view_proj);
+        // A point at height 3 appears where height -1 would be; points in the plane stay.
+        assert!((project(mirrored, Vec3::new(2.0, 3.0, -4.0)) - project(s.view_proj, Vec3::new(2.0, -1.0, -4.0))).length() < 1e-4);
+        assert!((project(mirrored, Vec3::new(2.0, 1.0, -4.0)) - project(s.view_proj, Vec3::new(2.0, 1.0, -4.0))).length() < 1e-4);
+        assert!((g.cam_pos[1] + 3.0).abs() < 1e-5, "the camera is as far below the plane as it was above");
+        assert_eq!(g.mirror, [1.0, 1.0, 0.01, 0.005]);
+        assert_eq!(s.globals(DEFAULT_SHADOW_SIZE, 100, 200).mirror[1], 0.0);
     }
 
     #[test]

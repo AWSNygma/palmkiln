@@ -6,6 +6,15 @@
 // depth (`texture_depth_multisampled_2d`), for effects such as contact shadows.
 @group(0) @binding(0) var radiance: texture_2d<f32>;
 @group(0) @binding(1) var linear_samp: sampler;
+struct Globals {
+    // The scene shader's uniform; the matrices and vectors before `bloom` aren't needed here.
+    head: array<vec4<f32>, 20>,
+    // x: bloom intensity (0 when off).
+    bloom: vec4<f32>,
+};
+@group(0) @binding(3) var<uniform> g: Globals;
+// The blurred bright parts of the scene (`Scene::bloom`); black when bloom is off.
+@group(0) @binding(4) var bloom_tex: texture_2d<f32>;
 
 struct O { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 
@@ -20,7 +29,10 @@ fn vs(@builtin(vertex_index) i: u32) -> O {
 
 @fragment
 fn fs(i: O) -> @location(0) vec4<f32> {
-    let c = textureSampleLevel(radiance, linear_samp, i.uv, 0.0).rgb;
+    var c = textureSampleLevel(radiance, linear_samp, i.uv, 0.0).rgb;
+    if (g.bloom.x > 0.0) {
+        c += textureSampleLevel(bloom_tex, linear_samp, i.uv, 0.0).rgb * g.bloom.x;
+    }
     // Filmic shoulder (Narkowicz's ACES fit), then the sRGB transfer for the Unorm target.
     let film = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
     let srgb = select(1.055 * pow(film, vec3<f32>(1.0 / 2.4)) - 0.055, 12.92 * film, film <= vec3<f32>(0.0031308));

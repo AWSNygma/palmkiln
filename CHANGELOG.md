@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### 3D bloom, mirrors and shader parameters; audio output latency
+
+Nothing a game has to change: replacement scene and finish shaders keep working, and a scene that sets none of these draws the same pixels (`scene3d` compared before and after).
+
+- `Scene::bloom` (`SceneBloom`): bloom for `gfx3d` without the `pbr` feature. The finish shader has it at binding 4.
+- `Scene::mirror` (`Mirror`): the scene reflected in a horizontal plane, for a game's scene shader at binding 6.
+- `Scene::params`: eight `vec4`s for a game's shaders. The scene uniform grew at the end (`mirror`, `bloom`, `params`); the fields before them, Dustline's, are where they were.
+- `Audio::output_latency`: seconds from the mixer to the player's ear, as the system reports it (Bluetooth included), for games timed to their music.
+
 ### Streaming music, fallback fonts and shaping, compressed sprites, memory warnings, crash reports, hot reload, MCP server
 
 Nothing a game has to change. `Game::memory_warning` is a new trait method with a default. `model::TextureData`, `TexelFormat`, `srgb_to_linear` and `linear_to_srgb` now live in `ktx2` and are re-exported from `model` as before; `TextureCaps` moved from `pbr_gpu` to `ktx2` (still `palmkiln::TextureCaps`).

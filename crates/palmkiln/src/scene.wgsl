@@ -25,6 +25,12 @@ struct Globals {
     shadow: vec4<f32>,
     // x, y: 1 / projection scale, z: near, w: far.
     projection: vec4<f32>,
+    // x: mirror plane height, y: 1 while drawing the reflection, zw: 1 / target size.
+    mirror: vec4<f32>,
+    // x: bloom intensity (0 when off).
+    bloom: vec4<f32>,
+    // `Scene::params`, for a game's own shaders.
+    params: array<vec4<f32>, 8>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var shadow_tex: texture_depth_2d;
@@ -33,6 +39,15 @@ struct Globals {
 @group(0) @binding(3) var layers_a: texture_2d_array<f32>;
 @group(0) @binding(4) var tiled: sampler;
 @group(0) @binding(5) var layers_b: texture_2d_array<f32>;
+// The scene reflected in `Scene::mirror`'s plane, in screen space: sample it at
+// `position.xy * g.mirror.zw` on surfaces in the plane. Black without a mirror, and while
+// the reflection itself is drawn. This shader doesn't reflect; a game's own can.
+@group(0) @binding(6) var mirror_tex: texture_2d<f32>;
+
+// While drawing the reflection, whatever is under the mirror would show through it.
+fn below_mirror(world: vec3<f32>) -> bool {
+    return g.mirror.y > 0.5 && world.y < g.mirror.x;
+}
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -105,6 +120,9 @@ fn hazed(c: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
+    if (below_mirror(i.world)) {
+        discard;
+    }
     var base = i.color;
     if (i.surface != 0u && i.surface != UNLIT) {
         base *= textureSample(layers_a, tiled, i.uv, i32(i.surface - 1u)).rgb;
@@ -199,6 +217,9 @@ fn noise(p: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_fx(i: FOut) -> @location(0) vec4<f32> {
+    if (below_mirror(i.world)) {
+        discard;
+    }
     let over = max(max(-i.local.x, i.local.x - i.local.z), 0.0);
     let d = length(vec2<f32>(over, i.local.y)) / max(i.local.w, 1e-4);
     var a = 1.0 - smoothstep(1.0 - max(i.soft, 0.02), 1.0, d);

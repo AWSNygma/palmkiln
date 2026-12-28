@@ -174,6 +174,16 @@ struct Meter {
     playing: AtomicBool,
     /// f32 bits, 0..1.
     level: AtomicU32,
+    /// f32 bits: seconds from a callback to its first sample being heard.
+    latency: AtomicU32,
+}
+
+impl Meter {
+    fn note_latency(&self, info: &cpal::OutputCallbackInfo) {
+        let t = info.timestamp();
+        let secs = t.playback.duration_since(t.callback).as_secs_f32();
+        self.latency.store(secs.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// A clip added with [`Audio::add_clip`] (or [`OfflineMix::add_clip`]).
@@ -634,10 +644,14 @@ impl Audio {
         let (mut mixer, freed) = Mixer::new(bank, rx, sr);
         mixer.start_music(music);
         let meter = mixer.meter.clone();
+        let clock = meter.clone();
         let err = |e| eprintln!("[audio] stream error: {e}");
         let stream = match format {
             cpal::SampleFormat::F32 => device
-                .build_output_stream(config, move |out: &mut [f32], _| mixer.render(out, channels), err, None)
+                .build_output_stream(config, move |out: &mut [f32], info| {
+                    clock.note_latency(info);
+                    mixer.render(out, channels)
+                }, err, None)
                 .map_err(|e| e.to_string())?,
             cpal::SampleFormat::I16 => {
                 // Sized up front so the callback never allocates (CoreAudio asks for a few
@@ -646,7 +660,8 @@ impl Audio {
                 device
                     .build_output_stream(
                         config,
-                        move |out: &mut [i16], _| {
+                        move |out: &mut [i16], info| {
+                            clock.note_latency(info);
                             // In pieces the size of `scratch`, so a larger request than
                             // expected never makes the callback allocate.
                             for chunk in out.chunks_mut(scratch.len()) {
@@ -730,6 +745,14 @@ impl Audio {
     /// Output sample rate (48,000 when muted). Resample music to it with `Clip::resampled`.
     pub fn sample_rate(&self) -> u32 {
         self.rate
+    }
+
+    /// Seconds between the mixer making a sample and the player hearing it, as the system
+    /// reports it now: the output buffer plus the hardware, so about 0.01-0.03 on a phone's
+    /// speaker and 0.1-0.3 on Bluetooth. It changes with the route. A rhythm game shows the
+    /// beat this much later than its source plays it. 0 when muted or before the first callback.
+    pub fn output_latency(&self) -> f32 {
+        f32::from_bits(self.meter.latency.load(Ordering::Relaxed))
     }
 
     /// Hand a clip to the mixer. `max_instances` caps how many play at once (the oldest is
