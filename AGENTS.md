@@ -15,6 +15,7 @@ Palmkiln is a small Rust engine for iPhone and iPad games. Read `README.md` for 
 - `scripts/ios_sim.sh`: build, install and launch an example on a simulator.
 - `scripts/android.sh`: build an example as an APK, install it on the USB-connected Android phone and run it (flags pushed as `palmkiln.env`, captures pulled back). `scripts/android_env.sh` sets up the SDK, NDK and linker; `src/android.rs` is the host.
 - `scripts/compare_engines_android.sh`, `benches/bevy_android.sh`, `benches/godot_android.sh`: the engine comparison on the phone.
+- `scripts/deadwall_android.sh`: Deadwall as a sideload test build on the phone, from a throwaway clone (like `check_deadwall.sh`; `~/swarmfall` is never changed), with dynamic screen resolution on.
 - `scripts/check_deadwall.sh`: Deadwall's tests and iOS build against this engine (needs `~/swarmfall`).
 - `scripts/palmkiln_mcp.py`: an MCP server over live control, for agents that speak MCP (Python standard library).
 

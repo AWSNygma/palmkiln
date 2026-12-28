@@ -671,6 +671,8 @@ ASSETS=assets scripts/android.sh                                  # ship a folde
 - **Weak GPUs:** `platform::set_screen_scale` (or `PK_SCREEN_SCALE`) works as on iOS: the game draws fewer pixels and the compositor scales them up. `platform::set_screen_gpu_budget(Some((25.0, 0.45)))` (or `PK_SCREEN_BUDGET=25,0.45`) does it only as far as needed: it measures the GPU time of each frame and moves the scale between 0.45 and 1 to stay within 25 ms. Deadwall on a Galaxy A14: 88 ms at full resolution, settling at 0.5 within a second (21 ms, 47 fps).
 - **What isn't there yet:** purchases (Google Play Billing needs Java; `store` fails purchases unless `PK_STORE` is set), notifications, HTTP, the share sheet and clipboard, controllers, motion, video, iCloud and Game Center do nothing or report failure; the on-screen keyboard doesn't open. Releases for Google Play need a release key and an AAB, which the script doesn't make.
 
+`scripts/deadwall_android.sh` builds Deadwall the same way from a throwaway clone, for testing on a phone.
+
 `scripts/android_env.sh` finds the SDK, the NDK and Java (Homebrew's `android-commandlinetools`, NDK 28 and `openjdk@17` by default; set `ANDROID_HOME`, `ANDROID_NDK_HOME` or `JAVA_HOME` otherwise).
 
 ## Requirements
