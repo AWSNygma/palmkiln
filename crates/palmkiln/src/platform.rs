@@ -146,6 +146,47 @@ pub fn set_screen_scale(scale: f32) {
     SCREEN_SCALE.store(s.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `set_screen_gpu_budget`: generation (0 = off, else bumped on every change), budget in
+/// milliseconds and the lowest scale, behind one lock; read once a frame by the renderer.
+static SCREEN_BUDGET: std::sync::Mutex<(u32, f32, f32)> = std::sync::Mutex::new((0, 0.0, 0.0));
+static SCREEN_BUDGET_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Dynamic resolution for the whole screen: keep the GPU time of a frame within `ms`
+/// milliseconds by moving [`screen_scale`] between `min_scale` (0.25 to 1) and 1, in
+/// steps of 0.05 at most twice a second (larger steps down when far over). HUD and world
+/// both follow, as with `set_screen_scale`; layouts in `ppp` units don't change. For a
+/// fill-bound game on weak phones: `Some((25.0, 0.45))` holds about 40 fps where the GPU
+/// is the limit and returns to full resolution where it isn't. `None` turns it off and
+/// leaves the scale where it is. Starts from `<prefix>_SCREEN_BUDGET=ms[,min]` if set.
+/// Android, and iOS when the device has GPU timestamps on (feature `3d` or
+/// `PK_GPU_TIMING`); the Mac host always draws at 1.
+pub fn set_screen_gpu_budget(budget: Option<(f32, f32)>) {
+    SCREEN_BUDGET_READ.store(true, std::sync::atomic::Ordering::Relaxed);
+    let Ok(mut b) = SCREEN_BUDGET.lock() else { return };
+    let gen = b.0.wrapping_add(1).max(1);
+    *b = match budget {
+        Some((ms, min)) if ms.is_finite() && ms > 0.0 => (gen, ms, if min.is_finite() { min.clamp(0.25, 1.0) } else { 0.5 }),
+        _ => (0, 0.0, 0.0),
+    };
+}
+
+/// The budget set by [`set_screen_gpu_budget`]: (generation, ms, lowest scale).
+pub(crate) fn screen_gpu_budget() -> Option<(u32, f32, f32)> {
+    if !SCREEN_BUDGET_READ.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let parsed = engine_env("SCREEN_BUDGET").and_then(|v| {
+            let mut it = v.split(',').map(|x| x.trim().parse::<f32>());
+            let ms = it.next()?.ok()?;
+            let min = it.next().and_then(|m| m.ok()).unwrap_or(0.5);
+            Some((ms, min))
+        });
+        if parsed.is_some() {
+            set_screen_gpu_budget(parsed);
+        }
+    }
+    let b = *SCREEN_BUDGET.lock().ok()?;
+    (b.0 != 0).then_some(b)
+}
+
 /// The scale set by [`set_screen_scale`] (1 by default).
 pub fn screen_scale() -> f32 {
     let bits = SCREEN_SCALE.load(std::sync::atomic::Ordering::Relaxed);
@@ -525,6 +566,20 @@ mod tests {
         assert_eq!(engine_env("TEST_FLAG_SET").as_deref(), Some("1"));
         assert_eq!(engine_env("TEST_FLAG_EMPTY"), None);
         assert_eq!(engine_env("TEST_FLAG_UNSET"), None);
+    }
+
+    #[test]
+    fn screen_gpu_budget_sets_and_clears() {
+        set_screen_gpu_budget(Some((25.0, 0.1)));
+        let (g1, ms, min) = screen_gpu_budget().unwrap();
+        assert_eq!((ms, min), (25.0, 0.25));
+        set_screen_gpu_budget(Some((30.0, 0.5)));
+        let (g2, ms, _) = screen_gpu_budget().unwrap();
+        assert!(g2 != g1 && ms == 30.0);
+        set_screen_gpu_budget(Some((f32::NAN, 0.5)));
+        assert_eq!(screen_gpu_budget(), None);
+        set_screen_gpu_budget(None);
+        assert_eq!(screen_gpu_budget(), None);
     }
 
     #[test]

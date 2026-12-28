@@ -130,9 +130,13 @@ pub struct Renderer {
     /// The 3D renderer, made the first time a game uses 3D.
     #[cfg(feature = "3d")]
     r3d: Option<crate::gfx3d::Renderer3D>,
-    /// The device was created with timestamp queries (for `set_scene_gpu_budget`).
-    #[cfg(feature = "3d")]
+    /// The device was created with timestamp queries (for `set_scene_gpu_budget` and
+    /// `platform::set_screen_gpu_budget`).
+    #[cfg_attr(not(any(feature = "3d", target_os = "android")), allow(dead_code))]
     timestamps: bool,
+    /// `platform::set_screen_gpu_budget`: the screen scale follows the GPU time. The
+    /// generation of the budget it was made from.
+    screen_budget: Option<(u32, DynamicScale)>,
     /// `set_scene_gpu_budget`: the 3D scene's resolution follows the GPU time.
     #[cfg(feature = "3d")]
     dynres: Option<DynamicScale>,
@@ -346,8 +350,8 @@ impl GpuTimer {
     }
 }
 
-/// The controller behind `Renderer::set_scene_gpu_budget`.
-#[cfg(feature = "3d")]
+/// The controller behind `Renderer::set_scene_gpu_budget` and
+/// `platform::set_screen_gpu_budget`.
 struct DynamicScale {
     budget: f32,
     min: f32,
@@ -355,15 +359,29 @@ struct DynamicScale {
     avg: Option<f32>,
     seen: u64,
     last_change: Option<std::time::Instant>,
+    /// The most one change may lower the scale.
+    max_down: f32,
 }
 
-#[cfg(feature = "3d")]
 impl DynamicScale {
     const STEP: f32 = 0.05;
     const HOLD: f32 = 0.5;
 
+    #[cfg_attr(not(feature = "3d"), allow(dead_code))]
     fn new(budget: f32, min: f32, seen: u64) -> DynamicScale {
-        DynamicScale { budget: budget.max(0.1), min: min.clamp(0.4, 1.0), avg: None, seen, last_change: None }
+        Self::with_floor(budget, min, 0.4, seen)
+    }
+
+    /// Steps down as far as the GPU time says in one change (the screen budget: a phone
+    /// that starts at full resolution 3x over budget gets there in one step, not five).
+    fn fast_down(mut self) -> DynamicScale {
+        self.max_down = 1.0;
+        self
+    }
+
+    /// `min` no lower than `floor`.
+    fn with_floor(budget: f32, min: f32, floor: f32, seen: u64) -> DynamicScale {
+        DynamicScale { budget: budget.max(0.1), min: min.clamp(floor, 1.0), avg: None, seen, last_change: None, max_down: 2.0 * Self::STEP }
     }
 
     /// Feed one GPU time; returns a new scale when it should change.
@@ -380,7 +398,7 @@ impl DynamicScale {
         let next = if avg > self.budget {
             // GPU time goes with the pixel count, the square of the scale.
             let want = scale * (self.budget / avg).sqrt();
-            q(want.max(scale - 2.0 * Self::STEP)).min(scale - Self::STEP)
+            q(want.max(scale - self.max_down)).min(scale - Self::STEP)
         } else if avg < self.budget * 0.75 {
             scale + Self::STEP
         } else {
@@ -444,9 +462,10 @@ impl Renderer {
         let timing = crate::platform::engine_env("GPU_TIMING").is_some() || crate::platform::engine_env("PERF").is_some() || bench;
         let has_timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let timing = timing && has_timestamps;
-        // With 3D, timestamps are requested whenever the GPU has them, so a game can turn on
+        // With 3D (and on Android), timestamps are requested whenever the GPU has them, so a
+        // game can turn on `set_scene_gpu_budget` or `platform::set_screen_gpu_budget` later.
         // `set_scene_gpu_budget` later.
-        let want_timestamps = timing || (cfg!(feature = "3d") && has_timestamps);
+        let want_timestamps = timing || ((cfg!(feature = "3d") || cfg!(target_os = "android")) && has_timestamps);
         #[cfg_attr(not(feature = "3d"), allow(unused_mut))]
         let mut features = if want_timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
         #[cfg(feature = "3d")]
@@ -679,8 +698,8 @@ impl Renderer {
             offscreen,
             #[cfg(feature = "3d")]
             r3d: None,
-            #[cfg(feature = "3d")]
             timestamps: want_timestamps,
+            screen_budget: None,
             #[cfg(feature = "3d")]
             dynres: None,
             #[cfg(feature = "3d")]
@@ -1540,6 +1559,47 @@ impl Renderer {
         }
     }
 
+    /// `platform::set_screen_gpu_budget`: move `platform::screen_scale` with the GPU time of
+    /// the frames drawn. The host applies the new scale from the next frame.
+    fn follow_screen_budget(&mut self) {
+        // The Mac host always draws at 1.
+        if cfg!(not(any(target_os = "ios", target_os = "android"))) {
+            return;
+        }
+        let Some((gen, ms, min)) = crate::platform::screen_gpu_budget() else {
+            self.screen_budget = None;
+            return;
+        };
+        if self.screen_budget.as_ref().is_none_or(|(g, _)| *g != gen) {
+            if !self.timestamps {
+                if self.screen_budget.is_none() {
+                    eprintln!("[gpu] screen GPU budget unavailable: no timestamp queries (on iOS, turn on feature 3d or PK_GPU_TIMING)");
+                }
+                // Remember the generation so this is said once.
+                self.screen_budget = Some((gen, DynamicScale::with_floor(ms, min, 0.25, 0)));
+                return;
+            }
+            if self.timer.is_none() {
+                self.timer = Some(GpuTimer::new(&self.device, &self.queue, false));
+            }
+            let seen = self.timer.as_ref().map_or(0, |t| t.samples);
+            self.screen_budget = Some((gen, DynamicScale::with_floor(ms, min, 0.25, seen).fast_down()));
+        }
+        let (Some((_, d)), Some(t)) = (self.screen_budget.as_mut(), self.timer.as_ref()) else { return };
+        if t.samples == d.seen {
+            return;
+        }
+        d.seen = t.samples;
+        let Some(ms) = t.last_ms else { return };
+        let scale = crate::platform::screen_scale();
+        if let Some(next) = d.update(ms, scale, std::time::Instant::now()) {
+            crate::platform::set_screen_scale(next);
+            if crate::platform::engine_env("GPU_TIMING").is_some() {
+                println!("[gpu] screen scale {scale:.2} -> {next:.2} (gpu {ms:.1} ms, budget {:.1})", d.budget);
+            }
+        }
+    }
+
     /// Render the 3D scene at this fraction (0.4 to 1) of the drawable's resolution; the
     /// terrain and sprites stay at full resolution.
     #[cfg(feature = "3d")]
@@ -1746,6 +1806,7 @@ impl Renderer {
         }
         #[cfg(feature = "3d")]
         self.follow_gpu_budget();
+        self.follow_screen_budget();
         let Some(surface) = self.surface.as_ref().filter(|_| self.offscreen.is_none()) else {
             if self.offscreen.is_none() {
                 // No window (Android between `drop_surface` and `set_surface`): skip.
@@ -2618,6 +2679,23 @@ mod tests {
         let mut steady = super::DynamicScale::new(8.0, 0.5, 0);
         assert!(near(steady.update(7.0, 0.55, t0), None), "within the budget band");
         assert!(near(d.update(1.0, 1.0, t0 + Duration::from_secs(5)), None), "at full resolution");
+    }
+
+    #[test]
+    fn screen_scale_steps_down_in_one_go() {
+        use std::time::{Duration, Instant};
+        // Deadwall on a Galaxy A14: 79 ms at full resolution against a 25 ms budget.
+        let mut d = super::DynamicScale::with_floor(25.0, 0.45, 0.25, 0).fast_down();
+        let t0 = Instant::now();
+        let first = d.update(79.0, 1.0, t0).unwrap();
+        assert!((first - 0.55).abs() < 1e-4, "{first}");
+        // At 0.55 the GPU takes 24 ms: within the band, it stays.
+        assert_eq!(d.update(24.0, 0.55, t0 + Duration::from_secs(1)), None);
+        // A heavy wave: 32 ms, down to 0.5 (never below the floor).
+        let next = (0..20).find_map(|i| d.update(32.0, 0.55, t0 + Duration::from_secs(2 + i))).unwrap();
+        assert!((next - 0.5).abs() < 1e-4, "{next}");
+        let floor = super::DynamicScale::with_floor(25.0, 0.45, 0.25, 0).fast_down().update(300.0, 0.5, t0);
+        assert!(floor.is_some_and(|s| (s - 0.45).abs() < 1e-4), "{floor:?}");
     }
 
     #[test]

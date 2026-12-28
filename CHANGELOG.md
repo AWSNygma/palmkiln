@@ -12,6 +12,7 @@ Nothing an iOS or Mac game has to change: the Vulkan backend, winit's Android su
 - `scripts/android.sh` (build, package with aapt2, sign, install, run, pull captures; no Gradle), `scripts/android_env.sh`, `scripts/compare_engines_android.sh`, `benches/bevy_android.sh`, `benches/godot_android.sh`; the Godot bench reads its arguments from the same file on Android and bounces off the real window size (1920x1080 on the Mac, as before). CI runs clippy for Android and links `hello` as an Android library.
 - The winit key mapping moved from `app.rs` to `keymap.rs`, shared by the Mac and Android hosts.
 - `platform::set_screen_scale` and `PK_SCREEN_SCALE` work on Android (a smaller swapchain that the compositor scales up; `ppp`, touches and the safe area follow). Deadwall on a Galaxy A14: GPU frame 79 ms at 1, 22 ms at 0.5.
+- `platform::set_screen_gpu_budget(Option<(ms, min_scale)>)` and `PK_SCREEN_BUDGET=ms[,min]`: dynamic resolution for the whole screen, moving `screen_scale` to keep the GPU frame within a budget (the controller of `set_scene_gpu_budget`, stepping down in one change when far over). Android, and iOS when GPU timestamps are on. On Android the device now asks for timestamp queries whenever the GPU has them.
 - Android host: below 60 fps (`set_preferred_fps(30)`, Deadwall's menus) a frame that was already due when the loop went idle is drawn at once; before, the screen stopped after the first frame.
 
 ### Streaming music, fallback fonts and shaping, compressed sprites, memory warnings, crash reports, hot reload, MCP server
