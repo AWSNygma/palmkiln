@@ -91,8 +91,13 @@ impl Loader {
         Loader { tx: Some(tx), workers }
     }
 
-    /// Run `f` on a worker; poll the returned handle each frame. A job that panics doesn't
-    /// take its worker down: its `Pending` reports `failed()`.
+    /// Whether a job that panics is caught (its `Pending` reports `failed()` and the worker
+    /// carries on). False when the game is built with `panic = "abort"`, as the `hello`
+    /// template's release profile is: there a panic anywhere ends the app.
+    pub const CATCHES_PANICS: bool = cfg!(panic = "unwind");
+
+    /// Run `f` on a worker; poll the returned handle each frame. Return a `Result` for files
+    /// that may be bad: a panic is only caught when `CATCHES_PANICS`.
     pub fn load<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Pending<T> {
         let (tx, rx) = channel();
         let job: Job = Box::new(move || {
@@ -206,7 +211,7 @@ impl<T> Pending<T> {
         self.done.is_some()
     }
 
-    /// The job panicked (or the loader was dropped first): nothing will arrive.
+    /// The job panicked (see `Loader::CATCHES_PANICS`): nothing will arrive.
     pub fn failed(&mut self) -> bool {
         self.ready();
         self.failed

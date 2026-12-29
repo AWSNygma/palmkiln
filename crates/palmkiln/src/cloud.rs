@@ -55,6 +55,17 @@ static CLOUD: OnceLock<Option<Cloud>> = OnceLock::new();
 static DOCS: Mutex<Option<PathBuf>> = Mutex::new(None);
 static DOCS_TRIED: AtomicBool = AtomicBool::new(false);
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// Names of uploads that failed, for `take_failed`.
+static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn failed(name: &str, why: &str) {
+    crate::log::warn(format!("[cloud] {name} not uploaded: {why}"));
+    if let Ok(mut f) = FAILED.lock() {
+        if !f.iter().any(|n| n == name) {
+            f.push(name.to_string());
+        }
+    }
+}
 
 fn backend() -> Option<Box<dyn Backend>> {
     #[cfg(target_os = "ios")]
@@ -95,31 +106,44 @@ fn worker(rx: mpsc::Receiver<Job>) {
     let Some(c) = c else { return };
     resolve(c);
     for job in rx {
-        match job {
-            Job::Set(k, v) => c.backend.set(&k, v.as_deref()),
-            Job::Put(name, bytes, then) => {
-                let docs = resolve(c);
-                match docs.map(|d| c.backend.put(&d, &name, &bytes)) {
-                    Some(Ok(())) => {
-                        for (k, v) in then {
-                            c.backend.set(&k, Some(&v));
-                        }
-                        c.backend.sync();
-                    }
-                    Some(Err(e)) => eprintln!("[cloud] upload of {name} failed: {e}"),
-                    None => eprintln!("[cloud] no iCloud folder; {name} not uploaded"),
-                }
-            }
-            Job::Remove(name) => {
-                if let Some(d) = resolve(c) {
-                    c.backend.remove(&d, &name);
-                }
-            }
-        }
+        run(c, job);
         if QUEUED.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Nothing left to send: give back any background time asked for.
             #[cfg(target_os = "ios")]
             crate::ios::end_background();
+        }
+    }
+}
+
+/// Whether some key's value names the file (as a word in it, as `put`'s `then` leaves it).
+fn pointed_at(b: &dyn Backend, name: &str) -> bool {
+    b.keys().iter().filter_map(|k| b.get(k)).any(|v| v.split([' ', ',', ';', '\n', '\t']).any(|w| w == name))
+}
+
+fn run(c: &Cloud, job: Job) {
+    match job {
+        Job::Set(k, v) => c.backend.set(&k, v.as_deref()),
+        Job::Put(name, bytes, then) => {
+            let docs = resolve(c);
+            match docs.map(|d| c.backend.put(&d, &name, &bytes)) {
+                Some(Ok(())) => {
+                    for (k, v) in then {
+                        c.backend.set(&k, Some(&v));
+                    }
+                    c.backend.sync();
+                }
+                Some(Err(e)) => failed(&name, &e.to_string()),
+                None => failed(&name, "no iCloud folder"),
+            }
+        }
+        Job::Remove(name) => {
+            // A game puts the new save, then removes the one before it. If the new one
+            // didn't get there, the key still names the old one: it is the only copy.
+            if pointed_at(&*c.backend, &name) {
+                crate::log::warn(format!("[cloud] {name} kept: a key still names it"));
+            } else if let Some(d) = resolve(c) {
+                c.backend.remove(&d, &name);
+            }
         }
     }
 }
@@ -174,7 +198,15 @@ pub fn put(name: &str, bytes: Vec<u8>, then: Vec<(String, String)>) {
     queue(Job::Put(name.into(), bytes, then));
 }
 
-/// Delete `name` from the cloud folder (queued).
+/// Files whose `put` failed since the last call (iCloud full or signed out), each once: `put`
+/// them again later. The copy already in iCloud, and the keys pointing at it, are untouched.
+pub fn take_failed() -> Vec<String> {
+    FAILED.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default()
+}
+
+/// Delete `name` from the cloud folder (queued). Kept while a key's value names it, so the
+/// save before stays when the upload meant to follow it failed; point the key elsewhere first
+/// (`put` does).
 pub fn remove(name: &str) {
     queue(Job::Remove(name.into()));
 }
@@ -311,9 +343,148 @@ impl Backend for DirBackend {
     }
 }
 
+/// Put the file `from` in place of `to`, which exists, as Apple asks for files in iCloud: a
+/// coordinated write, so the sync daemon sees one new version of the same document rather
+/// than a delete and a new file. On an error `to` still has its old contents.
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn replace_coordinated(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    let other = |m: &str| std::io::Error::other(m.to_string());
+    let class = |n| AnyClass::get(n).ok_or_else(|| other("no Foundation"));
+    let (ns_string, ns_url, coordinator, manager) = (class(c"NSString")?, class(c"NSURL")?, class(c"NSFileCoordinator")?, class(c"NSFileManager")?);
+    let url = |p: &std::path::Path| -> std::io::Result<Retained<AnyObject>> {
+        let c = std::ffi::CString::new(p.to_string_lossy().as_bytes())?;
+        unsafe {
+            let s: Retained<AnyObject> = msg_send![ns_string, stringWithUTF8String: c.as_ptr()];
+            Ok(msg_send![ns_url, fileURLWithPath: &*s])
+        }
+    };
+    let describe = |e: *mut AnyObject, or: &str| -> String {
+        let text: *const std::ffi::c_char = unsafe {
+            if e.is_null() {
+                return or.to_string();
+            }
+            let d: *mut AnyObject = msg_send![e, localizedDescription];
+            if d.is_null() { std::ptr::null() } else { msg_send![d, UTF8String] }
+        };
+        if text.is_null() { or.to_string() } else { unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy().into_owned() }
+    };
+    objc2::rc::autoreleasepool(|_| {
+        let (from, to) = (url(from)?, url(to)?);
+        // The block runs before `coordinate...` returns, or not at all.
+        let result = std::cell::RefCell::new(Err("the write was not granted".to_string()));
+        let write = block2::StackBlock::new(|at: *mut AnyObject| {
+            let mut err: *mut AnyObject = std::ptr::null_mut();
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let no_url: *mut *mut AnyObject = std::ptr::null_mut();
+            let ok: bool = unsafe {
+                let m: Retained<AnyObject> = msg_send![manager, defaultManager];
+                msg_send![&*m, replaceItemAtURL: at, withItemAtURL: &*from, backupItemName: none, options: 0usize, resultingItemURL: no_url, error: &mut err]
+            };
+            *result.borrow_mut() = if ok { Ok(()) } else { Err(describe(err, "replace failed")) };
+        });
+        let mut err: *mut AnyObject = std::ptr::null_mut();
+        unsafe {
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let alloc: objc2::rc::Allocated<AnyObject> = msg_send![coordinator, alloc];
+            let c: Retained<AnyObject> = msg_send![alloc, initWithFilePresenter: none];
+            // NSFileCoordinatorWritingForReplacing.
+            let _: () = msg_send![&*c, coordinateWritingItemAtURL: &*to, options: 8usize, error: &mut err, byAccessor: &*write];
+        }
+        if !err.is_null() {
+            return Err(other(&describe(err, "not coordinated")));
+        }
+        let r = result.borrow().clone();
+        r.map_err(|e| other(&e))
+    })
+}
+
 #[cfg(all(test, not(target_os = "ios")))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_replace_keeps_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("pk-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("new save.sav"), dir.join("colony.sav"));
+        std::fs::write(&to, b"v1").unwrap();
+        assert!(replace_coordinated(&from, &to).is_err(), "nothing to put there");
+        assert_eq!(std::fs::read(&to).unwrap(), b"v1");
+        std::fs::write(&from, b"v2").unwrap();
+        replace_coordinated(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"v2");
+        assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder backend whose uploads fail when told to.
+    struct Flaky(DirBackend, std::sync::Arc<AtomicBool>);
+
+    impl Backend for Flaky {
+        fn available(&self) -> bool {
+            true
+        }
+        fn get(&self, key: &str) -> Option<String> {
+            self.0.get(key)
+        }
+        fn keys(&self) -> Vec<String> {
+            self.0.keys()
+        }
+        fn set(&self, key: &str, value: Option<&str>) {
+            self.0.set(key, value)
+        }
+        fn sync(&self) {}
+        fn resolve_docs(&self) -> Option<PathBuf> {
+            self.0.resolve_docs()
+        }
+        fn put(&self, docs: &std::path::Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+            if self.1.load(Ordering::Relaxed) { Err(std::io::Error::other("iCloud is full")) } else { self.0.put(docs, name, bytes) }
+        }
+        fn fetch(&self, docs: &std::path::Path, name: &str) -> Fetch {
+            self.0.fetch(docs, name)
+        }
+        fn remove(&self, docs: &std::path::Path, name: &str) {
+            self.0.remove(docs, name)
+        }
+        fn take_changed(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_last_save_outlives_a_failed_upload() {
+        let dir = std::env::temp_dir().join(format!("pk-cloud-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let full = std::sync::Arc::new(AtomicBool::new(false));
+        let c = Cloud { backend: Box::new(Flaky(DirBackend::new(dir.clone()), full.clone())), tx: Mutex::new(mpsc::channel().0) };
+        let files = || {
+            let mut v: Vec<String> = std::fs::read_dir(dir.join("docs")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        // As Deadwall does it: a new name each time, then the old file removed.
+        let save = |n: u32| {
+            run(&c, Job::Put(format!("colony-{n}.sav"), vec![n as u8], vec![("game".into(), format!("{n} dev colony-{n}.sav IPHONE"))]));
+            run(&c, Job::Remove(format!("colony-{}.sav", n - 1)));
+        };
+        save(1);
+        save(2);
+        assert_eq!(files(), ["colony-2.sav"]);
+        full.store(true, Ordering::Relaxed);
+        save(3);
+        assert_eq!(files(), ["colony-2.sav"], "still there, and still what the key names");
+        assert!(take_failed().contains(&"colony-3.sav".to_string()));
+        full.store(false, Ordering::Relaxed);
+        save(4);
+        run(&c, Job::Remove("colony-2.sav".into()));
+        assert_eq!(files(), ["colony-4.sav"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn folder_backend_keys_documents_and_changes() {

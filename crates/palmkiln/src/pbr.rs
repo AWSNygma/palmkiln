@@ -338,6 +338,10 @@ pub(crate) struct Item {
     pub group: u32,
     pub blend: bool,
     pub shadow: bool,
+    /// The transform mirrors, so the triangles wind the other way.
+    pub mirrored: bool,
+    /// The node's skin, or u32::MAX.
+    pub skin: u32,
     pub inst: Instance,
 }
 
@@ -527,6 +531,9 @@ impl PbrScene {
 
     /// Draw a model at `transform`.
     pub fn draw_model(&mut self, model: &Model, transform: Mat4, opts: &DrawOpts) {
+        if opts.opacity <= 0.0 {
+            return;
+        }
         let info = &*model.info;
         let world: &[Mat4] = match opts.pose {
             Some(pose) => {
@@ -535,12 +542,10 @@ impl PbrScene {
             }
             None => &info.rest_world,
         };
-        // Bounding sphere: the rest bounds, grown for animated characters whose limbs move.
-        let (c, r) = info.sphere;
+        let (c, r) = if opts.pose.is_some() { info.posed_sphere(world) } else { info.sphere };
         let scale = transform.x_axis.truncate().length().max(transform.y_axis.truncate().length()).max(transform.z_axis.truncate().length());
-        let grow = if info.skinned && opts.pose.is_some() { 1.35 } else { 1.0 };
         let group = self.groups.len() as u32;
-        self.groups.push((transform.transform_point3(c), r * scale * grow + 1e-3));
+        self.groups.push((transform.transform_point3(c), r * scale + 1e-3));
         // Joint palettes, as rows of the model-space joint matrices.
         self.pal_base.clear();
         for p in &info.palettes {
@@ -570,15 +575,23 @@ impl PbrScene {
         tint[3] *= opts.opacity.clamp(0.0, 1.0);
         let params = [opts.flash.clamp(0.0, 1.0), opts.unlit as u32 as f32, opts.uv_offset[0], opts.uv_offset[1]];
         for (ni, node) in info.nodes.iter().enumerate() {
-            let Some(mi) = node.mesh else { continue };
+            let Some(mi) = node.mesh.filter(|_| info.in_scene[ni]) else { continue };
             if mi < 64 && opts.hidden_meshes & (1 << mi) != 0 {
                 continue;
             }
             let mesh = &info.meshes[mi];
             let skinned = node.skin.and_then(|s| info.skin_palette.get(s)).filter(|_| mesh.skinned);
-            let (m, joint_base) = match skinned {
-                Some((pal, _)) => (transform, self.pal_base[*pal]),
-                None => (transform * world[ni], NO_JOINTS),
+            let (m, joint_base, det) = match skinned {
+                Some((pal, joints)) => {
+                    // The joints move a skinned mesh; a mirrored skeleton mirrors in all of them.
+                    let p = &info.palettes[*pal];
+                    let j = joints.first().map_or(1.0, |&j| (world[p.joints[j as usize]] * p.inverse_bind[j as usize]).determinant());
+                    (transform, self.pal_base[*pal], transform.determinant() * j)
+                }
+                None => {
+                    let m = transform * world[ni];
+                    (m, NO_JOINTS, m.determinant())
+                }
             };
             let (wb, wc) = self.mesh_weights[mi];
             for (k, pm) in mesh.prim_materials.iter().enumerate() {
@@ -591,7 +604,9 @@ impl PbrScene {
                     group,
                     blend,
                     shadow: opts.cast_shadow,
-                    inst: Instance { model: m.to_cols_array_2d(), tint, params, idx0: [joint_base, 0, 0, 0], idx1: [wb, wc, 0, 0] },
+                    mirrored: det < 0.0,
+                    skin: node.skin.map_or(u32::MAX, |s| s as u32),
+                    inst: Instance { model: m.to_cols_array_2d(), tint, params, idx0: [joint_base, 0, 0, 0], idx1: [wb, wc, 0, if blend_all { opts.opacity.clamp(0.0, 1.0) } else { 1.0f32 }.to_bits()] },
                 });
             }
         }

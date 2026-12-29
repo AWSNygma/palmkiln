@@ -71,6 +71,7 @@ impl Ring {
 struct Shared {
     ring: Ring,
     stop: AtomicBool,
+    looped: bool,
     /// The decoder reached the end of a track that doesn't loop.
     done: AtomicBool,
     /// Callbacks that found the ring short (the decoder fell behind).
@@ -97,9 +98,11 @@ pub struct StreamHandle {
 }
 
 impl StreamHandle {
-    /// A track that doesn't loop has played to its end.
+    /// A track that doesn't loop has played to its end, or was dropped before it did
+    /// (`Audio::remove_source`, or at once when there is no audio device or `PK_MUTE` is
+    /// set, so a game that waits for a track doesn't wait forever in a muted run).
     pub fn finished(&self) -> bool {
-        self.drained.load(Ordering::Acquire)
+        self.drained.load(Ordering::Acquire) || (!self.shared.looped && self.shared.stop.load(Ordering::Acquire))
     }
 
     /// Times the audio callback found nothing decoded (the decoder thread fell behind).
@@ -131,6 +134,7 @@ impl MusicStream {
             // About a second ahead.
             ring: Ring::new(rate as usize * 2),
             stop: AtomicBool::new(false),
+            looped,
             done: AtomicBool::new(false),
             underruns: AtomicU32::new(0),
             error: std::sync::Mutex::new(None),
@@ -138,7 +142,7 @@ impl MusicStream {
         let s = shared.clone();
         std::thread::Builder::new()
             .name("palmkiln-music".into())
-            .spawn(move || decode_loop(&mut *dec, &s, looped, rate))
+            .spawn(move || decode_loop(&mut *dec, &s, rate))
             .map_err(|e| e.to_string())?;
         let drained = Arc::new(AtomicBool::new(false));
         let handle = StreamHandle { shared: shared.clone(), drained: drained.clone() };
@@ -229,7 +233,7 @@ fn decoder(bytes: Arc<Vec<u8>>) -> Result<Box<dyn Decoder>, String> {
 }
 
 /// The decoder thread: keep the ring about full, stereo at `rate`, until told to stop.
-fn decode_loop(dec: &mut dyn Decoder, s: &Shared, looped: bool, rate: u32) {
+fn decode_loop(dec: &mut dyn Decoder, s: &Shared, rate: u32) {
     let ch = dec.channels().clamp(1, 2);
     let step = dec.rate() as f64 / rate as f64;
     let mut block: Vec<i16> = Vec::new();
@@ -241,11 +245,14 @@ fn decode_loop(dec: &mut dyn Decoder, s: &Shared, looped: bool, rate: u32) {
     let mut pos = 0.0f64;
     let mut prev = [0.0f32; 2];
     let mut finished = false;
+    // Frames decoded since the start of the file, this time round.
+    let mut played = 0usize;
     while !s.stop.load(Ordering::Acquire) {
         if sent < out.len() {
             sent += s.ring.push(&out[sent..]);
             if sent < out.len() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                // The ring holds over a second; a few looks before it's half empty are plenty.
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
             continue;
         }
@@ -266,6 +273,7 @@ fn decode_loop(dec: &mut dyn Decoder, s: &Shared, looped: bool, rate: u32) {
             }
         };
         let frames = block.len() / ch;
+        played += frames;
         let frame = |i: usize| -> [f32; 2] {
             let a = block[i * ch] as f32 / 32768.0;
             let b = if ch == 2 { block[i * ch + 1] as f32 / 32768.0 } else { a };
@@ -290,8 +298,16 @@ fn decode_loop(dec: &mut dyn Decoder, s: &Shared, looped: bool, rate: u32) {
                 prev = frame(frames - 1);
             }
         }
-        if !more && !(looped && dec.rewind().is_ok()) {
-            finished = true;
+        if !more {
+            // A file with nothing to play (no samples, or broken from its first block) would
+            // loop without ever filling the ring or resting.
+            finished = !s.looped || played == 0 || dec.rewind().is_err();
+            if s.looped && played == 0 {
+                if let Ok(mut err) = s.error.lock() {
+                    err.get_or_insert_with(|| "nothing to play".into());
+                }
+            }
+            played = 0;
         }
     }
 }
@@ -599,6 +615,27 @@ mod tests {
         let (l, _) = play(&mut s, 4800, 48_000);
         assert!(l[4000..].iter().fold(0.0f32, |m, v| m.max(v.abs())) > 0.45, "faded in");
         assert!(MusicStream::from_bytes(b"nope".to_vec(), false, 48_000).is_err());
+    }
+
+    #[test]
+    fn an_empty_loop_stops_and_a_dropped_track_is_finished() {
+        let (s, h) = MusicStream::from_bytes(wav(0.0, 48_000), true, 48_000).unwrap();
+        for _ in 0..100 {
+            if s.shared.done.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s.shared.done.load(Ordering::Acquire), "its thread ended instead of spinning");
+        assert_eq!(h.error().as_deref(), Some("nothing to play"));
+        // What a muted `Audio` does with a source: drop it unplayed.
+        let (s, h) = MusicStream::from_bytes(wav(0.5, 48_000), false, 48_000).unwrap();
+        assert!(!h.finished());
+        drop(s);
+        assert!(h.finished());
+        let (s, h) = MusicStream::from_bytes(wav(0.5, 48_000), true, 48_000).unwrap();
+        drop(s);
+        assert!(!h.finished(), "a loop never finishes");
     }
 
     #[cfg(feature = "ogg")]

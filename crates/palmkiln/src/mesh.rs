@@ -48,7 +48,14 @@ impl MeshData {
             let n = nm.transform_vector3(Vec3::from(v.normal)).normalize_or_zero();
             self.vertices.push(Vertex3 { pos: p.into(), normal: n.into(), color: v.color, surface: v.surface, uv: v.uv });
         }
+        let from = self.indices.len();
         self.indices.extend(other.indices.iter().map(|i| i + base));
+        if m.determinant() < 0.0 {
+            // A mirror turns the triangles inside out: wind them the other way.
+            for t in self.indices[from..].chunks_exact_mut(3) {
+                t.swap(1, 2);
+            }
+        }
     }
 
     pub fn transformed(&self, m: Mat4) -> MeshData {
@@ -117,6 +124,23 @@ impl Model {
     }
 }
 
+/// What the `gltf` crate's reader takes for granted: every attribute has one value a vertex,
+/// and indices are whole numbers.
+#[cfg(feature = "gltf")]
+pub(crate) fn check_primitive(prim: &gltf::Primitive) -> Result<(), String> {
+    use gltf::accessor::DataType;
+    let Some(n) = prim.get(&gltf::Semantic::Positions).map(|a| a.count()) else { return Ok(()) };
+    for (semantic, a) in prim.attributes() {
+        if a.count() != n {
+            return Err(format!("{} {semantic:?} for {n} vertices", a.count()));
+        }
+    }
+    match prim.indices().map(|a| a.data_type()) {
+        None | Some(DataType::U8 | DataType::U16 | DataType::U32) => Ok(()),
+        Some(t) => Err(format!("indices of type {t:?}")),
+    }
+}
+
 /// Load a GLB. `image` resolves external image URIs (relative to the GLB) to decoded
 /// images; embedded PNGs are decoded directly. Parts are sorted by name.
 #[cfg(feature = "gltf")]
@@ -151,6 +175,7 @@ pub fn load_glb(bytes: &[u8], image: &mut dyn FnMut(&str) -> Option<crate::image
                 if prim.mode() != gltf::mesh::Mode::Triangles {
                     continue;
                 }
+                check_primitive(&prim).map_err(|e| format!("mesh {}: {e}", mesh.name().unwrap_or("")))?;
                 let reader = prim.reader(|b| match b.source() {
                     gltf::buffer::Source::Bin => blob,
                     _ => None,
@@ -185,6 +210,9 @@ pub fn load_glb(bytes: &[u8], image: &mut dyn FnMut(&str) -> Option<crate::image
                 match reader.read_indices() {
                     Some(idx) => data.indices.extend(idx.into_u32().map(|i| i + base)),
                     None => data.indices.extend(base..base + positions.len() as u32),
+                }
+                if data.indices.iter().any(|&i| i as usize >= data.vertices.len()) {
+                    return Err(format!("mesh {}: index out of range", mesh.name().unwrap_or("")));
                 }
             }
             model.parts.push(Part { name: node.name().unwrap_or("").to_string(), mesh: data, transform: world });
@@ -352,6 +380,62 @@ mod tests {
         let (c, r) = m.bounding_sphere();
         assert!(m.vertices.iter().all(|v| Vec3::from(v.pos).distance(c) <= r + 1e-4));
         assert_eq!(MeshData::default().bounding_sphere(), (Vec3::ZERO, 0.0));
+    }
+
+    #[test]
+    fn a_mirrored_copy_still_faces_outward() {
+        let mut b = MeshBuilder::new();
+        b.cube(Vec3::new(3.0, 0.0, 0.0), Vec3::ONE, rgb(0xffffff));
+        let m = b.finish();
+        let outward = |m: &MeshData| {
+            m.indices.chunks_exact(3).all(|t| {
+                let v = |i: usize| &m.vertices[t[i] as usize];
+                let p = |i: usize| Vec3::from(v(i).pos);
+                (p(1) - p(0)).cross(p(2) - p(0)).dot(Vec3::from(v(0).normal)) > 0.0
+            })
+        };
+        assert_eq!(outward(&m), outward(&m.transformed(Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)))));
+        assert_eq!(outward(&m), outward(&m.transformed(Mat4::from_scale(Vec3::new(-1.0, -1.0, 1.0)))));
+    }
+
+    /// A GLB whose attributes disagree, or whose indices aren't integers, is an error.
+    #[cfg(feature = "gltf")]
+    #[test]
+    fn malformed_primitives_are_errors() {
+        let glb = |attributes: &str, extra: &str| {
+            let json = format!(
+                r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],
+                "meshes":[{{"primitives":[{{"attributes":{{{attributes}}}{extra}}}]}}],
+                "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+                {{"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}},
+                {{"bufferView":0,"componentType":5126,"count":3,"type":"SCALAR"}},
+                {{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}}],
+                "bufferViews":[{{"buffer":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":12}}],"buffers":[{{"byteLength":48}}]}}"#
+            );
+            let mut json = json.into_bytes();
+            while !json.len().is_multiple_of(4) {
+                json.push(b' ');
+            }
+            let mut bin: Vec<u8> = bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).to_vec();
+            bin.extend_from_slice(bytemuck::cast_slice(&[0u32, 1, 9]));
+            let mut f = b"glTF".to_vec();
+            f.extend(2u32.to_le_bytes());
+            f.extend((12 + 8 + json.len() as u32 + 8 + bin.len() as u32).to_le_bytes());
+            f.extend((json.len() as u32).to_le_bytes());
+            f.extend(b"JSON");
+            f.extend(&json);
+            f.extend((bin.len() as u32).to_le_bytes());
+            f.extend(b"BIN\0");
+            f.extend(&bin);
+            f
+        };
+        let load = |f: Vec<u8>| load_glb(&f, &mut |_| None).map(|m| m.parts.len());
+        assert_eq!(load(glb(r#""POSITION":0,"NORMAL":0"#, "")), Ok(1));
+        for (attributes, extra, why) in [(r#""POSITION":0,"NORMAL":1"#, "", "2 Normals"), (r#""POSITION":0"#, r#","indices":2"#, "indices of type"), (r#""POSITION":0"#, r#","indices":3"#, "out of range")] {
+            assert!(load(glb(attributes, extra)).unwrap_err().contains(why), "{why}");
+            #[cfg(feature = "pbr")]
+            assert!(crate::model::ModelData::from_glb(&glb(attributes, extra)).unwrap_err().contains(why), "{why}");
+        }
     }
 
     /// A one-triangle GLB with a node transform and an embedded material colour.

@@ -197,8 +197,8 @@ impl Game for Demo {
         if ctx.keyboard.pressed(palmkiln::KeyCode::Backspace) {
             self.typed.pop();
         }
-        if self.typed.len() > 40 {
-            self.typed.drain(..self.typed.len() - 40);
+        while self.typed.len() > 40 {
+            self.typed.remove(0);
         }
         if self.t >= self.switch_at {
             self.switch_at += 10.0;

@@ -253,6 +253,14 @@ pub fn decode(bytes: &[u8]) -> Result<TextureData, String> {
     if width == 0 {
         return Err("ktx2: zero width".into());
     }
+    // Past what any Apple GPU holds. The sizes below come from the file, so they are checked
+    // before anything is allocated for them.
+    if width > 16384 || height > 16384 || depth > 2048 {
+        return Err(format!("ktx2: {width} x {height} x {depth} is too large"));
+    }
+    if level_count > 32 - width.max(height).max(depth).leading_zeros() {
+        return Err(format!("ktx2: {level_count} mip levels for {width} x {height} x {depth}"));
+    }
     let mut levels = Vec::with_capacity(level_count as usize);
     let mut decoder = None;
     for level in 0..level_count {
@@ -263,6 +271,9 @@ pub fn decode(bytes: &[u8]) -> Result<TextureData, String> {
         let data = bytes.get(offset..offset.checked_add(length).ok_or("ktx2: bad level")?).ok_or("ktx2: level outside the file")?;
         let (w, h, d) = ((width >> level).max(1), (height >> level).max(1), (depth >> level).max(1));
         let expect = format.level_bytes(w, h) * d as usize;
+        if scheme == 2 && full != expect {
+            return Err(format!("ktx2: level {level} unpacks to {full} bytes, expected {expect}"));
+        }
         let pixels = match scheme {
             0 => data.to_vec(),
             2 => {
@@ -317,6 +328,18 @@ mod tests {
         let mut f = rgba_file(2, 2, false, &[0; 16]);
         f.truncate(f.len() - 1);
         assert!(decode(&f).is_err());
+        // Sizes in the file are not trusted: each of these asked for terabytes, or overflowed.
+        let patch = |at: usize, v: &[u8]| {
+            let mut f = rgba_file(2, 2, false, &[0; 16]);
+            f[at..at + v.len()].copy_from_slice(v);
+            f
+        };
+        let mut packed = patch(44, &2u32.to_le_bytes());
+        packed[96..104].copy_from_slice(&(u64::MAX / 2 + 1).to_le_bytes());
+        assert!(decode(&packed).unwrap_err().contains("unpacks to"));
+        assert!(decode(&patch(40, &u32::MAX.to_le_bytes())).unwrap_err().contains("mip levels"));
+        assert!(decode(&patch(20, &u32::MAX.to_le_bytes())).unwrap_err().contains("too large"));
+        assert!(decode(&patch(80, &u64::MAX.to_le_bytes())).is_err());
     }
 
     #[cfg(feature = "pbr")]

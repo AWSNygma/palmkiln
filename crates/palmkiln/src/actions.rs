@@ -18,7 +18,7 @@
 use crate::input::{KeyCode, Keyboard, V2};
 use crate::math::Rect;
 use crate::pads::{Button, Pads};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Something that holds a button-like action down.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +78,8 @@ pub struct Actions {
     binds: Vec<(String, Bind)>,
     axes: Vec<(String, Axis)>,
     state: HashMap<String, State>,
+    /// Actions left without a key, button or stick by `clear`, for `to_text`.
+    cleared: BTreeSet<String>,
     /// Stick values below this count as 0 (default 0.2), and the rest is rescaled to 0..1.
     pub dead_zone: f32,
 }
@@ -89,6 +91,9 @@ impl Actions {
 
     /// Add a binding to an action (an action may have any number).
     pub fn bind(&mut self, action: &str, b: Bind) -> &mut Self {
+        if !matches!(b, Bind::Region(_)) {
+            self.cleared.remove(action);
+        }
         self.binds.push((action.to_string(), b));
         self.state.entry(action.to_string()).or_default();
         self
@@ -96,6 +101,7 @@ impl Actions {
 
     /// Add a source to an axis.
     pub fn axis(&mut self, name: &str, a: Axis) -> &mut Self {
+        self.cleared.remove(name);
         self.axes.push((name.to_string(), a));
         self.state.entry(name.to_string()).or_default();
         self
@@ -105,6 +111,7 @@ impl Actions {
     pub fn clear(&mut self, action: &str) {
         self.binds.retain(|b| b.0 != action);
         self.axes.retain(|a| a.0 != action);
+        self.cleared.insert(action.to_string());
     }
 
     /// The bindings of `action`.
@@ -203,7 +210,8 @@ impl Actions {
     }
 
     /// The key and controller bindings as text, one per line (`jump key Space`,
-    /// `jump pad A`, `move_x keys A D`, `move_x stick LeftX`). Regions are layout, not
+    /// `jump pad A`, `move_x keys A D`, `move_x stick LeftX`; `jump none` for one `clear`ed and
+    /// not bound again, so its defaults don't come back with the next launch). Regions are layout, not
     /// settings, so they aren't saved.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
@@ -221,6 +229,9 @@ impl Actions {
                 Axis::Stick(s) => out.push_str(&format!("{n} stick {s:?}\n")),
             }
         }
+        for n in &self.cleared {
+            out.push_str(&format!("{n} none\n"));
+        }
         out
     }
 
@@ -228,8 +239,13 @@ impl Actions {
     /// `to_text`); regions stay. Returns the first bad line, if any, after applying the rest.
     pub fn load_text(&mut self, text: &str) -> Result<(), String> {
         let mut parsed: Vec<(String, Result<Bind, Axis>)> = Vec::new();
+        let mut none: Vec<String> = Vec::new();
         let mut err = None;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            if let Some(n) = line.strip_suffix("none").filter(|n| n.ends_with(char::is_whitespace)) {
+                none.push(n.trim().to_string());
+                continue;
+            }
             match parse_line(line) {
                 Ok(p) => parsed.push(p),
                 Err(e) => {
@@ -237,12 +253,13 @@ impl Actions {
                 }
             }
         }
-        let mut names: Vec<&str> = parsed.iter().map(|p| p.0.as_str()).collect();
+        let mut names: Vec<&str> = parsed.iter().map(|p| p.0.as_str()).chain(none.iter().map(String::as_str)).collect();
         names.dedup();
         for n in &names {
             self.binds.retain(|b| b.0 != *n || matches!(b.1, Bind::Region(_)));
             self.axes.retain(|a| a.0 != *n);
         }
+        self.cleared.extend(none);
         for (n, p) in parsed {
             match p {
                 Ok(b) => {
@@ -342,5 +359,22 @@ mod tests {
         assert_eq!(jump, vec![Bind::Region(Rect::new(0.0, 0.0, 100.0, 100.0)), Bind::Key(KeyCode::Enter)], "regions stay");
         assert!(b.to_text().contains("move_y stick LeftY") && !b.to_text().contains("move_y keys"));
         assert!(b.to_text().contains("move_x keys A D"), "actions not in the text keep their bindings");
+    }
+
+    #[test]
+    fn an_action_left_unbound_stays_unbound() {
+        let mut a = actions();
+        a.clear("jump");
+        a.clear("move_y");
+        a.axis("move_y", Axis::Stick(Stick::LeftY));
+        let text = a.to_text();
+        assert!(text.contains("jump none\n") && !text.contains("move_y none"), "{text}");
+        // The next launch: the defaults, then the player's.
+        let mut b = actions();
+        b.load_text(&text).unwrap();
+        assert!(b.bindings("jump").all(|b| matches!(b, Bind::Region(_))), "only the touch button is left");
+        assert_eq!(b.to_text(), text);
+        b.bind("jump", Bind::Key(KeyCode::W));
+        assert!(!b.to_text().contains("none"));
     }
 }

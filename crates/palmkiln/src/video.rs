@@ -18,7 +18,7 @@ use crate::gfx::{Filter, Renderer};
 use crate::sprite::TexId;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{msg_send, Encode, Encoding};
+use objc2::{msg_send, Encode, Encoding, RefEncode};
 use std::ffi::c_void;
 use std::path::Path;
 
@@ -54,6 +54,50 @@ struct CGSize {
 
 unsafe impl Encode for CGSize {
     const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+}
+
+/// `CGAffineTransform`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Affine {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    tx: f64,
+    ty: f64,
+}
+
+unsafe impl Encode for Affine {
+    const ENCODING: Encoding = Encoding::Struct("CGAffineTransform", &[f64::ENCODING; 6]);
+}
+
+impl Affine {
+    /// Quarter turns clockwise the picture needs to stand upright. Phones record sideways and
+    /// say so here; other transforms (scales, slants) aren't used by video files.
+    fn quarter_turns(self) -> u8 {
+        if self.a.abs() >= self.b.abs() {
+            if self.a < 0.0 { 2 } else { 0 }
+        } else if self.b > 0.0 {
+            1
+        } else {
+            3
+        }
+    }
+}
+
+/// `CMSampleBufferRef`'s target, for messages that return one (debug builds check the type).
+#[repr(C)]
+struct OpaqueSampleBuffer([u8; 0]);
+
+unsafe impl RefEncode for OpaqueSampleBuffer {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("opaqueCMSampleBuffer", &[]));
+}
+
+/// The output's next sample, null at the end; the caller releases it.
+unsafe fn copy_next(output: &AnyObject) -> *mut c_void {
+    let s: *mut OpaqueSampleBuffer = unsafe { msg_send![output, copyNextSampleBuffer] };
+    s as *mut c_void
 }
 
 #[link(name = "AVFoundation", kind = "framework")]
@@ -197,6 +241,11 @@ pub struct Video {
     output: Retained<AnyObject>,
     w: u32,
     h: u32,
+    /// Quarter turns clockwise from the stored picture to the upright one.
+    turns: u8,
+    /// Size of `pixels` and the texture, upright. Usually `w` x `h`; the stored picture
+    /// differs when its pixels aren't square.
+    stored: (u32, u32),
     duration: f64,
     /// Seconds into the video (the game's clock).
     clock: f64,
@@ -219,8 +268,14 @@ impl Video {
         let track = first_track(&asset, "vide").ok_or("video: no video track")?;
         let size: CGSize = unsafe { msg_send![&*track, naturalSize] };
         let dur: CMTime = unsafe { msg_send![&*asset, duration] };
+        let turns = {
+            let t: Affine = unsafe { msg_send![&*track, preferredTransform] };
+            t.quarter_turns()
+        };
+        let (w, h) = (size.w.round().max(1.0) as u32, size.h.round().max(1.0) as u32);
+        let (w, h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
         let (reader, output) = Self::video_reader(&asset, &track, 0.0)?;
-        Ok(Video { asset, track, reader, output, w: size.w.round().max(1.0) as u32, h: size.h.round().max(1.0) as u32, duration: dur.seconds(), clock: 0.0, pending: None, pixels: Vec::new(), shown: 0, tex: None, ended: false, looping: false })
+        Ok(Video { asset, track, reader, output, w, h, turns, stored: (0, 0), duration: dur.seconds(), clock: 0.0, pending: None, pixels: Vec::new(), shown: 0, tex: None, ended: false, looping: false })
     }
 
     /// A reader of the video track from `start` seconds.
@@ -230,7 +285,8 @@ impl Video {
         reader_from(asset, track, &settings, start)
     }
 
-    /// Pixels, from the video track.
+    /// The size to draw it at, in pixels, upright (a video recorded in portrait is taller than
+    /// wide).
     pub fn size(&self) -> (u32, u32) {
         (self.w, self.h)
     }
@@ -276,7 +332,7 @@ impl Video {
     /// The next sample from the reader.
     fn read_sample(&mut self) -> Read {
         objc2::rc::autoreleasepool(|_| unsafe {
-            let sample: *mut c_void = msg_send![&*self.output, copyNextSampleBuffer];
+            let sample = copy_next(&self.output);
             if sample.is_null() {
                 // AVAssetReaderStatusFailed = 3.
                 let status: isize = msg_send![&*self.reader, status];
@@ -290,8 +346,8 @@ impl Video {
         })
     }
 
-    /// A sample's picture into `self.pixels` (BGRA into RGBA); false if it has none of the
-    /// track's size.
+    /// A sample's picture, turned upright, into `self.pixels` (BGRA into RGBA); false if it
+    /// has none.
     fn convert(&mut self, sample: &Sample) -> bool {
         unsafe {
             let pb = CMSampleBufferGetImageBuffer(sample.0);
@@ -300,11 +356,23 @@ impl Video {
             }
             let (w, h, row) = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), CVPixelBufferGetBytesPerRow(pb));
             let base = CVPixelBufferGetBaseAddress(pb) as *const u8;
-            let ok = !base.is_null() && w == self.w as usize && h == self.h as usize;
+            let ok = !base.is_null() && w > 0 && h > 0;
             if ok {
                 self.pixels.resize(w * h * 4, 0);
+                self.stored = if self.turns % 2 == 1 { (h as u32, w as u32) } else { (w as u32, h as u32) };
                 for y in 0..h {
                     let src = std::slice::from_raw_parts(base.add(y * row), w * 4);
+                    if self.turns != 0 {
+                        for (x, s) in src.chunks_exact(4).enumerate() {
+                            let i = match self.turns {
+                                1 => x * h + (h - 1 - y),
+                                2 => (h - 1 - y) * w + (w - 1 - x),
+                                _ => (w - 1 - x) * h + y,
+                            };
+                            self.pixels[i * 4..i * 4 + 4].copy_from_slice(&[s[2], s[1], s[0], 255]);
+                        }
+                        continue;
+                    }
                     let dst = &mut self.pixels[y * w * 4..(y + 1) * w * 4];
                     for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
                         d.copy_from_slice(&[s[2], s[1], s[0], 255]);
@@ -388,8 +456,14 @@ impl Video {
             if self.convert(&sample) {
                 self.shown += 1;
                 match self.tex {
-                    Some(t) => gfx.update_texture(t, &self.pixels),
-                    None => self.tex = Some(gfx.create_texture(self.w, self.h, &self.pixels, Filter::Linear)),
+                    Some(t) if gfx.texture_size(t) == Some(self.stored) => gfx.update_texture(t, &self.pixels),
+                    old => {
+                        // The first frame, or the stored size changed part way (rare).
+                        if let Some(t) = old {
+                            gfx.destroy_texture(t);
+                        }
+                        self.tex = Some(gfx.create_texture(self.stored.0, self.stored.1, &self.pixels, Filter::Linear));
+                    }
                 }
             }
         }
@@ -423,7 +497,7 @@ fn audio_clip(asset: &AnyObject) -> Result<Clip, String> {
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let more = objc2::rc::autoreleasepool(|_| unsafe {
-            let sample: *mut c_void = msg_send![&*output, copyNextSampleBuffer];
+            let sample = copy_next(&output);
             if sample.is_null() {
                 return false;
             }
@@ -496,6 +570,49 @@ mod tests {
         assert_eq!(k.shown, 1);
         assert!(!k.update(&mut r, 0.6));
         assert!(k.ended());
+    }
+
+    #[test]
+    fn a_video_recorded_sideways_stands_upright() {
+        // The test clip with its first track's matrix (in `tkhd`, 16.16 fixed point) turned.
+        let plain = std::fs::read(clip()).unwrap();
+        let tkhd = plain.windows(4).position(|w| w == b"tkhd").expect("a track");
+        let matrix = tkhd + 4 + 40;
+        let one = 0x1_0000i32;
+        assert_eq!(plain[matrix..matrix + 4], one.to_be_bytes(), "identity to start with");
+        let dir = std::env::temp_dir().join(format!("pk-video-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first_frame = |name: &str, [a, b, c, d]: [i32; 4]| {
+            let mut f = plain.clone();
+            for (i, v) in [(0, a), (1, b), (3, c), (4, d)] {
+                f[matrix + i * 4..matrix + i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+            }
+            let p = dir.join(name);
+            std::fs::write(&p, f).unwrap();
+            let mut v = Video::open(&p).unwrap();
+            let px = v.read().unwrap().1;
+            (v.size(), v.stored, px)
+        };
+        let (size, _, flat) = first_frame("0.mp4", [one, 0, 0, one]);
+        assert_eq!(size, (64, 36));
+        let at = |px: &[u8], w: usize, x: usize, y: usize| px[(y * w + x) * 4..(y * w + x) * 4 + 4].to_vec();
+        // Every pixel lands where a turn by hand puts it (right, half, left).
+        for (name, m, turns) in [("90.mp4", [0, one, -one, 0], 1), ("180.mp4", [-one, 0, 0, -one], 2), ("270.mp4", [0, -one, one, 0], 3)] {
+            let (size, stored, px) = first_frame(name, m);
+            assert_eq!(size, if turns == 2 { (64, 36) } else { (36, 64) }, "{name}");
+            assert_eq!(size, stored);
+            for y in 0..36 {
+                for x in 0..64 {
+                    let (nx, ny) = match turns {
+                        1 => (35 - y, x),
+                        2 => (63 - x, 35 - y),
+                        _ => (y, 63 - x),
+                    };
+                    assert_eq!(at(&px, size.0 as usize, nx, ny), at(&flat, 64, x, y), "{name} {x},{y}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

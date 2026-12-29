@@ -24,7 +24,9 @@ use std::cell::RefCell;
 
 thread_local! {
     static PENDING: RefCell<Option<Box<dyn Game>>> = const { RefCell::new(None) };
-    static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
+    /// Never dropped: `exit` (a capture, `quit`) destroys thread locals, and the renderer can't
+    /// be taken down once wgpu's own are gone.
+    static CORE: RefCell<Option<std::mem::ManuallyDrop<Core>>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Retained<UIWindow>>> = const { RefCell::new(None) };
     static LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
     /// The screen's native points-to-pixels scale (before `platform::screen_scale`).
@@ -37,6 +39,8 @@ thread_local! {
     /// handed to UIKit and the elements. Updated in place while the names stay the same,
     /// rebuilt when they change.
     static AX: RefCell<Option<AxCache>> = const { RefCell::new(None) };
+    /// The view is new and the renderer still draws to the one before it.
+    static NEW_LAYER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `PK_A11Y_LOG`, read once.
     static AX_LOG: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() };
 }
@@ -203,6 +207,17 @@ define_class!(
         #[unsafe(method(sceneDidEnterBackground:))]
         fn did_enter_background(&self, _scene: &UIScene) {
             with_core(|c| c.suspend());
+        }
+    }
+
+    impl SceneDelegate {
+        /// iOS took the scene away (to reclaim memory in the background, say) but may keep the
+        /// app running and connect a new one later: let go of the old window. The game and
+        /// its GPU resources stay.
+        #[unsafe(method(sceneDidDisconnect:))]
+        fn did_disconnect(&self, _scene: &UIScene) {
+            with_core(|c| c.suspend());
+            disconnect();
         }
     }
 
@@ -712,21 +727,16 @@ impl GameView {
                 c.gestures.slop *= s / c.ppp;
             }
             c.ppp = s;
+            let surface = |inst: &wgpu::Instance| unsafe { inst.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer_ptr)).expect("metal layer surface") };
             match c.gfx.as_mut() {
+                Some(g) if NEW_LAYER.with(|n| n.replace(false)) => g.replace_surface(surface, w, h),
                 Some(g) => {
                     if g.size() != (w, h) {
                         g.resize(w, h);
                     }
                 }
                 None => {
-                    c.gfx = Some(Renderer::new(
-                        |inst| unsafe {
-                            inst.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer_ptr))
-                                .expect("metal layer surface")
-                        },
-                        w,
-                        h,
-                    ));
+                    c.gfx = Some(Renderer::new(surface, w, h));
                 }
             }
         });
@@ -762,7 +772,27 @@ fn set_ax(e: &AxElement, t: &crate::sprite::Target, scale: f64) {
     }
 }
 
+/// Drop the window, view and display link of a scene that has gone.
+fn disconnect() {
+    if let Some(l) = LINK.with(|l| l.borrow_mut().take()) {
+        // Also releases the view, the link's target.
+        l.invalidate();
+    }
+    TEXT_INPUT.with(|t| t.borrow_mut().take());
+    TYPING.with(|t| t.set(false));
+    AX.with(|a| a.borrow_mut().take());
+    VIEW.with(|v| v.borrow_mut().take());
+    WINDOW.with(|w| w.borrow_mut().take());
+    crate::platform::set_keyboard_inset(0.0);
+    with_core(|c| {
+        // Touches and keys that were down never report going up.
+        c.gestures.reset();
+        c.keyboard.release_all();
+    });
+}
+
 fn connect(scene: &UIWindowScene, mtm: MainThreadMarker) {
+    disconnect();
     if is_pad() {
         // iPad windows can be resized freely; keep them big enough for the HUD and menus.
         let r: *mut AnyObject = unsafe { msg_send![scene, sizeRestrictions] };
@@ -792,12 +822,18 @@ fn connect(scene: &UIWindowScene, mtm: MainThreadMarker) {
     VIEW.with(|v| *v.borrow_mut() = Some(view.clone()));
     observe_keyboard();
 
-    let game = PENDING.with(|p| p.borrow_mut().take()).expect("game already started");
-    CORE.with(|c| *c.borrow_mut() = Some(Core::new(game, scale as f32)));
+    // The first scene starts the game; a later one shows the same game in its new window.
+    match PENDING.with(|p| p.borrow_mut().take()) {
+        Some(game) => CORE.with(|c| *c.borrow_mut() = Some(std::mem::ManuallyDrop::new(Core::new(game, scale as f32)))),
+        None => {
+            NEW_LAYER.with(|n| n.set(true));
+            crate::log::info("[ios] scene connected again");
+        }
+    }
 
     // 60 Hz: halves GPU/CPU work on 120 Hz ProMotion phones; plenty for an RTS.
     let link = unsafe { CADisplayLink::displayLinkWithTarget_selector(&view, sel!(step:)) };
-    link.setPreferredFrameRateRange(CAFrameRateRange { minimum: 30.0, maximum: 60.0, preferred: 60.0 });
+    link.setPreferredFrameRateRange(frame_rates(FPS.with(|f| f.get())));
     unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
     LINK.with(|l| *l.borrow_mut() = Some(link));
     WINDOW.with(|w| *w.borrow_mut() = Some(window));
@@ -843,19 +879,33 @@ pub(crate) fn haptic(h: crate::platform::Haptic) {
     }
 }
 
+thread_local! {
+    /// What `set_preferred_fps` last asked for (60 until then), for links made later.
+    static FPS: std::cell::Cell<u32> = const { std::cell::Cell::new(60) };
+}
+
+fn frame_rates(fps: u32) -> CAFrameRateRange {
+    let f = fps.clamp(15, 120) as f32;
+    CAFrameRateRange { minimum: (f * 0.5).max(15.0), maximum: f, preferred: f }
+}
+
 pub(crate) fn set_fps(fps: u32) {
+    FPS.with(|f| f.set(fps));
     // Above 60 needs `CADisableMinimumFrameDurationOnPhone` in Info.plist on iPhone; the
     // display link never exceeds what the screen can do.
-    let f = fps.clamp(15, 120) as f32;
     LINK.with(|l| {
         if let Some(l) = l.borrow().as_ref() {
-            l.setPreferredFrameRateRange(CAFrameRateRange { minimum: (f * 0.5).max(15.0), maximum: f, preferred: f });
+            l.setPreferredFrameRateRange(frame_rates(fps));
         }
     });
 }
 
 fn observe_keyboard() {
     use objc2_foundation::NSNotificationCenter;
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else { return };
     let obs: Retained<KeyboardObserver> = unsafe { msg_send![KeyboardObserver::alloc(mtm), init] };
     let center = NSNotificationCenter::defaultCenter();
@@ -1259,8 +1309,12 @@ impl crate::cloud::Backend for ICloud {
         crate::platform::write_atomic(&src, bytes)?;
         let fm = objc2_foundation::NSFileManager::defaultManager();
         let dest = Self::url(docs, name);
+        // Replace the copy in iCloud in one step: removing it first left nothing there if the
+        // new one then couldn't be moved in (iCloud full, signed out, or the app ended).
         if docs.join(name).exists() {
-            let _ = fm.removeItemAtURL_error(&dest);
+            return crate::cloud::replace_coordinated(&src, &docs.join(name)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&src);
+            });
         }
         let src_url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&src.to_string_lossy()));
         fm.setUbiquitous_itemAtURL_destinationURL_error(true, &src_url, &dest).map_err(|e| {
@@ -1463,11 +1517,11 @@ fn save_payloads(payloads: &NSArray<NSObject>, kind: &str) {
         let data: Option<Retained<AnyObject>> = unsafe { msg_send![&*p, JSONRepresentation] };
         let Some(data) = data else { continue };
         let n: usize = unsafe { msg_send![&*data, length] };
-        let ptr: *const u8 = unsafe { msg_send![&*data, bytes] };
+        let ptr: *const std::ffi::c_void = unsafe { msg_send![&*data, bytes] };
         if ptr.is_null() || n == 0 {
             continue;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, n) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
         let path = dir.join(format!("{stamp}-{kind}-{i}.json"));
         if crate::platform::write_atomic(&path, bytes).is_ok() {
             crate::log::info(format!("[diagnostics] saved {}", path.display()));

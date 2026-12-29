@@ -242,8 +242,9 @@ struct Page {
     rgba: Vec<u8>,
     packer: ShelfPacker,
     dirty: Option<(u32, u32, u32, u32)>,
-    /// `Text::clock` when the page was last drawn from.
+    /// `Text::clock` when the page was last drawn from, and the engine's frame.
     used: u64,
+    frame: u64,
 }
 
 /// Where glyph pages live on the GPU (the renderer; a stand-in in tests).
@@ -277,6 +278,8 @@ pub struct Text {
     glyphs: HashMap<u64, Glyph, Fx>,
     lines: Vec<Line>,
     clock: u64,
+    /// The engine's frame number (tests count their own).
+    now: fn() -> u64,
     /// Fonts to look in, per font, for characters it lacks (`set_fallbacks`).
     fallbacks: Vec<Vec<usize>>,
     /// Line breaks of long or wrapped strings drawn recently (by a hash of the text and the
@@ -333,6 +336,7 @@ impl Text {
             glyphs: HashMap::default(),
             lines: Vec::new(),
             clock: 0,
+            now: crate::log::frame,
             fallbacks: Vec::new(),
             layouts: HashMap::default(),
             #[cfg(feature = "shaping")]
@@ -509,7 +513,7 @@ impl Text {
                         let gy = base - oy * scale + g.oy * k;
                         let gx = if snap { gx.round() } else { gx };
                         let tex = self.pages[g.page as usize].tex.expect("page created with its first glyph");
-                        self.pages[g.page as usize].used = self.clock;
+                        self.touch(g.page);
                         frame.layer(tex, st.cam);
                         frame.rect(gx, gy, g.w * k, g.h * k, g.uv, color);
                         quads += 1;
@@ -538,7 +542,7 @@ impl Text {
                     let py = base + g.oy * k;
                     let (px, py) = if snap { (px.round(), py) } else { (px, py) };
                     let tex = self.pages[g.page as usize].tex.expect("page created with its first glyph");
-                    self.pages[g.page as usize].used = self.clock;
+                    self.touch(g.page);
                     frame.layer(tex, st.cam);
                     frame.rect(px, py, g.w * k, g.h * k, g.uv, color);
                     quads += 1;
@@ -601,10 +605,19 @@ impl Text {
             }
         }
         let size = self.page_size;
-        let i = if self.pages.len() < self.max_pages {
+        // Sprites already in this frame keep pointing at the pages they were drawn from, so
+        // clearing one of those would change text on screen. When a frame needs more than
+        // the limit, go past it (up to twice) instead. Frame 0: used outside the frame loop.
+        let now = (self.now)();
+        let busy = now > 0 && self.pages.iter().all(|p| p.frame == now);
+        if self.pages.len() >= self.max_pages && busy {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::log::warn(format!("[text] one frame fills {} glyph pages; raise Text::with_pages", self.pages.len())));
+        }
+        let i = if self.pages.len() < self.max_pages || busy && self.pages.len() < self.max_pages * 2 {
             let rgba = vec![0u8; (size * size * 4) as usize];
             let tex = gfx.create(size, &rgba);
-            self.pages.push(Page { tex: Some(tex), rgba, packer: ShelfPacker::with_pad(size, size, 1), dirty: None, used: self.clock });
+            self.pages.push(Page { tex: Some(tex), rgba, packer: ShelfPacker::with_pad(size, size, 1), dirty: None, used: self.clock, frame: now });
             self.pages.len() - 1
         } else {
             let i = (0..self.pages.len()).min_by_key(|&i| self.pages[i].used).unwrap_or(0);
@@ -620,6 +633,12 @@ impl Text {
         };
         let (x, y) = self.pages[i].packer.alloc(w, h)?;
         Some((i, x, y))
+    }
+
+    fn touch(&mut self, page: u16) {
+        let p = &mut self.pages[page as usize];
+        p.used = self.clock;
+        p.frame = (self.now)();
     }
 
     fn upload(&mut self, gfx: &mut dyn Atlas) {
@@ -1010,6 +1029,7 @@ mod tests {
     fn pages_grow_then_reuse_the_oldest() {
         let Some(bytes) = font_bytes() else { return };
         let mut t = Text::with_pages(128, 2);
+        t.now = || 0;
         let f = t.add_font(&bytes).unwrap();
         let mut atlas = FakeAtlas { created: 0, uploads: Vec::new() };
         let mut frame = Frame::default();
@@ -1020,6 +1040,20 @@ mod tests {
         assert_eq!(t.pages.len(), 2);
         // Every cached glyph still points at the right page area (no stale entries).
         assert!(t.glyphs.values().all(|g| (g.page as usize) < 2));
+        // Within one frame of the game no page it drew from is cleared: it goes past the limit.
+        thread_local!(static FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(1) });
+        let mut t = Text::with_pages(128, 1);
+        t.now = || FRAME.with(|f| f.get());
+        let f = t.add_font(&bytes).unwrap();
+        t.draw_on(&mut atlas, &mut frame, "ABCDEFGHIJ", 0.0, 0.0, &Style::new(f, 40.0));
+        let first: Vec<u8> = t.pages[0].rgba.clone();
+        t.draw_on(&mut atlas, &mut frame, "KLMNOPQRST", 0.0, 0.0, &Style::new(f, 40.0));
+        assert_eq!(t.pages.len(), 2);
+        assert!(first.iter().zip(&t.pages[0].rgba).all(|(a, b)| *a == 0 || a == b), "what the first string drew is still there");
+        // The next frame may reuse them.
+        FRAME.with(|f| f.set(2));
+        t.draw_on(&mut atlas, &mut frame, "0123456789", 0.0, 0.0, &Style::new(f, 44.0));
+        assert_eq!(t.pages.len(), 2);
     }
 
     #[test]

@@ -73,11 +73,13 @@ pub fn bandpass(buf: &mut [f32], freq: impl Fn(f32) -> f32, q: f32) {
 
 /// Add a sine sweep.
 pub fn add_tone(buf: &mut [f32], freq: impl Fn(f32) -> f32, amp: impl Fn(f32) -> f32) {
-    let mut ph = 0.0;
+    // Wrapped, in f64: an f32 sum that keeps growing rounds each step, and a tone of ten
+    // seconds ends up audibly flat.
+    let mut ph = 0.0f64;
     for (i, s) in buf.iter_mut().enumerate() {
         let t = i as f32 / SR;
-        ph += freq(t) / SR;
-        *s += (ph * TAU).sin() * amp(t);
+        ph = (ph + (freq(t) / SR) as f64).fract();
+        *s += (ph as f32 * TAU).sin() * amp(t);
     }
 }
 
@@ -206,5 +208,14 @@ mod tests {
         mix(&mut m, &[1.0; 20], 0.5, 0.0);
         assert_eq!(m.len(), 20);
         assert_eq!(m[15], 0.5);
+    }
+
+    #[test]
+    fn a_long_tone_stays_in_tune() {
+        let mut b = vec![0.0f32; SR as usize * 10];
+        add_tone(&mut b, |_| 440.0, |_| 1.0);
+        let last = &b[SR as usize * 9..];
+        let ups = last.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        assert!((439..=441).contains(&ups), "{ups} Hz in the tenth second");
     }
 }

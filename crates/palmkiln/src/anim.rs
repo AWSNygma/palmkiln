@@ -75,7 +75,7 @@ fn locate(times: &[f32], t: f32) -> (usize, usize, f32, f32) {
     if t >= times[n - 1] {
         return (n - 1, n - 1, 0.0, 0.0);
     }
-    let i = times.partition_point(|&k| k <= t) - 1;
+    let i = times.partition_point(|&k| k <= t).clamp(1, n - 1) - 1;
     let dt = times[i + 1] - times[i];
     let f = if dt > 0.0 { (t - times[i]) / dt } else { 0.0 };
     (i, i + 1, f, dt)
@@ -155,7 +155,7 @@ pub fn nlerp(a: Quat, b: Quat, t: f32) -> Quat {
 /// Time within a clip: wrapped when looping, clamped otherwise.
 #[inline]
 pub fn clip_time(t: f32, duration: f32, looped: bool) -> f32 {
-    if duration <= 0.0 {
+    if duration <= 0.0 || !t.is_finite() {
         0.0
     } else if looped {
         t.rem_euclid(duration)
@@ -432,6 +432,13 @@ mod tests {
         info.accumulate(0, 1.0, false, &mut b, 1.0);
         info.end_blend(&mut b);
         assert!((b.local[1].t.y - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_nan_time_is_the_start() {
+        assert_eq!(clip_time(f32::NAN, 2.0, true), 0.0);
+        assert_eq!(clip_time(f32::INFINITY, 2.0, true), 0.0);
+        assert_eq!(locate(&[0.0, 1.0], f32::NAN).0, 0);
     }
 
     #[test]

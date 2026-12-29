@@ -119,6 +119,14 @@ impl CameraRig {
         self.offset = V2::new(n(37.0, 61.0) * s, n(43.0, 53.0) * s);
     }
 
+    /// The world rectangle on screen with the shake applied (x0, y0, x1, y1), for culling:
+    /// `tiles.draw_rect(frame, &set, rig.view_rect(&cam, screen))`.
+    pub fn view_rect(&self, cam: &Camera2D, screen: V2) -> (f32, f32, f32, f32) {
+        let (x0, y0, x1, y1) = cam.view_rect(screen);
+        let d = self.offset * (1.0 / cam.zoom);
+        (x0 - d.x, y0 - d.y, x1 - d.x, y1 - d.y)
+    }
+
     /// `cam.uniform(screen)` with the shake applied.
     pub fn uniform(&self, cam: &Camera2D, screen: V2) -> CamUniform {
         let mut u = cam.uniform(screen);
@@ -148,6 +156,12 @@ mod tests {
         let at = cam.center;
             rig.update(&mut cam, at, screen, 0.016);
         assert!(rig.offset.x != 0.0 || rig.offset.y != 0.0);
+        // The shaken view's corners are the screen's.
+        let (u, (x0, y0, x1, y1)) = (rig.uniform(&cam, screen), rig.view_rect(&cam, screen));
+        for (x, y, cx, cy) in [(x0, y0, -1.0, 1.0), (x1, y1, 1.0, -1.0)] {
+            let clip = (x * u.scale[0] + u.offset[0], y * u.scale[1] + u.offset[1]);
+            assert!((clip.0 - cx).abs() < 1e-4 && (clip.1 - cy).abs() < 1e-4, "{clip:?}");
+        }
         for _ in 0..200 {
             let at = cam.center;
             rig.update(&mut cam, at, screen, 0.016);

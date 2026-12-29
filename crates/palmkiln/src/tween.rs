@@ -265,6 +265,13 @@ impl Timer {
         }
         self.left -= dt.max(0.0);
         let mut n = 0;
+        if self.repeating && self.left < -64.0 * self.secs {
+            // A long time at once (progress made while the game was closed): one by one would
+            // take forever, or never end where `left` is too big to change by `secs`.
+            let (secs, over) = (self.secs.max(1e-6) as f64, -self.left as f64);
+            n = (over / secs).floor().min(u32::MAX as f64 - 1.0) as u32;
+            self.left = -(over % secs) as f32;
+        }
         while self.left <= 0.0 {
             n += 1;
             if !self.repeating {
@@ -272,7 +279,7 @@ impl Timer {
                 self.left = 0.0;
                 break;
             }
-            self.left += self.secs;
+            self.left += self.secs.max(1e-6);
         }
         n
     }
@@ -425,5 +432,18 @@ mod tests {
         assert_eq!(f.alpha(), 0.0);
         f.ticks(1.0 / 60.0);
         assert!((f.alpha() - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_timer_counts_a_long_absence() {
+        let mut t = Timer::every(0.5);
+        assert_eq!(t.ticks(100.25), 200);
+        assert!((t.remaining() - 0.25).abs() < 1e-3);
+        let mut t = Timer::every(0.1);
+        let n = t.ticks(3.0e6);
+        assert!(n.abs_diff(30_000_000) < 10, "{n}");
+        assert!(t.remaining() <= 0.1);
+        t.secs = 0.0;
+        assert!(t.ticks(1.0) > 0);
     }
 }

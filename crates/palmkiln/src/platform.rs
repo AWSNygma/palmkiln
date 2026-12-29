@@ -78,6 +78,21 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
+/// A folder for what can be made again: iOS may empty it when space is short, and backups
+/// leave it out. `Library/Caches/<data_dir_name>`, or `caches` in `<prefix>_DATA_DIR`.
+pub fn caches_dir() -> PathBuf {
+    #[cfg(not(target_os = "ios"))]
+    if let Some(d) = engine_env("DATA_DIR") {
+        let dir = PathBuf::from(d).join("caches");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let dir = home.join("Library").join("Caches").join(config().data_dir_name);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 /// Write a file atomically (temp + rename) so a kill mid-write can't corrupt a save.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;

@@ -4,7 +4,7 @@ Palmkiln measured against two open-source engines on the same scenes, on one mac
 what this pass added to close the gaps. Run it again with `scripts/compare_engines.sh`.
 
 All numbers: Mac (Apple M5 Max), 1920x1080 window at scale 1, vsync off, 4x MSAA in 3D,
-23 December 2026. Phone numbers are still to come (see the end).
+23 December 2026. Phone numbers are under "On a phone".
 
 ## The scenes
 
@@ -61,10 +61,39 @@ How to read them:
 - **Unreal Engine.** Its licence and its size (tens of GB, a C++ toolchain, no
   command-line stress tests like Bevy's) put it outside a repeatable script. The table
   above borrows its ideas instead.
-- **Phones.** Window presentation and the M5 Max's large GPU make Mac numbers optimistic
-  for fill-heavy scenes. The next step is the same runs on the Baldwin Phone (`PK_BENCH`
-  works on iOS; there it measures at the display's rate, so read the CPU and GPU
-  milliseconds rather than the fps).
+- **Phones.** Palmkiln has been measured on one (below), Bevy and Godot have not. The M5 Max's
+  large GPU makes the Mac numbers above optimistic for fill-heavy scenes.
+
+## On a phone
+
+`scripts/bench_phone.py` builds the bench examples, runs them on a connected iPhone and compares
+them with `benches/phone/<model>.json`. It exits 1 when something is more than 10% (and 0.15 ms)
+slower; `--save` accepts new numbers. The display caps the frame rate, so it goes by
+milliseconds.
+
+iPhone19,4, iOS 27.3, 26 December 2026, 8 s a scene at the screen's full resolution. Every scene
+held 60 fps, where a frame has 16.7 ms. Averages; a second run differed by less than the
+script's threshold everywhere.
+
+| Scene | Game | Renderer (CPU) | GPU |
+|---|---|---|---|
+| 5,000 sprites | 0.05 ms | 0.90 ms | 3.06 ms |
+| 20,000 sprites | 0.32 ms | 0.72 ms | 7.38 ms |
+| 50,000 sprites | 0.93 ms | 0.58 ms | 9.41 ms |
+| 10,000 cubes | 0.18 ms | 0.80 ms | 0.47 ms |
+| 10,000 cubes, shadows | 0.26 ms | 1.07 ms | 0.51 ms |
+| 160,000 cubes in an instance group | < 0.01 ms | 1.08 ms | 0.83 ms |
+| 2D lights (`lights`) | 0.01 ms | 1.26 ms | 0.70 ms |
+| PBR spheres (`model_viewer`) | 0.02 ms | 2.08 ms | 4.67 ms |
+
+How to read them:
+
+- **Compare versions with these, don't work out limits.** A lightly loaded GPU runs at a lower
+  clock: 2.5 times the sprites (20,000 to 50,000) took only 1.3 times as long.
+- **Overlapping sprites cost the most.** At 120 fps (8.3 ms) 50,000 would not fit, and 20,000
+  would miss in its slower frames (95th percentile 10.6 ms).
+- **`lights` is a little low:** the timestamps leave out the last post-processing pass.
+- The cubes are simple meshes. One phone, short runs: nothing here about heat or older models.
 
 ## Still missing against Unreal and Godot on mobile, in the order worth doing
 
@@ -75,4 +104,4 @@ based materials (`pbr`), TrueType text and file audio (`text-audio`). Not starte
    with walls and buildings.
 2. **GPU culling and indirect draws** for scenes where millions of instances move every
    frame; instance groups cover the static case.
-3. **Phone numbers** for everything above, before tuning further.
+3. **More phones**: older ones, and runs long enough to heat up.

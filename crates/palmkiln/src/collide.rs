@@ -83,11 +83,14 @@ pub fn separate_circle_rect(c: Circle, r: Rect) -> Option<V2> {
     })
 }
 
-/// Move rectangle `a` out of `b` along the axis of least overlap.
+/// Move rectangle `a` out of `b` the shortest way.
 pub fn separate_rects(a: Rect, b: Rect) -> Option<V2> {
-    let o = a.intersection(b)?;
-    let (ac, bc) = (a.center(), b.center());
-    Some(if o.w < o.h { V2::new(if ac.x < bc.x { -o.w } else { o.w }, 0.0) } else { V2::new(0.0, if ac.y < bc.y { -o.h } else { o.h }) })
+    a.intersection(b)?;
+    // The four ways out. (The overlap's own size isn't one when `a` is inside `b`.)
+    let least = |x: f32, y: f32| if x.abs() <= y.abs() { x } else { y };
+    let x = least(b.x - a.right(), b.right() - a.x);
+    let y = least(b.y - a.bottom(), b.bottom() - a.y);
+    Some(if x.abs() < y.abs() { V2::new(x, 0.0) } else { V2::new(0.0, y) })
 }
 
 /// A ray from `o` along `d` against a circle; `max_t` limits the length (1 for a segment
@@ -117,13 +120,14 @@ pub fn ray_circle(o: V2, d: V2, c: Circle, max_t: f32) -> Option<Hit> {
 }
 
 /// A ray against a rectangle (slab test). From inside the rectangle it hits at `t = 0` with
-/// a zero normal: nothing to reflect off, so test for that before bouncing.
+/// a zero normal: nothing to reflect off, so test for that before bouncing. On an edge it
+/// hits (at `t = 0`, with the edge's normal) only if it goes in, not along or away.
 pub fn ray_rect(o: V2, d: V2, r: Rect, max_t: f32) -> Option<Hit> {
     let (mut t0, mut t1) = (0.0f32, max_t);
     let mut normal = V2::ZERO;
     for (oo, dd, lo, hi, n) in [(o.x, d.x, r.x, r.right(), V2::X), (o.y, d.y, r.y, r.bottom(), V2::Y)] {
         if dd.abs() < 1e-12 {
-            if oo < lo || oo > hi {
+            if oo <= lo || oo >= hi {
                 return None;
             }
             continue;
@@ -134,12 +138,12 @@ pub fn ray_rect(o: V2, d: V2, r: Rect, max_t: f32) -> Option<Hit> {
             std::mem::swap(&mut a, &mut b);
             na = n;
         }
-        if a > t0 {
+        if a > t0 || (a == 0.0 && t0 == 0.0 && normal == V2::ZERO) {
             t0 = a;
             normal = na;
         }
         t1 = t1.min(b);
-        if t0 > t1 {
+        if t0 > t1 || (b <= 0.0 && max_t > 0.0) {
             return None;
         }
     }
@@ -168,7 +172,14 @@ pub fn ray_segment(o: V2, d: V2, a: V2, b: V2, max_t: f32) -> Option<Hit> {
 
 /// A circle moving from `c.c` along `v` against a rectangle: where it first touches
 /// (Minkowski sum: the ray against the rectangle grown by the radius, with rounded corners).
+/// A circle already touching or overlapping hits at `t = 0`, with the way out as the normal,
+/// unless it moves along the surface or away from it, so one moved to its hit can slide on.
 pub fn sweep_circle_rect(c: Circle, v: V2, r: Rect) -> Option<Hit> {
+    let gap = c.c - r.clamp_point(c.c);
+    if gap.len() <= c.r + 1e-4 * (1.0 + c.r) {
+        let normal = if gap.len() > 1e-6 { gap.normalized() } else { separate_circle_rect(c, r).unwrap_or(V2::ZERO).normalized() };
+        return (v.dot(normal) < -1e-4 * v.len()).then_some(Hit { t: 0.0, point: c.c, normal });
+    }
     let grown = r.inset(-c.r);
     let hit = ray_rect(c.c, v, grown, 1.0)?;
     let p = hit.point;
@@ -249,6 +260,10 @@ impl SpatialHash {
                     if let Some(i) = b.iter().position(|&v| v == id) {
                         b.swap_remove(i);
                     }
+                    // Items moved about with `remove` and `insert` leave no trail of cells.
+                    if b.is_empty() {
+                        self.buckets.remove(&(x, y));
+                    }
                 }
             }
         }
@@ -290,6 +305,38 @@ impl SpatialHash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swept_circle_slides_along_what_it_hit() {
+        let wall = Rect::new(0.0, 0.0, 2.0, 2.0);
+        let hit = sweep_circle_rect(Circle { c: V2::new(-3.1, 0.7), r: 0.37 }, V2::new(6.0, 0.0), wall).unwrap();
+        let at = Circle { c: hit.point, r: 0.37 };
+        assert!(sweep_circle_rect(at, V2::new(0.0, 5.0), wall).is_none(), "along");
+        assert!(sweep_circle_rect(at, V2::new(-1.0, 0.2), wall).is_none(), "away");
+        let again = sweep_circle_rect(at, V2::new(1.0, 0.5), wall).unwrap();
+        assert!(again.t == 0.0 && (again.normal - V2::new(-1.0, 0.0)).len() < 1e-3, "{again:?}");
+        // The same for a ray from an edge.
+        let from = V2::new(0.0, 1.0);
+        assert!(ray_rect(from, V2::new(0.0, 1.0), wall, 9.0).is_none());
+        assert!(ray_rect(from, V2::new(-1.0, 0.0), wall, 9.0).is_none());
+        assert_eq!(ray_rect(from, V2::new(1.0, 0.0), wall, 9.0).unwrap().normal, V2::new(-1.0, 0.0));
+        assert_eq!(ray_rect(V2::new(1.0, 1.0), V2::new(1.0, 0.0), wall, 9.0).unwrap().normal, V2::ZERO, "inside, as before");
+    }
+
+    #[test]
+    fn separated_rectangles_are_apart() {
+        for (a, b) in [((4.0, 4.0, 2.0, 2.0), (0.0, 0.0, 10.0, 10.0)), ((50.0, -3.0, 10.0, 20.0), (0.0, 0.0, 1000.0, 40.0)), ((-1.0, 1.0, 9.0, 1.0), (0.0, 0.0, 3.0, 3.0))] {
+            let (a, b) = (Rect::new(a.0, a.1, a.2, a.3), Rect::new(b.0, b.1, b.2, b.3));
+            let d = separate_rects(a, b).unwrap();
+            assert!(separate_rects(Rect::new(a.x + d.x, a.y + d.y, a.w, a.h), b).is_none(), "{a:?} by {d:?}");
+        }
+        let mut h = SpatialHash::new(1.0);
+        for i in 0..100 {
+            h.insert_point(1, V2::new(i as f32, 0.0));
+            h.remove(1, Rect::new(i as f32, 0.0, 0.0, 0.0));
+        }
+        assert_eq!(h.buckets(), 0);
+    }
 
     #[test]
     fn overlaps_and_separation() {
