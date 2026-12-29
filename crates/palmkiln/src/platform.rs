@@ -299,7 +299,7 @@ pub(crate) fn set_keyboard_inset(px: f32) {
 /// `PK_LANG=fr,en` overrides them (for captures of a translation). iOS and the Mac read
 /// the system's list; otherwise `LANG`, then `"en"`.
 pub fn preferred_languages() -> Vec<String> {
-    if let Some(v) = engine_env("LANG") {
+    if let Some(v) = engine_env("LANG").or_else(|| replayed()?.lang.clone()) {
         return v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     }
     #[cfg(target_os = "ios")]
@@ -354,7 +354,7 @@ pub fn accessibility() -> Accessibility {
     #[cfg(target_os = "ios")]
     let mut a = crate::ios::accessibility();
     #[cfg(target_os = "macos")]
-    let mut a = crate::mac::accessibility();
+    let mut a = if repeatable().is_some() { Accessibility::default() } else { crate::mac::accessibility() };
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     let mut a = Accessibility::default();
     if engine_env("REDUCE_MOTION").is_some_and(|v| v != "0") {
@@ -385,10 +385,10 @@ pub fn set_clipboard(text: &str) {
 static TEST_CLIPBOARD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The run is driven by an agent or a test: an input script, live control, a capture or no
-/// window (`PK_INPUT`, `PK_CONTROL`, `PK_CAPTURE`, `PK_HEADLESS`).
+/// window (`PK_INPUT`, `PK_CONTROL`, `PK_RECORD`, `PK_CAPTURE`, `PK_HEADLESS`).
 pub fn automated() -> bool {
     static A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *A.get_or_init(|| ["INPUT", "CONTROL", "CAPTURE", "HEADLESS"].iter().any(|f| engine_env(f).is_some()))
+    *A.get_or_init(|| ["INPUT", "RECORD", "CONTROL", "CAPTURE", "HEADLESS"].iter().any(|f| engine_env(f).is_some()))
 }
 
 /// The clipboard's text. On iOS, reading it shows the system's paste banner unless the
@@ -439,8 +439,38 @@ pub fn open_url(url: &str) {
     let _ = url;
 }
 
-/// Device-local timestamp for stats (seconds since UNIX epoch).
+/// A run that can be repeated: one being recorded (`PK_RECORD`), or a recording played back
+/// (`PK_INPUT` with a script that starts with its `# screen` line, and every replay test).
+/// What would otherwise come from outside then doesn't: the clock and `Rng::from_time` go by
+/// the recording's start and the frame number, `Loader` finishes jobs as they are asked for,
+/// `http` fails at once, controllers are ignored, accessibility settings are the defaults, and the 3D scene's resolution stays put.
+pub(crate) fn repeatable() -> Option<&'static crate::script::Setup> {
+    static R: std::sync::OnceLock<Option<crate::script::Setup>> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        let real = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if engine_env("RECORD").is_some() {
+            return Some(crate::script::Setup { time: Some(real), ..Default::default() });
+        }
+        let script = engine_env("INPUT").filter(|p| p != "-").and_then(|p| std::fs::read_to_string(p).ok());
+        let mut s = crate::script::Setup::of(script.as_deref().unwrap_or(""));
+        let test = std::env::var_os("PALMKILN_REPLAY_OUT").is_some();
+        s.time = s.time.or(test.then_some(1_700_000_000));
+        s.time.is_some().then_some(s)
+    })
+    .as_ref()
+}
+
+/// The setup of the recording being played back, not one being made.
+pub(crate) fn replayed() -> Option<&'static crate::script::Setup> {
+    repeatable().filter(|_| engine_env("RECORD").is_none())
+}
+
+/// Device-local timestamp for stats (seconds since UNIX epoch). In a recording and its replay
+/// it goes by frames from when the recording started.
 pub fn now_unix() -> u64 {
+    if let Some(t) = repeatable().and_then(|s| s.time) {
+        return t + crate::log::frame() / 60;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 

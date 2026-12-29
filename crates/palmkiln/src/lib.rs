@@ -21,6 +21,7 @@
 //! - `cloud`: iCloud key-value store and documents (a plain folder on the Mac).
 //! - `save`: checksummed save slots with a backup; `save_sync`: one shared between devices
 //!   through iCloud; `profile`: named CPU timings.
+//! - `testing`: image comparison; `replay` (feature `png`, Mac): recordings as tests.
 //! - `platform`: config, data directory, atomic writes, haptics, frame rate, power
 //!   state, environment flags, Game Center.
 //! - `core`: the platform-neutral frame loop; `app` (macOS) and `ios` (UIKit) host it.
@@ -76,6 +77,8 @@ pub mod motion;
 pub mod path;
 pub mod platform;
 pub mod profile;
+#[cfg(all(feature = "png", target_os = "macos"))]
+pub mod replay;
 pub mod rng;
 pub mod save;
 pub mod save_sync;

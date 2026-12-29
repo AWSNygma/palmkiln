@@ -95,19 +95,37 @@ const HEADLESS_PPP: f32 = 2.0;
 /// Retina Mac would have, so the PNG matches a windowed capture.
 fn run_headless<G: Game>(game: G) -> ! {
     let draw_all = crate::platform::engine_env("HEADLESS").as_deref() != Some("last");
-    let device = crate::platform::engine_env("DEVICE").map(|spec| {
-        parse_device(&spec, crate::platform::engine_env("DEVICE_SAFE").as_deref()).unwrap_or_else(|e| {
-            eprintln!("[device] {e}");
-            std::process::exit(2);
-        })
-    });
+    let mut core = headless_core(game);
+    let frames = core.headless_frames();
+    let (w, h) = core.gfx.as_ref().map_or((0, 0), |g| g.size());
+    let shown = if frames == u64::MAX { "live".to_string() } else { frames.to_string() };
+    println!("[capture] headless {w}x{h} ppp={} frames={shown} draw={}", core.ppp, if draw_all { "all" } else { "last" });
+    core.run_headless(frames, draw_all)
+}
+
+/// `PK_DEVICE`, or the screen a recording in `PK_INPUT` was made on.
+fn device_from_env() -> Option<Device> {
+    let setup = crate::platform::replayed();
+    let safe = crate::platform::engine_env("DEVICE_SAFE");
+    let (spec, safe) = match crate::platform::engine_env("DEVICE") {
+        Some(d) => (d, safe),
+        None => (setup.and_then(|s| s.screen.clone())?, safe.or_else(|| setup.and_then(|s| s.safe.clone()))),
+    };
+    Some(parse_device(&spec, safe.as_deref()).unwrap_or_else(|e| {
+        eprintln!("[device] {e}");
+        std::process::exit(2);
+    }))
+}
+
+/// A `Core` that draws offscreen, at the size the flags ask for.
+pub(crate) fn headless_core<G: Game>(game: G) -> Core {
+    let device = device_from_env();
     let (w, h, ppp) = match (device, window_size()) {
         (Some(d), _) => (d.w, d.h, d.ppp),
         (None, WindowSize::Pixels(w, h)) => (w, h, HEADLESS_PPP),
         (None, WindowSize::Points(w, h)) => ((w * HEADLESS_PPP as f64).round() as u32, (h * HEADLESS_PPP as f64).round() as u32, HEADLESS_PPP),
     };
     let mut core = Core::new(Box::new(game), ppp);
-    let frames = core.headless_frames();
     if let Some(d) = device {
         let [l, t, r, b] = d.safe;
         core.safe = Insets { left: l * ppp, top: t * ppp, right: r * ppp, bottom: b * ppp };
@@ -115,9 +133,7 @@ fn run_headless<G: Game>(game: G) -> ! {
         core.safe = Insets { left: 59.0 * ppp, top: 0.0, right: 59.0 * ppp, bottom: 21.0 * ppp };
     }
     core.gfx = Some(Renderer::offscreen(w, h));
-    let shown = if frames == u64::MAX { "live".to_string() } else { frames.to_string() };
-    println!("[capture] headless {w}x{h} ppp={ppp} frames={shown} draw={}", if draw_all { "all" } else { "last" });
-    core.run_headless(frames, draw_all)
+    core
 }
 
 /// Frame rate while the window is covered, minimised or on another Space. The game keeps
@@ -518,12 +534,7 @@ pub fn run<G: Game>(title: &str, game: G) {
         println!("[capture] isolated");
     }
 
-    let device = crate::platform::engine_env("DEVICE").map(|spec| {
-        parse_device(&spec, crate::platform::engine_env("DEVICE_SAFE").as_deref()).unwrap_or_else(|e| {
-            eprintln!("[device] {e}");
-            std::process::exit(2);
-        })
-    });
+    let device = device_from_env();
     let mut host = Host {
         core: Core::new(Box::new(game), device.map_or(2.0, |d| d.ppp)),
         title: title.to_string(),

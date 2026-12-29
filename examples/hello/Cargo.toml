@@ -17,5 +17,8 @@ path = "src/main.rs"
 [dependencies]
 palmkiln.workspace = true
 
+[dev-dependencies]
+palmkiln = { workspace = true, features = ["png"] }
+
 [lints]
 workspace = true

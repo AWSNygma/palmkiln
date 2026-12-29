@@ -750,8 +750,12 @@ impl Audio {
     /// Seconds between the mixer making a sample and the player hearing it, as the system
     /// reports it now: the output buffer plus the hardware, so about 0.01-0.03 on a phone's
     /// speaker and 0.1-0.3 on Bluetooth. It changes with the route. A rhythm game shows the
-    /// beat this much later than its source plays it. 0 when muted or before the first callback.
+    /// beat this much later than its source plays it. 0 when muted or before the first callback,
+    /// and in a recording and its replay.
     pub fn output_latency(&self) -> f32 {
+        if crate::platform::repeatable().is_some() {
+            return 0.0;
+        }
         f32::from_bits(self.meter.latency.load(Ordering::Relaxed))
     }
 

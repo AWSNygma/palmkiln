@@ -21,6 +21,15 @@ Nothing a game has to change.
 - `scripts/bench_phone.py`. A benchmark (`PK_BENCH`) keeps the screen on, and its line ends with `constrained=1` in Low Power Mode or when the phone is hot.
 - `platform::caches_dir`.
 
+### Replay tests
+
+Nothing a game has to change. `PK_RECORD` is new since 0.1 as well; a recording made with it before this still plays, without the parts below.
+
+- Module `replay` (feature `png`, Mac) and the macro `replay_tests!`: play every input script in a folder, each in its own process, and compare the game's state and screenshots with accepted ones. Reports what differs, where it crashed, and whether the game itself isn't repeatable.
+- Script command `check [name]`; F12 while recording adds one (the game doesn't see the key).
+- Recordings start with the screen, safe area, languages and time they were made with, and `PK_INPUT` uses them unless `PK_DEVICE`, `PK_DEVICE_SAFE` or `PK_LANG` say otherwise. The Mac's cursor, wheel and buttons are recorded (`mouse`). The saves at the start are copied beside the script.
+- While recording, and playing a recording back: `platform::now_unix` and `Rng::from_time` follow the recording's start, `Loader` runs jobs at once, `http` fails at once, controllers are ignored, accessibility settings are the defaults, `set_scene_gpu_budget` leaves the resolution alone, `Audio::output_latency` is 0, and the clipboard is private. Scripts without that first line play as they did.
+
 ### Second review: fixes, save slots, input recording, CPU timings (docs/REVIEW_2.md)
 
 A game has to change something only if it matches exhaustively on `script::Command`, or relied on one of these:

@@ -123,6 +123,7 @@ This is [`crates/palmkiln/examples/minimal.rs`](crates/palmkiln/examples/minimal
 | `json` | A small JSON reader and writer (state dumps, string tables, sprite-sheet metadata) |
 | `log` | `log::info`/`warn`/`error`/`debug`, plain or one JSON line each (`PK_LOG=json`), panics included |
 | `testing` | Image comparison (`compare`, `diff_image`) and golden-image tests (`assert_golden`, feature `png`) |
+| `replay` (feature `png`, Mac) | Recordings as tests: `replay_tests!` plays every script in a folder and compares the game's state and screenshots with accepted ones |
 | `text` (feature `text`) | TrueType/OpenType text: several fonts, fallback fonts for characters a font lacks (`set_fallbacks`: CJK, symbols), a shared glyph atlas rasterized at drawable-pixel sizes, kerning (GPOS), wrapping (cached for long and wrapped text), alignment, line height, tracking, shadow, outline, UI or world space; with feature `shaping`, right-to-left lines in visual order and OpenType shaping (Arabic, Hebrew, Indic scripts) |
 | `input` | Gesture recognizer: down, tap, double tap, long press, drag, long-press drag, pinch (zoom and pan), two-finger twist; `Keyboard` (every key, held keys, modifiers, typed text; the Mac, iPad and simulator hardware keyboards and the iOS on-screen keyboard) and `Mouse` for the Mac host |
 | `physics` (feature `physics`) | 2D rigid bodies over Rapier in the game's units: circle, box, capsule, polygon and chain shapes, sensors, contact events, ray casts, point queries, hinge, rope and spring joints, debug outlines; `rapier2d` re-exported |
@@ -622,9 +623,23 @@ PK_HEADLESS=1 PK_MUTE=1 PK_INPUT=/tmp/play.txt PK_CAPTURE=/tmp/s.png PK_CAPTURE_
   PK_DUMP=/tmp/s.json cargo run --release -p hello      # s-30.png, s-30.json, s-80.png, ...
 ```
 
-Each command starts on a frame (`30`) or a number of frames after the last (`+40`). Points are drawable pixels (`400,220`), points (`200,110pt`) or a target's name. The commands are `tap`, `double`, `long P [secs]`, `drag A B [frames]`, `pinch P scale [frames]`, `key Name [frames]`, `type "text"`, `button A [frames]` and `stick left x,y [frames]` (a virtual controller), `tilt x,y` or `tilt off`, `memory` (a low-memory warning), `capture path`, `dump path`, `log text` and `quit` (see [`script.rs`](crates/palmkiln/src/script.rs)). A dump has the frame number, screen size, safe area, sprite, batch and draw counts, texture memory, GPU time, every target (name, rect, centre, label), every piece of text drawn and where, and the game's `inspect` JSON.
+Each command starts on a frame (`30`) or a number of frames after the last (`+40`). Points are drawable pixels (`400,220`), points (`200,110pt`) or a target's name. The commands are `tap`, `double`, `long P [secs]`, `drag A B [frames]`, `pinch P scale [frames]`, `key Name [frames]`, `type "text"`, `button A [frames]` and `stick left x,y [frames]` (a virtual controller), `tilt x,y` or `tilt off`, `memory` (a low-memory warning), `check [name]` (a frame for a replay test to compare), `capture path`, `dump path`, `log text` and `quit` (see [`script.rs`](crates/palmkiln/src/script.rs)). A dump has the frame number, screen size, safe area, sprite, batch and draw counts, texture memory, GPU time, every target (name, rect, centre, label), every piece of text drawn and where, and the game's `inspect` JSON.
 
-To turn something a person did into a script, run with `PK_RECORD=/tmp/bug.txt` and play. Each frame's input is in the file before the game sees it, so a crash leaves the script that causes it: `PK_INPUT=/tmp/bug.txt` (with `PK_DEVICE` as the file's first line says) replays it exactly, provided the game seeds its random numbers and steps by `ctx.dt`.
+To turn something a person did into a script, run with `PK_RECORD=/tmp/bug.txt` and play. Each frame's input is in the file before the game sees it, so a crash leaves the script that causes it: `PK_INPUT=/tmp/bug.txt` replays it exactly, provided the game steps by `ctx.dt` and takes its random seeds from itself, `Rng::from_time` or `platform::now_unix`. So that it can, a recording and its replay keep the outside world out: those two follow the recording's start time, `Loader` finishes each job as it is asked for (loading screens may stall), `http` requests fail at once, controllers are ignored and accessibility settings are the defaults.
+
+### Replay tests
+
+```rust
+// tests/replays.rs, with palmkiln's `png` feature under [dev-dependencies]
+palmkiln::replay_tests!("tests/replays", my_game::MyGame::new());
+```
+
+1. `PK_RECORD=tests/replays/shop.txt cargo run --release`, play, and press F12 on each frame worth checking. The saves it started from are copied to `shop.data/`. A script written by hand works too, with `check` or `check shop_open` lines.
+2. `cargo test` plays it, writes `shop.expected/` (the state as JSON and a screenshot for each check, and for the end) and fails so that you look at them. Commit them.
+3. From then on `cargo test` compares. A failure says what differs (`450: game.gold: 90, expected 100`), or the frame it crashed in and the panic, and leaves the pictures with a difference image in `target/replays/shop/`.
+4. When a change is meant, `PK_UPDATE_GOLDEN=1 cargo test --test replays` accepts it. `PK_REPLAY=shop` runs only the scripts with that in their name.
+
+The state is what `Game::inspect` returns, the named targets and the text on screen, so the more `inspect` says, the more a replay notices. Each script plays in its own process with a temporary save folder and home folder, several at once, faster than real time. When a script fails, it is played again; if those two runs differ, the message says from which frame, as the game then depends on something outside the script. A game with its own `Config` passes it, along with tolerances and values to ignore, as `palmkiln::replay::Replays`. Screenshots allow for small differences between GPUs (a channel off by 4, 0.1% of pixels beyond that); `screenshots: false` compares only the state. [`examples/hello/tests`](examples/hello/tests/replays.rs) has one.
 
 Live control takes the same commands one line at a time and answers each with a `[control]` line:
 
@@ -650,7 +665,7 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_CAPTURE_FRAME=n` or `n,m,...` | Capture these frames (from 1) on a fixed 1/60 s clock; with more than one, `shot.png` becomes `shot-30.png`, `shot-60.png`, ... Exits after the last |
 | `PK_CAPTURE_EVERY=n` | With `PK_CAPTURE_FRAME`: also every n-th frame up to the last (a flip-book) |
 | `PK_DUMP=path.json` | With each capture, the frame and the game's state as JSON (named like the PNGs) |
-| `PK_RECORD=script.txt` | Write what the player does (fingers, keys, typing, wheel) as an input script that `PK_INPUT` plays back frame for frame; turns on the fixed clock. Controllers and tilt aren't recorded |
+| `PK_RECORD=script.txt` | Write what the player does (fingers, keys, typing, wheel) as an input script that `PK_INPUT` plays back frame for frame; turns on the fixed clock. F12 marks a frame to check in a replay test. The saves it starts from are copied beside it (`script.data`). Controllers and tilt aren't recorded; see "Replay tests" for what else is held still |
 | `PK_INPUT=script.txt` | Play an input script (`-` reads stdin); turns on the fixed clock |
 | `PK_CONTROL=stdin` | Live control: commands on stdin, `[control]` replies on stdout; starts paused |
 | `PK_PERF=1` | Performance panel and `[perf]` lines |
@@ -659,7 +674,8 @@ The engine reads these from the environment. The prefix is `PK` unless the game 
 | `PK_A11Y_LOG=1` | iOS: log the VoiceOver elements (labels, values, traits, frames) whenever the named targets change |
 | `PK_STORE=fake` (`fail`, `cancel`) | Use the stand-in store for purchases (always on the Mac) |
 | `PK_REDUCE_MOTION=1`, `PK_TEXT_SCALE=1.5` | Override `platform::accessibility()` |
-| `PK_UPDATE_GOLDEN=1` | `testing::assert_golden` rewrites golden images instead of comparing |
+| `PK_UPDATE_GOLDEN=1` | `testing::assert_golden` and replay tests rewrite what they compare with instead of comparing |
+| `PK_REPLAY=text` | Replay tests: only the scripts with this in their name |
 | `PK_CAPTURE_AT=secs` | Capture after this many seconds of real time (default 20) |
 | `PK_CAPTURE_ISOLATE=1` | During a capture, ignore mouse and keyboard input to the window (Mac) |
 | `PK_HEADLESS=1` | With `PK_CAPTURE` or `PK_CONTROL`: no window, display or event loop (Mac). Runs `PK_CAPTURE_FRAME` frames, or `PK_CAPTURE_AT` seconds' worth, on the fixed 1/60 s clock, drawing each offscreen; the PNG matches a windowed capture. `PK_HEADLESS=last` draws only the captured frame (faster; the renderer's read-backs, such as `scene_drawn`, then lag). Size from `PK_DEVICE`, else `PK_WINDOW`, else the game's window size, at 2 pixels per point |

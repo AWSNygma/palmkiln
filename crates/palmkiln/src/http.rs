@@ -92,6 +92,12 @@ pub fn post(url: &str, body: &[u8], content_type: &str) -> Request {
 pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     state().waiting.insert(id, false);
+    if crate::platform::repeatable().is_some() {
+        // An answer would come at another time each run, and might be another answer. Not while
+        // recording either, or the recording would show what no replay can.
+        finish(id, Err("http: no network in a recording or its replay".into()));
+        return Request(id);
+    }
     if !is_http(url) {
         finish(id, Err(format!("http: not an http or https URL: {url}")));
         return Request(id);

@@ -1490,6 +1490,9 @@ impl Renderer {
 
     #[cfg(feature = "3d")]
     fn follow_gpu_budget(&mut self) {
+        if self.dynres.is_some() && crate::platform::repeatable().is_some() {
+            return;
+        }
         let (Some(d), Some(t)) = (self.dynres.as_mut(), self.timer.as_ref()) else { return };
         if t.samples == d.seen {
             return;
@@ -2384,24 +2387,20 @@ impl Renderer {
     }
 }
 
-/// True when a Metal adapter exists, for GPU tests in other modules.
-#[cfg(test)]
-#[allow(dead_code)]
+/// True when a Metal adapter exists (tests that need a GPU skip without one).
+#[cfg(any(test, all(feature = "png", target_os = "macos")))]
 pub(crate) fn tests_gpu() -> bool {
-    tests::gpu()
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::METAL, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+    let ok = pollster::block_on(instance.request_adapter(&Default::default())).is_ok();
+    if !ok {
+        eprintln!("no Metal adapter: GPU test skipped");
+    }
+    ok
 }
 
 #[cfg(test)]
 mod tests {
-    /// True when a Metal adapter exists (GPU tests skip without one).
-    pub(super) fn gpu() -> bool {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::METAL, ..wgpu::InstanceDescriptor::new_without_display_handle() });
-        let ok = pollster::block_on(instance.request_adapter(&Default::default())).is_ok();
-        if !ok {
-            eprintln!("no Metal adapter: GPU test skipped");
-        }
-        ok
-    }
+    use super::tests_gpu as gpu;
 
     #[test]
     fn offscreen_renderer_draws_and_reads_back_at_any_size() {

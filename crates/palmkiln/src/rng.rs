@@ -30,8 +30,13 @@ impl Rng {
         Rng { s }
     }
 
-    /// Seeded from the clock (different every run).
+    /// Seeded from the clock (different every run). In a recording and its replay the seeds
+    /// follow from when the recording started, one after another.
     pub fn from_time() -> Rng {
+        if let Some(t) = crate::platform::repeatable().and_then(|s| s.time) {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            return Rng::new(t.wrapping_mul(1_000_000_007).wrapping_add(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        }
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
         Rng::new(t)
     }
