@@ -187,3 +187,14 @@ fn levels_and_edges() {
     put(art.join("t.atlas/pack.json"), r#"{"max":64,"trim":false}"#);
     assert_eq!(run(&art, Some(&out)), Ok(false));
 }
+
+#[test]
+fn a_moved_picture_gets_its_new_name() {
+    let (_t, art, out) = temp("moved");
+    put(art.join("u.atlas/red/p.png"), disc(16, 16, 0.0, 0xff0000));
+    assert_eq!(run(&art, Some(&out)), Ok(true));
+    std::fs::rename(art.join("u.atlas/red"), art.join("u.atlas/blue")).unwrap();
+    assert_eq!(run(&art, Some(&out)), Ok(true));
+    let a = Atlas::parse(&std::fs::read_to_string(out.join("u.json")).unwrap(), TexId(0)).unwrap();
+    assert_eq!(a.names().collect::<Vec<_>>(), ["blue/p"]);
+}

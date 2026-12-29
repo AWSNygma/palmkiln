@@ -25,7 +25,8 @@
 //!
 //! What it leaves on this device: `<name>.save` and its backup, `<name>.sync` (the counts),
 //! and `<name> old.save`, the game last given up here. In iCloud: one file, and the key
-//! `save.<name>` that names it. The file is always in place before the key says so, and the one
+//! `save.<name>` that names it (with a hash when the name isn't short plain ASCII: `key_for`).
+//! The file is always in place before the key says so, and the one
 //! before is removed only after that.
 
 use crate::cloud::{self, Fetch};
@@ -96,6 +97,22 @@ fn parse_counts(s: &str) -> Option<Counts> {
     s.split('+').filter(|p| !p.is_empty()).map(|p| p.split_once(':').and_then(|(d, n)| Some((d.to_string(), n.parse().ok()?)))).collect()
 }
 
+/// The key for a save, from its file's name, so that two saves share one only if they share the
+/// file. iCloud allows 64 bytes, and values are read word by word, so a name that is long or has
+/// anything but ASCII letters, digits, `-` and `_` is shortened and told apart by a hash.
+/// Changing what this returns cuts players off from what they have in iCloud.
+fn key_for(slot: &Slot) -> String {
+    let name = slot.path().file_stem().unwrap_or_default().to_string_lossy();
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    if name.len() <= 40 && name.chars().all(plain) {
+        return format!("save.{name}");
+    }
+    let short: String = name.chars().take(20).map(|c| if plain(c) { c } else { '_' }).collect();
+    // FNV-1a.
+    let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    format!("save.{short}-{hash:016x}")
+}
+
 /// What the key in iCloud says: `1 <file or -> <kind> <unix time> <counts>`.
 #[derive(Clone, Debug, PartialEq)]
 struct Shared {
@@ -133,7 +150,9 @@ pub struct Conflict {
 /// What [`SaveSync::pull`] found.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pull {
-    /// This device has the newest game, or iCloud is off.
+    /// This device has the newest game, or iCloud is off. Also when the one in iCloud is
+    /// damaged (the next `push` puts this device's there), or this device's couldn't be read or
+    /// set aside (the next `pull` tries again).
     Nothing,
     /// The other device's game is now this device's: load it. This device's own is the backup.
     Replaced { kind: String, time: u64 },
@@ -181,6 +200,8 @@ pub struct SaveSync {
     pushed: String,
     /// The other device's game a `pull` read, for `resolve`.
     theirs: Option<(Shared, Saved)>,
+    /// What iCloud's key said when the file it names turned out damaged: `push` may replace it.
+    damaged: Option<Shared>,
 }
 
 impl SaveSync {
@@ -194,9 +215,8 @@ impl SaveSync {
     fn with(name: &str, dir: &Path, device: String, store: Box<dyn Store>) -> SaveSync {
         let slot = Slot::in_dir(dir, name);
         let state = slot.path().with_extension("sync");
-        // The key can't have spaces: values are read word by word.
-        let key = format!("save.{}", name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
-        let mut s = SaveSync { old: Slot::in_dir(dir, &format!("{name} old")), slot, state, key, device, store, counts: Counts::new(), time: 0, deleted: false, from: None, sent: None, pushed: String::new(), theirs: None };
+        let key = key_for(&slot);
+        let mut s = SaveSync { old: Slot::in_dir(dir, &format!("{name} old")), slot, state, key, device, store, counts: Counts::new(), time: 0, deleted: false, from: None, sent: None, pushed: String::new(), theirs: None, damaged: None };
         if !s.read_state() && s.slot.exists() {
             // Not shared until now, or its counts are lost: count it as a save nobody has seen,
             // so whatever is in iCloud is a conflict and not an update.
@@ -283,7 +303,11 @@ impl SaveSync {
 
     /// This device has something iCloud doesn't.
     pub fn unsent(&self) -> bool {
-        !self.counts.is_empty() && !self.in_cloud().is_some_and(|c| covers(&c.counts, &self.counts))
+        !self.counts.is_empty() && !self.in_cloud().is_some_and(|c| covers(&c.counts, &self.counts) && !self.is_damaged(&c))
+    }
+
+    fn is_damaged(&self, c: &Shared) -> bool {
+        self.damaged.as_ref() == Some(c)
     }
 
     /// Upload the local game if iCloud doesn't have it. Cheap when there is nothing to do, and
@@ -294,7 +318,7 @@ impl SaveSync {
             return;
         }
         let before = self.in_cloud();
-        if before.as_ref().is_some_and(|c| !covers(&self.counts, &c.counts)) {
+        if before.as_ref().is_some_and(|c| !covers(&self.counts, &c.counts) && !self.is_damaged(c)) {
             return;
         }
         let mut done_with = vec![std::mem::take(&mut self.pushed), before.and_then(|c| c.file).unwrap_or_default()];
@@ -349,8 +373,8 @@ impl SaveSync {
                 return Pull::Nothing;
             }
             if local {
-                self.set_aside();
-                if self.slot.delete().is_err() {
+                if let Err(e) = self.set_aside().and_then(|()| self.slot.delete()) {
+                    crate::log::warn(format!("[save] {} ended elsewhere, but stays: {e}", self.slot.path().display()));
                     return Pull::Nothing;
                 }
             }
@@ -362,15 +386,17 @@ impl SaveSync {
         };
         let bytes = match self.store.fetch(file) {
             Fetch::Ready(b) => b,
-            Fetch::Pending => return Pull::Waiting,
-            Fetch::Missing => return Pull::Nothing,
+            // Missing: the iCloud folder can't be opened, though the key says what is in it.
+            Fetch::Pending | Fetch::Missing => return Pull::Waiting,
         };
         let theirs = match save::unpack(&bytes) {
             Ok((version, data)) => Saved { version, data: data.to_vec(), from_backup: false },
             Err(d) => {
-                // Nobody can load it, so ours may take its place.
+                // Nobody can load it, so ours may take its place. Its counts aren't ours,
+                // though: the device that made it may still have it whole, and then sends it
+                // again, or asks if we played on too.
                 crate::log::warn(format!("[save] {file} in iCloud: {d}; keeping this device's"));
-                self.adopt(&c.counts);
+                self.damaged = (local || self.deleted).then_some(c);
                 return Pull::Nothing;
             }
         };
@@ -378,7 +404,17 @@ impl SaveSync {
             return Pull::TooNew { version: theirs.version, kind: c.kind };
         }
         // Deleted here while it was played on there: it goes on, as the other way round.
-        let mine = if after_ours || !local { None } else { self.slot.load().ok().flatten() };
+        let mine = if after_ours || !local {
+            None
+        } else {
+            match unless_damaged(self.slot.load()) {
+                Ok(mine) => mine,
+                Err(e) => {
+                    crate::log::warn(format!("[save] {}: {e}", self.slot.path().display()));
+                    return Pull::Nothing;
+                }
+            }
+        };
         if let Some(mine) = mine {
             let conflict = Conflict { mine, mine_time: self.time, theirs: theirs.clone(), theirs_time: c.time, theirs_kind: c.kind.clone() };
             self.theirs = Some((c, theirs));
@@ -395,7 +431,7 @@ impl SaveSync {
         let theirs = self.theirs.take();
         match (keep, theirs) {
             (Keep::Theirs, Some((c, saved))) => {
-                self.set_aside();
+                self.set_aside()?;
                 self.install(&c, &saved)?;
             }
             (Keep::Theirs, None) => return Err(std::io::Error::other("no conflict to resolve: call pull first")),
@@ -420,11 +456,11 @@ impl SaveSync {
         let _ = self.write_state();
     }
 
-    fn set_aside(&self) {
-        if let Ok(Some(s)) = self.slot.load() {
-            if let Err(e) = self.old.write(s.version, &s.data) {
-                crate::log::warn(format!("[save] {}: {e}", self.old.path().display()));
-            }
+    /// Copy the local game to `old`. On an error it isn't there: don't delete the local one.
+    fn set_aside(&self) -> std::io::Result<()> {
+        match unless_damaged(self.slot.load())? {
+            Some(s) => self.old.write(s.version, &s.data),
+            None => Ok(()),
         }
     }
 
@@ -443,6 +479,11 @@ impl SaveSync {
     pub fn old(&self) -> std::io::Result<Option<Saved>> {
         self.old.load()
     }
+}
+
+/// A save too damaged to load is no save; one that can't be read just now is still an error.
+fn unless_damaged(r: std::io::Result<Option<Saved>>) -> std::io::Result<Option<Saved>> {
+    r.or_else(|e| if e.kind() == std::io::ErrorKind::InvalidData { Ok(None) } else { Err(e) })
 }
 
 /// This device's name in the counts: random, and kept where backups don't reach. A phone set
@@ -481,6 +522,7 @@ mod tests {
         gone: Vec<String>,
         full: bool,
         off: bool,
+        no_folder: bool,
         clock: Rc<RefCell<u64>>,
     }
 
@@ -518,6 +560,9 @@ mod tests {
             v.gone.push(name.into());
         }
         fn fetch(&self, name: &str) -> Fetch {
+            if self.0.borrow().no_folder {
+                return Fetch::Missing;
+            }
             self.0.borrow().files.get(name).map_or(Fetch::Pending, |b| Fetch::Ready(b.clone()))
         }
         fn idle(&self) -> bool {
@@ -637,7 +682,7 @@ mod tests {
             // Not answered yet: no upload, and it asks again after a restart.
             a.save("phone's, on");
             a.sync.push();
-            assert!(a.net.get("save.a_game").unwrap().contains("ipad"));
+            assert!(a.net.get(&a.sync.key).unwrap().contains("ipad"));
             a.restart();
             assert!(matches!(a.pull(), Pull::Conflict(_)));
             a.sync.resolve(keep).unwrap();
@@ -760,6 +805,87 @@ mod tests {
         a.sync.theirs = None;
         a.pull();
         assert_eq!(a.has(), had);
+    }
+
+    #[test]
+    fn a_game_that_cannot_be_set_aside_stays() {
+        let (_t, mut a, mut b) = devices("aside");
+        a.save("x");
+        a.sync.push();
+        online(&a, &b, true);
+        b.pull();
+        a.sync.delete().unwrap();
+        online(&a, &b, true);
+        // A folder in the temporary file's place makes the write fail.
+        let block = b.dir.join("a game old.save.tmp");
+        std::fs::create_dir_all(&block).unwrap();
+        assert_eq!((b.pull(), b.has().as_deref()), (Pull::Nothing, Some("x")));
+        std::fs::remove_dir(&block).unwrap();
+        assert_eq!((b.pull(), b.has()), (Pull::Removed, None));
+        assert_eq!(b.sync.old().unwrap().unwrap().data, b"x");
+    }
+
+    #[test]
+    fn a_damaged_upload_is_replaced_and_no_newer_game_lost() {
+        for played_on in [false, true] {
+            let (_t, mut a, mut b) = devices("damaged");
+            a.save("day 1");
+            a.sync.push();
+            online(&a, &b, true);
+            b.pull();
+            a.save("day 2");
+            a.sync.push();
+            for f in a.net.0.borrow_mut().files.values_mut() {
+                *f = b"PKSAVE1\nrubbish".to_vec();
+            }
+            online(&a, &b, true);
+            if played_on {
+                b.save("ipad's");
+            }
+            assert_eq!(b.pull(), Pull::Nothing);
+            assert!(b.sync.unsent());
+            b.sync.push();
+            assert!(!b.sync.unsent());
+            online(&a, &b, true);
+            // The phone still has day 2: it isn't replaced without asking.
+            if played_on {
+                assert!(matches!(a.pull(), Pull::Conflict(_)));
+                a.sync.resolve(Keep::Mine).unwrap();
+            } else {
+                assert_eq!(a.pull(), Pull::Nothing);
+                assert!(a.sync.unsent());
+                a.sync.push();
+            }
+            online(&a, &b, true);
+            assert!(matches!(b.pull(), Pull::Replaced { .. }));
+            assert_eq!((a.has().as_deref(), b.has().as_deref()), (Some("day 2"), Some("day 2")));
+        }
+    }
+
+    #[test]
+    fn a_folder_that_does_not_open_is_waiting() {
+        let (_t, mut a, mut b) = devices("folder");
+        a.save("x");
+        a.sync.push();
+        online(&a, &b, true);
+        b.net.0.borrow_mut().no_folder = true;
+        assert_eq!(b.pull(), Pull::Waiting);
+        b.net.0.borrow_mut().no_folder = false;
+        assert!(matches!(b.pull(), Pull::Replaced { .. }));
+    }
+
+    #[test]
+    fn every_save_has_its_own_key() {
+        let key = |n: &str| key_for(&Slot::in_dir(Path::new("/x"), n));
+        // What players have in iCloud hangs on these staying the same.
+        assert_eq!((key("colony"), key("slot_1-b")), ("save.colony".into(), "save.slot_1-b".into()));
+        assert_eq!(key("a game"), "save.a_game-3bf8a55faa97a38e");
+        let long = "x".repeat(60);
+        let names = ["\u{6728}", "\u{6c34}", "save 1", "save_1", "save.1", "save-1", &long, &long[1..]];
+        let keys: std::collections::BTreeSet<String> = names.iter().map(|n| key(n)).collect();
+        assert_eq!(keys.len(), names.len(), "{keys:?}");
+        assert!(keys.iter().all(|k| k.len() <= 64 && k.is_ascii() && !k.contains(' ')), "{keys:?}");
+        assert_eq!(key("a/b"), key("a:b"), "the same file");
     }
 
     /// Two devices doing anything in any order, on and offline: once they are online and any

@@ -126,6 +126,13 @@ fn find(root: &Path, dir: &Path, rules: &Rules, jobs: &mut Vec<Job>, errors: &mu
     Ok(())
 }
 
+/// A file's path in its atlas folder, or just its name if it isn't in one.
+fn inside(job: &Job, f: &Path) -> String {
+    let path = f.to_string_lossy().replace('\\', "/");
+    let folder = if job.atlas { format!("{}/", job.name) } else { "/".into() };
+    path.rsplit_once(&folder).map_or(path.as_str(), |p| p.1).to_string()
+}
+
 /// FNV-1a over a job's files, their names and its rules: when it changes, build it again.
 fn fingerprint(job: &Job, contents: &[Vec<u8>]) -> String {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -136,7 +143,8 @@ fn fingerprint(job: &Job, contents: &[Vec<u8>]) -> String {
     };
     add(format!("{FORMAT} {:?}", job.rules).as_bytes());
     for (f, c) in job.files.iter().zip(contents) {
-        add(f.file_name().unwrap_or_default().as_encoded_bytes());
+        // With its folder, which is part of a picture's name in the atlas.
+        add(inside(job, f).as_bytes());
         add(c);
     }
     format!("{h:016x}")

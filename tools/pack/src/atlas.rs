@@ -18,8 +18,7 @@ pub fn build(job: &Job, contents: &[Vec<u8>]) -> Result<Made, String> {
     let mut pics = Vec::new();
     for (f, bytes) in job.files.iter().zip(contents) {
         // Its path in the atlas folder, without the extension.
-        let path = f.with_extension("").to_string_lossy().replace('\\', "/");
-        let name = path.rsplit_once(&format!("{}/", job.name)).map_or(path.as_str(), |p| p.1).to_string();
+        let name = crate::inside(job, &f.with_extension(""));
         let img = Image::from_png(bytes).map_err(|e| format!("{name}.png: {e}"))?;
         let keep = if rules.trim { opaque(&img) } else { [0, 0, img.w, img.h] };
         pics.push(Pic { name, img, keep, at: (0, 0) });

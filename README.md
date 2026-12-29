@@ -544,7 +544,7 @@ match sync.pull(|s| s.version <= 3) {                 // at the title, on resume
 }
 ```
 
-Each save carries a count of saves per device, so whether one game came after another doesn't depend on clocks or on who was online. Nothing is uploaded or replaced while a conflict waits for the player, the game not chosen is kept as `sync.old()`, and an upload that fails leaves the one before in iCloud and is tried again by the next `push`. A game saved before it was shared is treated as a conflict, never replaced silently. Call `cloud::start` first; it needs the iCloud entitlements (see "iOS project"). Try it on the Mac with two `PK_DATA_DIR`s and one `PK_CLOUD_DIR`.
+Each save carries a count of saves per device, so whether one game came after another doesn't depend on clocks or on who was online. Nothing is uploaded or replaced while a conflict waits for the player, the game not chosen is kept as `sync.old()`, and an upload that fails leaves the one before in iCloud and is tried again by the next `push`. A damaged file in iCloud is replaced by the next `push` from a device that finds it; if another device still has that game whole, it is sent again or becomes a conflict. A game saved before it was shared is treated as a conflict, never replaced silently. Call `cloud::start` first; it needs the iCloud entitlements (see "iOS project"). Try it on the Mac with two `PK_DATA_DIR`s and one `PK_CLOUD_DIR`.
 
 ### Building assets
 
