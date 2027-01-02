@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### 2D lights: relief, line of sight, glowing sprites
+
+Nothing a game has to change, unless it builds `Lights2D` field by field: it has three new fields (`..Default::default()` covers them). Frames that use none of this draw the same pixels (`lights` compared before and after).
+
+- `Renderer::set_normal_map(tex, map)` with texels from `post2d::encode_normal`: 2D lights catch the side of a sprite that faces them, turned and mirrored with the sprite, and shine on glossy parts. `Lights2D::relief` is the strength and `height` how high the lights hang.
+- `Lights2D::sight` (`Sight2D`): what the occluders hide from an eye is darkened, with a hard or soft edge. Cleared every frame.
+- `Frame::end_lit`: sprites between it and `end_world` aren't darkened by lights or sight, and still get bloom and grading.
+
 ### 3D bloom, mirrors and shader parameters; audio output latency
 
 Nothing a game has to change: replacement scene and finish shaders keep working, and a scene that sets none of these draws the same pixels (`scene3d` compared before and after).

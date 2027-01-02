@@ -58,6 +58,15 @@ struct Tex {
     h: u32,
     /// ASTC or BC7: one byte a texel instead of four (for `stats`).
     compressed: bool,
+    /// Its normal map, for 2D lights (`set_normal_map`).
+    normal: Option<wgpu::BindGroup>,
+}
+
+/// The first batch 2D lights don't reach: after `Frame::end_lit`, or the world.
+fn lit_end(frame: &Frame) -> usize {
+    let n = frame.batches.len();
+    let world = frame.world_end().unwrap_or(n).min(n);
+    frame.lit_end().unwrap_or(world).min(world)
 }
 
 /// What the renderer holds and drew (`Renderer::stats`).
@@ -807,6 +816,20 @@ impl Renderer {
         id
     }
 
+    /// Give a sprite texture relief: a map of the same size whose texels come from
+    /// `post2d::encode_normal`. 2D lights (`Frame::lights`) then catch the sides of its sprites
+    /// that face them, turned with each sprite, and shine on glossy parts. Applies to sprites
+    /// drawn with plain alpha blending; other blends and custom shaders leave the surface under
+    /// them as it was. An alias (`alias_texture`) needs its own. Calling it again replaces it.
+    pub fn set_normal_map(&mut self, id: TexId, rgba: &[u8]) {
+        let Some((w, h)) = self.texture_size(id) else { return };
+        let map = self.create_texture(w, h, rgba, Filter::Linear);
+        let map = self.textures[map.0 as usize].take().expect("just made");
+        if let Some(Some(t)) = self.textures.get_mut(id.0 as usize) {
+            t.normal = Some(map.bind);
+        }
+    }
+
     /// Second binding of an existing texture with a different filter
     /// (e.g. nearest-sampled UI text from the same atlas).
     pub fn alias_texture(&mut self, id: TexId, filter: Filter) -> TexId {
@@ -829,7 +852,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
             ],
         });
-        let t = Some(Tex { texture, bind, w, h, compressed: false });
+        let t = Some(Tex { texture, bind, w, h, compressed: false, normal: None });
         if let Some(i) = self.textures.iter().position(|t| t.is_none()) {
             self.textures[i] = t;
             return TexId(i as u32);
@@ -909,7 +932,7 @@ impl Renderer {
     /// doesn't stall. Sprite blends and shaders are always built ahead.
     pub fn warm_up(&mut self) {
         if self.fx2d.is_none() {
-            self.fx2d = Some(crate::post2d::Fx2dGpu::new(&self.device, self.format, &self.cam_layout));
+            self.fx2d = Some(crate::post2d::Fx2dGpu::new(&self.device, self.format, &self.cam_layout, &self.tex_layout));
         }
         if self.terrain_pipeline.is_none() {
             self.terrain_pipeline = Some(self.make_terrain_pipeline(None));
@@ -2053,9 +2076,10 @@ impl Renderer {
         self.fx.upload(&self.device, &mut self.belt, &mut enc, frame);
         if frame.lights.enabled || frame.post.enabled {
             let (w, h) = (self.config.width, self.config.height);
-            let (device, format, cam_layout) = (&self.device, self.format, &self.cam_layout);
-            let fx = self.fx2d.get_or_insert_with(|| crate::post2d::Fx2dGpu::new(device, format, cam_layout));
-            fx.prepare(device, &mut self.belt, &mut enc, frame, w, h);
+            let (device, format, cam_layout, tex_layout) = (&self.device, self.format, &self.cam_layout, &self.tex_layout);
+            let fx = self.fx2d.get_or_insert_with(|| crate::post2d::Fx2dGpu::new(device, format, cam_layout, tex_layout));
+            let mapped = frame.batches[..lit_end(frame)].iter().any(|b| matches!(self.textures.get(b.tex.0 as usize), Some(Some(t)) if t.normal.is_some()));
+            fx.prepare(device, &mut self.belt, &mut enc, frame, w, h, mapped);
         } else if let Some(fx) = self.fx2d.as_mut() {
             fx.idle();
         }
@@ -2211,6 +2235,43 @@ impl Renderer {
         draws
     }
 
+    /// Draw the surfaces of the lit world (`Renderer::set_normal_map`) for its lights.
+    fn encode_normals(&self, enc: &mut wgpu::CommandEncoder, frame: &Frame, fx: &crate::post2d::Fx2dGpu, n: u64) {
+        let Some((mut pass, (w, h))) = fx.normal_pass(enc) else { return };
+        if n == 0 {
+            return;
+        }
+        pass.set_vertex_buffer(0, self.instances.slice(..n * std::mem::size_of::<Sprite>() as u64));
+        let scale = [w as f32 / self.config.width as f32, h as f32 / self.config.height as f32];
+        for b in &frame.batches[..lit_end(frame)] {
+            let end = b.end.min(n as u32);
+            let plain = frame.materials().get(b.material as usize).is_none_or(|m| m.shader.is_none() && m.blend == crate::sprite::Blend::Alpha);
+            let Some(Some(t)) = self.textures.get(b.tex.0 as usize) else { continue };
+            if end <= b.start || !plain {
+                continue;
+            }
+            let [x, y, cw, ch] = b.clip.unwrap_or([0, 0, self.config.width, self.config.height]);
+            let (x0, y0) = (((x as f32 * scale[0]) as u32).min(w), ((y as f32 * scale[1]) as u32).min(h));
+            let (x1, y1) = ((((x + cw) as f32 * scale[0]).ceil() as u32).min(w), (((y + ch) as f32 * scale[1]).ceil() as u32).min(h));
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            pass.set_bind_group(0, if b.cam == Cam::World { &self.world_bind } else { &self.ui_bind }, &[]);
+            match &t.normal {
+                Some(map) => {
+                    pass.set_pipeline(&fx.normal_mapped);
+                    pass.set_bind_group(1, map, &[]);
+                }
+                None => {
+                    pass.set_pipeline(&fx.normal_flat);
+                    pass.set_bind_group(1, &t.bind, &[]);
+                }
+            }
+            pass.draw(0..4, b.start..end);
+        }
+    }
+
     /// Record the main pass (terrain, then the sprite layers) into `view`.
     fn draw(&self, frame: &Frame, view: &wgpu::TextureView, enc: &mut wgpu::CommandEncoder, timed: bool) {
         let n = (frame.sprites.len() as u64).min(self.capacity);
@@ -2243,6 +2304,7 @@ impl Renderer {
         let post_view = fx2d.filter(|_| frame.post.enabled).and_then(|fx| fx.scene_view());
         let post_on = post_view.is_some();
         if let Some(fx) = fx2d.filter(|_| frame.lights.enabled) {
+            self.encode_normals(enc, frame, fx, n);
             fx.encode_lights(enc, frame, &self.world_bind);
         }
         {
@@ -2296,10 +2358,14 @@ impl Renderer {
             match fx2d {
                 None => draws += self.draw_batches(&mut pass, frame, 0..frame.batches.len(), n),
                 Some(fx) => {
-                    draws += self.draw_batches(&mut pass, frame, 0..split, n);
+                    let lit = lit_end(frame);
+                    draws += self.draw_batches(&mut pass, frame, 0..lit, n);
                     if frame.lights.enabled {
                         pass.set_scissor_rect(0, 0, target_w, target_h);
                         fx.draw_light_composite(&mut pass);
+                    }
+                    if lit < split {
+                        draws += self.draw_batches(&mut pass, frame, lit..split, n);
                     }
                     if !post_on {
                         draws += self.draw_batches(&mut pass, frame, split..frame.batches.len(), n);
@@ -2648,6 +2714,98 @@ mod tests {
         let (wide, narrow) = (lit(0.8), lit(0.17));
         assert!(narrow.0.abs_diff(wide.0) < 6, "{narrow:?} {wide:?}");
         assert_eq!(narrow.1, 0, "and dark outside");
+    }
+
+    /// A ridge lit from the left is brighter on its left slope, wherever its sprite is turned;
+    /// a flat map changes nothing; gloss only adds.
+    #[test]
+    fn normal_maps_catch_the_light() {
+        use crate::{post2d::encode_normal, post2d::Light2D, Cam, Frame, Rgba, Uv, V2};
+        if !gpu() {
+            return;
+        }
+        let mut r = super::Renderer::offscreen(120, 60);
+        // Left half leans left, right half leans right.
+        let ridge: Vec<u8> = (0..4).flat_map(|i| encode_normal(if i % 2 == 0 { -0.6 } else { 0.6 }, 0.0, 0.0, 1.0)).collect();
+        let level = |gloss: f32| (0..4).flat_map(|_| encode_normal(0.0, 0.0, gloss, 1.0)).collect::<Vec<u8>>();
+        let mut make = |map: Option<Vec<u8>>| {
+            let t = r.create_texture(2, 2, &[255; 16], super::Filter::Nearest);
+            if let Some(m) = map {
+                r.set_normal_map(t, &m);
+            }
+            t
+        };
+        let (plain, flat, glossy, ridged) = (make(None), make(Some(level(0.0))), make(Some(level(1.0))), make(Some(ridge)));
+        let mut lit_from = |height: f32, tex, uv: Uv, rot: f32, clip: Option<[f32; 4]>| {
+            let mut f = Frame::default();
+            f.world = crate::camera::ui_uniform(V2::new(120.0, 60.0));
+            f.set_clip(clip);
+            f.layer(tex, Cam::World);
+            f.quad_rot(80.0, 30.0, 40.0, 40.0, rot, uv, Rgba::rgb(200, 200, 200));
+            f.lights.enabled = true;
+            f.lights.scale = 1.0;
+            f.lights.ambient = [0.1; 3];
+            f.lights.height = height;
+            f.lights.add(Light2D::point(V2::new(0.0, 30.0), 200.0, [1.0; 3], 0.6));
+            r.capture_image(&f)
+        };
+        let px = |im: &crate::image::Image, x: usize| im.data[(30 * 120 + x) * 4] as i32;
+        // Gloss shines under a light high enough to reflect off a level surface.
+        let (g, dull) = (lit_from(200.0, glossy, Uv::FULL, 0.0, None), lit_from(200.0, plain, Uv::FULL, 0.0, None));
+        assert!(g.data.iter().zip(&dull.data).all(|(a, b)| a >= b) && px(&g, 62) > px(&dull, 62) + 10, "gloss adds");
+        let mut lit = |tex, uv, rot, clip| lit_from(10.0, tex, uv, rot, clip);
+        let base = lit(plain, Uv::FULL, 0.0, None);
+        assert_eq!(lit(flat, Uv::FULL, 0.0, None).data, base.data, "a flat surface is lit as without a map");
+        let im = lit(ridged, Uv::FULL, 0.0, None);
+        let (near, far) = (px(&im, 66), px(&im, 94));
+        assert!(near > px(&base, 66) + 10 && far < px(&base, 94) - 30, "near {near}, far {far}");
+        // Turned half round or mirrored, the slopes swap sides: what faces the light still shines.
+        for (uv, rot) in [(Uv::FULL, std::f32::consts::PI), (Uv::FULL.flip_x(), 0.0)] {
+            let im = lit(ridged, uv, rot, None);
+            assert!((px(&im, 66) - near).abs() <= 2 && (px(&im, 94) - far).abs() <= 2, "{} {}", px(&im, 66), px(&im, 94));
+        }
+        let cut = lit(ridged, Uv::FULL, 0.0, Some([60.0, 0.0, 20.0, 60.0]));
+        assert_eq!((px(&cut, 66), px(&cut, 94)), (near, 0), "clipped as the sprite is");
+    }
+
+    #[test]
+    fn sight_darkens_what_walls_hide_and_glowing_sprites_stay_bright() {
+        use crate::{post2d::Sight2D, Cam, Frame, Rgba, Uv, V2};
+        if !gpu() {
+            return;
+        }
+        let mut r = super::Renderer::offscreen(120, 60);
+        let white = r.create_texture(1, 1, &[255; 4], super::Filter::Nearest);
+        let mut look = |softness: f32| {
+            let mut f = Frame::default();
+            f.world = crate::camera::ui_uniform(V2::new(120.0, 60.0));
+            f.ui = f.world;
+            f.layer(white, Cam::World);
+            f.rect(0.0, 0.0, 120.0, 60.0, Uv::FULL, Rgba::rgb(200, 200, 200));
+            f.end_lit();
+            f.rect(100.0, 28.0, 6.0, 6.0, Uv::FULL, Rgba::rgb(200, 0, 0));
+            f.end_world();
+            f.rect(110.0, 28.0, 6.0, 6.0, Uv::FULL, Rgba::rgb(0, 200, 0));
+            f.lights.enabled = true;
+            f.lights.scale = 1.0;
+            f.lights.ambient = [1.0; 3];
+            f.lights.occluder(V2::new(60.0, 20.0), V2::new(60.0, 60.0));
+            f.lights.sight = Some(Sight2D { softness, ..Sight2D::new(V2::new(20.0, 30.0), 400.0, 0.25) });
+            f.post.enabled = true;
+            f.post.tint = [0.5, 1.0, 1.0];
+            r.capture_image(&f)
+        };
+        let px = |im: &crate::image::Image, x: usize, y: usize| [0, 1, 2].map(|c| im.data[(y * 120 + x) * 4 + c]);
+        let hard = look(0.0);
+        assert_eq!(px(&hard, 40, 30)[1], 200, "in view");
+        assert_eq!(px(&hard, 90, 5)[1], 200, "over the wall's end");
+        assert!(px(&hard, 80, 40)[1].abs_diff(50) <= 2, "hidden: {:?}", px(&hard, 80, 40));
+        assert_eq!(px(&hard, 103, 30), [100, 0, 0], "a glow behind the wall keeps its colour, graded");
+        assert_eq!(px(&hard, 113, 30), [0, 200, 0], "the HUD is neither");
+        let soft = look(4.0);
+        assert!(px(&soft, 80, 40)[1].abs_diff(50) <= 4, "hidden from every eye: {:?}", px(&soft, 80, 40));
+        let steps: std::collections::BTreeSet<u8> = (0..30).map(|y| px(&soft, 95, y)[1]).collect();
+        assert!(steps.len() >= 5, "a soft edge has steps: {steps:?}");
     }
 
     #[cfg(feature = "ktx2")]

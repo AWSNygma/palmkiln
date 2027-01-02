@@ -2,6 +2,9 @@
 //! with hard shadows from occluder segments, for the sprite frame. Both apply to what is
 //! drawn before `Frame::end_world` (everything, if it isn't called), so the HUD drawn after
 //! it stays crisp and unlit. Off by default; a frame without them draws exactly as before.
+//! Sprites drawn after `Frame::end_lit` glow: lights don't darken them, post still applies.
+//! Textures given a normal map (`Renderer::set_normal_map`) catch the light on the side facing
+//! it, and `Lights2D::sight` darkens what an eye can't see past the occluders.
 
 use crate::input::V2;
 use crate::math::Rect;
@@ -74,13 +77,58 @@ pub struct Lights2D {
     /// Segments that cast shadows, in world units.
     pub occluders: Vec<[V2; 2]>,
     /// Light map resolution relative to the screen (0.5 is a quarter of the pixels; light
-    /// is soft, so it rarely needs more).
+    /// is soft, so it rarely needs more; normal maps look sharper nearer 1).
     pub scale: f32,
+    /// How strongly normal maps bend the light: 0 ignores them, 1 is as painted.
+    pub relief: f32,
+    /// How high lights hang over the floor, in world units. Nearer than this, light comes
+    /// from overhead and relief fades; farther away it rakes across.
+    pub height: f32,
+    /// What an eye can see (cleared every frame, like the lights).
+    pub sight: Option<Sight2D>,
+}
+
+/// Line of sight for `Lights2D::sight`: everything the occluders hide from `eye` is darkened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sight2D {
+    pub eye: V2,
+    /// Occluders farther than this hide nothing; cover the view.
+    pub range: f32,
+    /// Light left where the eye can't see (0.02 to 1).
+    pub dim: f32,
+    /// Width of the soft edge, as the size of the eye in world units (0 is a hard edge). Keep
+    /// it under the distance the eye stays from walls, or it sees through them.
+    pub softness: f32,
+}
+
+impl Sight2D {
+    pub fn new(eye: V2, range: f32, dim: f32) -> Sight2D {
+        Sight2D { eye, range, dim, softness: 0.0 }
+    }
+
+    /// The points the eye looks from: one, or a ring whose shadows overlap into a soft edge.
+    fn eyes(&self) -> impl Iterator<Item = V2> + '_ {
+        let n = self.samples();
+        (0..n).map(move |i| if n == 1 { self.eye } else { self.eye + V2::from_angle(i as f32 / n as f32 * std::f32::consts::TAU) * self.softness })
+    }
+
+    fn samples(&self) -> usize {
+        if self.softness > 0.0 { 8 } else { 1 }
+    }
+}
+
+/// A texel for `Renderer::set_normal_map`: the surface's lean right (`x`) and down (`y`), each
+/// -1..1 with a length of at most 1, how glossy it is (0 dull, 1 wet) and its coverage (the
+/// sprite's alpha). Premultiplied, like the colours.
+pub fn encode_normal(x: f32, y: f32, gloss: f32, alpha: f32) -> [u8; 4] {
+    let a = alpha.clamp(0.0, 1.0);
+    let n = |v: f32| ((128.0 + v.clamp(-1.0, 1.0) * 127.0) * a).round() as u8;
+    [n(x), n(y), (gloss.clamp(0.0, 1.0) * 255.0 * a).round() as u8, (a * 255.0).round() as u8]
 }
 
 impl Default for Lights2D {
     fn default() -> Lights2D {
-        Lights2D { enabled: false, ambient: [0.15, 0.15, 0.2], lights: Vec::new(), occluders: Vec::new(), scale: 0.5 }
+        Lights2D { enabled: false, ambient: [0.15, 0.15, 0.2], lights: Vec::new(), occluders: Vec::new(), scale: 0.5, relief: 1.0, height: 60.0, sight: None }
     }
 }
 
@@ -111,6 +159,7 @@ impl Lights2D {
     pub(crate) fn reset(&mut self) {
         self.lights.clear();
         self.occluders.clear();
+        self.sight = None;
     }
 }
 
@@ -225,6 +274,7 @@ struct LOut {
     @location(0) d: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) cone: vec4<f32>,
+    @location(3) radius: f32,
 };
 
 @vertex
@@ -236,11 +286,11 @@ fn vs_light(v: LIn) -> LOut {
     o.d = corner;
     o.color = v.color;
     o.cone = v.cone;
+    o.radius = v.radius;
     return o;
 }
 
-@fragment
-fn fs_light(i: LOut) -> @location(0) vec4<f32> {
+fn falloff(i: LOut) -> f32 {
     // Smooth window: full at the centre, half at about 0.64 of the radius, 0 at the edge.
     let r = length(i.d);
     var f = clamp(1.0 - r * r, 0.0, 1.0);
@@ -251,7 +301,31 @@ fn fs_light(i: LOut) -> @location(0) vec4<f32> {
         let full = max(min(i.cone.z + 0.08, mix(i.cone.z, 1.0, 0.8)), i.cone.z + 1e-4);
         f = f * smoothstep(i.cone.z, full, c);
     }
-    return vec4<f32>(i.color.rgb * f, 0.0);
+    return f;
+}
+
+@fragment
+fn fs_light(i: LOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(i.color.rgb * falloff(i), 0.0);
+}
+
+// The same light on surfaces with relief. A flat, dull one gets exactly what `fs_light` gives.
+@group(1) @binding(0) var normals: texture_2d<f32>;
+// Strength, light height.
+@group(1) @binding(1) var<uniform> relief: vec4<f32>;
+
+@fragment
+fn fs_light_relief(i: LOut) -> @location(0) vec4<f32> {
+    let t = textureLoad(normals, vec2<i32>(i.clip.xy), 0);
+    var n = (t.rg * 255.0 - vec2<f32>(128.0)) / 127.0 * relief.x;
+    n = n / max(length(n), 1.0);
+    let nz = sqrt(max(1.0 - dot(n, n), 0.0));
+    let to = -i.d * i.radius;
+    let l = to / sqrt(dot(to, to) + relief.y * relief.y);
+    let lz = sqrt(max(1.0 - dot(l, l), 0.0));
+    let h = normalize(vec3<f32>(l, lz + 1.0));
+    let shine = pow(max(dot(vec3<f32>(n, nz), h), 0.0), 40.0) * t.b * 2.0;
+    return vec4<f32>(i.color.rgb * falloff(i) * (max(nz + dot(n, l), 0.0) + shine), 0.0);
 }
 
 @vertex
@@ -322,6 +396,67 @@ fn fs_composite(i: FOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Draws the world's surfaces: sprites with a normal map lean as it says, turned with the
+/// sprite; the others are flat.
+const NORMAL_SHADER: &str = r#"
+struct Cam { scale: vec2<f32>, offset: vec2<f32> };
+@group(0) @binding(0) var<uniform> cam: Cam;
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(1) @binding(1) var samp: sampler;
+
+struct VIn {
+    @builtin(vertex_index) vi: u32,
+    @location(0) pos: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) uv: vec4<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) rot: f32,
+};
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) alpha: f32,
+    @location(2) @interpolate(flat) turn: vec2<f32>,
+    @location(3) @interpolate(flat) flip: vec2<f32>,
+};
+
+@vertex
+fn vs(v: VIn) -> VOut {
+    let corner = vec2<f32>(f32(v.vi & 1u), f32(v.vi >> 1u));
+    let local = (corner - vec2<f32>(0.5, 0.5)) * v.size;
+    let c = cos(v.rot);
+    let s = sin(v.rot);
+    let p = v.pos + vec2<f32>(local.x * c - local.y * s, local.x * s + local.y * c);
+    var o: VOut;
+    o.clip = vec4<f32>(p * cam.scale + cam.offset, 0.0, 1.0);
+    o.uv = mix(v.uv.xy, v.uv.zw, corner);
+    o.alpha = v.color.a;
+    o.turn = vec2<f32>(c, s);
+    o.flip = select(vec2<f32>(1.0), vec2<f32>(-1.0), v.uv.zw < v.uv.xy);
+    return o;
+}
+
+const MID: f32 = 128.0 / 255.0;
+"#;
+
+const NORMAL_MAPPED: &str = r#"
+@fragment
+fn fs(i: VOut) -> @location(0) vec4<f32> {
+    let t = textureSample(tex, samp, i.uv);
+    let n = (t.rg - vec2<f32>(MID * t.a)) * i.flip;
+    let w = vec2<f32>(n.x * i.turn.x - n.y * i.turn.y, n.x * i.turn.y + n.y * i.turn.x);
+    return vec4<f32>(w + vec2<f32>(MID * t.a), t.b, t.a) * i.alpha;
+}
+"#;
+
+const NORMAL_FLAT: &str = r#"
+@fragment
+fn fs(i: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(MID, MID, 0.0, 1.0) * (textureSample(tex, samp, i.uv).a * i.alpha);
+}
+"#;
+
+const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const BLOOM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -336,6 +471,11 @@ struct Target {
 /// GPU side: pipelines, targets and per-frame buffers.
 pub(crate) struct Fx2dGpu {
     light: wgpu::RenderPipeline,
+    light_relief: wgpu::RenderPipeline,
+    /// Darkens what the sight's shadows marked.
+    unseen: wgpu::RenderPipeline,
+    pub(crate) normal_mapped: wgpu::RenderPipeline,
+    pub(crate) normal_flat: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     light_mul: wgpu::RenderPipeline,
     light_over: wgpu::RenderPipeline,
@@ -349,6 +489,13 @@ pub(crate) struct Fx2dGpu {
     dir_h: wgpu::Buffer,
     dir_v: wgpu::Buffer,
     lightmap: Option<Target>,
+    /// The surfaces under the lights, the light map's size, and its binding for
+    /// `light_relief`; only while something drawn has a normal map.
+    normals: Option<(Target, wgpu::BindGroup)>,
+    relief_layout: wgpu::BindGroupLayout,
+    relief_buf: wgpu::Buffer,
+    /// This frame uses `normals`.
+    relief_on: bool,
     stencil: Option<(wgpu::TextureView, (u32, u32))>,
     scene: Option<Target>,
     half_a: Option<Target>,
@@ -365,6 +512,8 @@ pub(crate) struct Fx2dGpu {
     shadow_cap: u64,
     /// This frame's shadow vertex ranges, one per light.
     pub(crate) ranges: Vec<(u32, u32)>,
+    /// The sight's, one per eye.
+    sight_ranges: Vec<(u32, u32)>,
     shadow_verts: Vec<[f32; 2]>,
     /// This frame's lights for the GPU (reused, so a lit frame doesn't allocate).
     light_data: Vec<LightGpu>,
@@ -379,7 +528,7 @@ pub(crate) struct Fx2dGpu {
 const RELEASE_AFTER: u32 = 60;
 
 impl Fx2dGpu {
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, cam_layout: &wgpu::BindGroupLayout) -> Fx2dGpu {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, cam_layout: &wgpu::BindGroupLayout, sprite_tex: &wgpu::BindGroupLayout) -> Fx2dGpu {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fx2d"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fx2d tex"),
@@ -397,9 +546,19 @@ impl Fx2dGpu {
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             ],
         });
+        let relief_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light relief"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                uni(1),
+            ],
+        });
         let lay = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fx2d"), bind_group_layouts: groups, immediate_size: 0 });
         let cam_pl = lay(&[Some(cam_layout)]);
         let tex_pl = lay(&[Some(&tex_layout)]);
+        let relief_pl = lay(&[Some(cam_layout), Some(&relief_layout)]);
+        let sprite_pl = lay(&[Some(cam_layout), Some(sprite_tex)]);
+        let bare_pl = lay(&[]);
         let post_pl = lay(&[Some(&tex_layout), Some(&uni_layout)]);
         use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
         let add = wgpu::BlendState { color: C { src_factor: F::One, dst_factor: F::One, operation: O::Add }, alpha: C { src_factor: F::Zero, dst_factor: F::One, operation: O::Add } };
@@ -445,6 +604,15 @@ impl Fx2dGpu {
         use wgpu::PrimitiveTopology::{TriangleList as List, TriangleStrip as Strip};
         let all = wgpu::ColorWrites::ALL;
         let light = pipe("light2d", &cam_pl, "vs_light", "fs_light", &light_layout, Strip, LIGHT_FORMAT, Some(add), stencil(wgpu::CompareFunction::NotEqual, wgpu::StencilOperation::Keep), all);
+        let light_relief = pipe("light2d relief", &relief_pl, "vs_light", "fs_light_relief", &light_layout, Strip, LIGHT_FORMAT, Some(add), stencil(wgpu::CompareFunction::NotEqual, wgpu::StencilOperation::Keep), all);
+        let fade = wgpu::BlendState { color: C { src_factor: F::Zero, dst_factor: F::Constant, operation: O::Add }, alpha: keep_a };
+        let unseen = pipe("sight2d", &bare_pl, "vs_full", "fs_shadow", &[], List, LIGHT_FORMAT, Some(fade), stencil(wgpu::CompareFunction::Equal, wgpu::StencilOperation::Keep), all);
+        let normal = |fs: &str, label: &str| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(format!("{NORMAL_SHADER}{fs}").into()) });
+            crate::fx2d::sprite_pipeline(device, &module, &sprite_pl, NORMAL_FORMAT, crate::sprite::Blend::Alpha, label)
+        };
+        let normal_mapped = normal(NORMAL_MAPPED, "normal mapped");
+        let normal_flat = normal(NORMAL_FLAT, "normal flat");
         let shadow = pipe("shadow2d", &cam_pl, "vs_shadow", "fs_shadow", &shadow_layout, List, LIGHT_FORMAT, None, stencil(wgpu::CompareFunction::Always, wgpu::StencilOperation::Replace), wgpu::ColorWrites::empty());
         let light_mul = pipe("light2d mul", &tex_pl, "vs_full", "fs_light_mul", &[], List, format, Some(mul), None, all);
         let light_over = pipe("light2d over", &tex_pl, "vs_full", "fs_light_over", &[], List, format, Some(over), None, all);
@@ -463,6 +631,10 @@ impl Fx2dGpu {
         let vbuf = |label, size| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Fx2dGpu {
             light,
+            light_relief,
+            unseen,
+            normal_mapped,
+            normal_flat,
             shadow,
             light_mul,
             light_over,
@@ -476,6 +648,10 @@ impl Fx2dGpu {
             dir_h: ubuf("blur h", 16),
             dir_v: ubuf("blur v", 16),
             lightmap: None,
+            normals: None,
+            relief_layout,
+            relief_buf: ubuf("light relief", 16),
+            relief_on: false,
             stencil: None,
             scene: None,
             half_a: None,
@@ -488,6 +664,7 @@ impl Fx2dGpu {
             shadow_buf: vbuf("shadows2d", 1024 * 8),
             shadow_cap: 1024,
             ranges: Vec::new(),
+            sight_ranges: Vec::new(),
             shadow_verts: Vec::new(),
             light_data: Vec::new(),
             lights_off: 0,
@@ -520,6 +697,7 @@ impl Fx2dGpu {
             self.lights_off = self.lights_off.saturating_add(1);
             if self.lights_off > RELEASE_AFTER {
                 self.lightmap = None;
+                self.normals = None;
                 self.stencil = None;
             }
         } else {
@@ -543,7 +721,8 @@ impl Fx2dGpu {
     #[allow(dead_code)]
     pub(crate) fn target_bytes(&self) -> u64 {
         let px = |t: &Option<Target>, bpp: u64| t.as_ref().map_or(0, |t| t.size.0 as u64 * t.size.1 as u64 * bpp);
-        px(&self.lightmap, 8) + px(&self.scene, 4) + px(&self.half_a, 8) + px(&self.half_b, 8)
+        let normals = self.normals.as_ref().map_or(0, |(t, _)| t.size.0 as u64 * t.size.1 as u64 * 4);
+        normals + px(&self.lightmap, 8) + px(&self.scene, 4) + px(&self.half_a, 8) + px(&self.half_b, 8)
     }
 
     fn target(&self, device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, w: u32, h: u32) -> Target {
@@ -579,7 +758,9 @@ impl Fx2dGpu {
     }
 
     /// Size the targets for a `w` x `h` frame and upload this frame's lights and settings.
-    pub(crate) fn prepare(&mut self, device: &wgpu::Device, belt: &mut wgpu::util::StagingBelt, enc: &mut wgpu::CommandEncoder, frame: &crate::sprite::Frame, w: u32, h: u32) {
+    /// `mapped`: something in the lit world has a normal map.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, belt: &mut wgpu::util::StagingBelt, enc: &mut wgpu::CommandEncoder, frame: &crate::sprite::Frame, w: u32, h: u32, mapped: bool) {
         let write = |belt: &mut wgpu::util::StagingBelt, enc: &mut wgpu::CommandEncoder, buf: &wgpu::Buffer, bytes: &[u8]| {
             if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
                 belt.write_buffer(enc, buf, 0, size).copy_from_slice(bytes);
@@ -604,6 +785,19 @@ impl Fx2dGpu {
                 });
                 self.stencil = Some((st.create_view(&Default::default()), (lw, lh)));
             }
+            self.relief_on = mapped && lights.relief > 0.0;
+            if self.relief_on {
+                if self.normals.as_ref().is_none_or(|(t, _)| t.size != (lw, lh)) {
+                    let t = self.target(device, "surface normals", NORMAL_FORMAT, lw, lh);
+                    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("light relief"),
+                        layout: &self.relief_layout,
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.view) }, wgpu::BindGroupEntry { binding: 1, resource: self.relief_buf.as_entire_binding() }],
+                    });
+                    self.normals = Some((t, bind));
+                }
+                write(belt, enc, &self.relief_buf, bytemuck::cast_slice(&[lights.relief, lights.height.max(1e-3), 0.0, 0.0]));
+            }
             self.light_data.clear();
             self.light_data.extend(lights.lights.iter().take(MAX_LIGHTS).map(LightGpu::from));
             let gl = &self.light_data;
@@ -618,6 +812,14 @@ impl Fx2dGpu {
                 let start = self.shadow_verts.len() as u32;
                 let n = if l.shadows { shadow_quads(l, &lights.occluders, &mut self.shadow_verts) } else { 0 };
                 self.ranges.push((start, start + n));
+            }
+            self.sight_ranges.clear();
+            if let Some(s) = &lights.sight {
+                for eye in s.eyes() {
+                    let start = self.shadow_verts.len() as u32;
+                    let n = shadow_quads(&Light2D::point(eye, s.range, [1.0; 3], 1.0), &lights.occluders, &mut self.shadow_verts);
+                    self.sight_ranges.push((start, start + n));
+                }
             }
             let nv = self.shadow_verts.len() as u64;
             if nv > self.shadow_cap {
@@ -654,7 +856,29 @@ impl Fx2dGpu {
         }
     }
 
-    /// Render the light map: ambient, then each light added where its shadows aren't.
+    /// The pass that draws the lit world's surfaces for `light_relief`, when this frame needs
+    /// it (the renderer fills it: it has the textures). Also the target's size over the frame's.
+    pub(crate) fn normal_pass<'e>(&self, enc: &'e mut wgpu::CommandEncoder) -> Option<(wgpu::RenderPass<'e>, (u32, u32))> {
+        let (t, _) = self.normals.as_ref().filter(|_| self.relief_on)?;
+        let mid = 128.0 / 255.0;
+        let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("surface normals"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &t.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: mid, g: mid, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        Some((pass, t.size))
+    }
+
+    /// Render the light map: ambient, then each light added where its shadows aren't, then
+    /// what the eye can't see darkened.
     pub(crate) fn encode_lights(&self, enc: &mut wgpu::CommandEncoder, frame: &crate::sprite::Frame, world_bind: &wgpu::BindGroup) {
         let (Some(lm), Some((stencil, _))) = (self.lightmap.as_ref(), self.stencil.as_ref()) else { return };
         let a = frame.lights.ambient;
@@ -679,9 +903,38 @@ impl Fx2dGpu {
                 pass.set_vertex_buffer(0, self.shadow_buf.slice(..));
                 pass.draw(s0..s1, 0..1);
             }
-            pass.set_pipeline(&self.light);
+            match self.normals.as_ref().filter(|_| self.relief_on) {
+                Some((_, bind)) => {
+                    pass.set_pipeline(&self.light_relief);
+                    pass.set_bind_group(1, bind, &[]);
+                }
+                None => pass.set_pipeline(&self.light),
+            }
             pass.set_vertex_buffer(0, self.lights_buf.slice(..));
             pass.draw(0..4, i as u32..i as u32 + 1);
+        }
+        drop(pass);
+        let Some(s) = frame.lights.sight.as_ref().filter(|_| self.sight_ranges.iter().any(|r| r.1 > r.0)) else { return };
+        // A pass of its own, for a clean stencil: the lights may have used all 255 marks.
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("line of sight"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &lm.view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: stencil, depth_ops: None, stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }) }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        // Each eye takes its share, so hidden from all of them is `dim`.
+        let share = s.dim.clamp(0.02, 1.0).powf(1.0 / s.samples() as f32) as f64;
+        pass.set_blend_constant(wgpu::Color { r: share, g: share, b: share, a: 1.0 });
+        pass.set_bind_group(0, world_bind, &[]);
+        for (i, &(s0, s1)) in self.sight_ranges.iter().enumerate().filter(|(_, r)| r.1 > r.0) {
+            pass.set_stencil_reference(i as u32 + 1);
+            pass.set_pipeline(&self.shadow);
+            pass.set_vertex_buffer(0, self.shadow_buf.slice(..));
+            pass.draw(s0..s1, 0..1);
+            pass.set_pipeline(&self.unseen);
+            pass.draw(0..3, 0..1);
         }
     }
 
@@ -743,8 +996,10 @@ mod tests {
 
     #[test]
     fn shader_validates() {
-        let module = naga::front::wgsl::parse_str(SHADER).expect("WGSL parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("WGSL validates");
+        for src in [SHADER.to_string(), format!("{NORMAL_SHADER}{NORMAL_MAPPED}"), format!("{NORMAL_SHADER}{NORMAL_FLAT}")] {
+            let module = naga::front::wgsl::parse_str(&src).expect("WGSL parses");
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("WGSL validates");
+        }
     }
 
     /// Inside any of the triangles in `v`.

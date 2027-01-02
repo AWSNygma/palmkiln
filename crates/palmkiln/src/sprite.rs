@@ -171,6 +171,8 @@ pub struct Frame {
     pub post: crate::post2d::Post2D,
     /// 2D lights and shadows for the world; lights and occluders clear every frame.
     pub lights: crate::post2d::Lights2D,
+    /// The first batch after the lit part of the world (`end_lit`).
+    lit_end: Option<usize>,
     /// The first batch after the world (`end_world`).
     world_end: Option<usize>,
     /// Materials used this frame; the first is always the default.
@@ -289,6 +291,7 @@ impl Default for Frame {
             clip: None,
             post: Default::default(),
             lights: Default::default(),
+            lit_end: None,
             world_end: None,
             materials: vec![SpriteMaterial::default()],
             material: 0,
@@ -312,6 +315,7 @@ impl Frame {
         self.terrain = None;
         self.clip = None;
         self.lights.reset();
+        self.lit_end = None;
         self.world_end = None;
         self.materials.truncate(1);
         self.material = 0;
@@ -427,24 +431,41 @@ impl Frame {
     /// before this, and what follows (the HUD) is drawn after them, unlit. Without it they
     /// apply to everything.
     pub fn end_world(&mut self) {
-        if self.world_end.is_some() {
-            return;
+        if self.world_end.is_none() {
+            self.world_end = Some(self.split());
         }
+    }
+
+    /// Mark the end of the lit world: what follows, up to `end_world`, glows. 2D lights and
+    /// line of sight don't darken it, and bloom and grading still apply. For muzzle flashes,
+    /// screens, eyes in the dark. Without it the lights reach everything in the world.
+    pub fn end_lit(&mut self) {
+        if self.lit_end.is_none() && self.world_end.is_none() {
+            self.lit_end = Some(self.split());
+        }
+    }
+
+    /// Make sure what follows starts a new batch, and say which.
+    fn split(&mut self) -> usize {
         let n = self.sprites.len() as u32;
         match self.batches.last().copied() {
             Some(b) if b.end > b.start => {
-                // Start a new (empty) batch so the HUD doesn't join the world's last one.
                 self.batches.push(Batch { start: n, end: n, ..b });
-                self.world_end = Some(self.batches.len() - 1);
+                self.batches.len() - 1
             }
-            Some(_) => self.world_end = Some(self.batches.len() - 1),
-            None => self.world_end = Some(0),
+            Some(_) => self.batches.len() - 1,
+            None => 0,
         }
     }
 
     /// The first batch after `end_world`, if it was called.
     pub fn world_end(&self) -> Option<usize> {
         self.world_end
+    }
+
+    /// The first batch the lights don't reach, if `end_lit` was called.
+    pub fn lit_end(&self) -> Option<usize> {
+        self.lit_end
     }
 
     /// The materials this frame uses (`Batch::material` indexes it).
